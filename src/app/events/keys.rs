@@ -914,9 +914,9 @@ fn is_image_paste_shortcut(key: KeyEvent) -> bool {
 }
 
 fn paste_clipboard_image(app: &mut App<'_>) {
-    let image = match crate::clipboard::read_image() {
-        Ok(Some(image)) => image,
-        Ok(None) => {
+    let images = match crate::clipboard::read_images() {
+        Ok(images) if !images.is_empty() => images,
+        Ok(_) => {
             app.agent_loop
                 .session
                 .conversation
@@ -937,34 +937,37 @@ fn paste_clipboard_image(app: &mut App<'_>) {
             return;
         }
     };
-    let attachment = match crate::commands::image_content_from_bytes(&image.png) {
-        Ok(attachment) => attachment,
-        Err(error) => {
+    for image in images {
+        let attachment = match crate::commands::image_content_from_bytes(&image.bytes) {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                app.agent_loop
+                    .session
+                    .conversation
+                    .lock()
+                    .unwrap()
+                    .add_warning_string(error);
+                app.ui.conversation_panel.scroll_to_bottom();
+                continue;
+            }
+        };
+        if !app
+            .ui
+            .input_panel
+            .add_image(attachment, image.width, image.height)
+        {
             app.agent_loop
                 .session
                 .conversation
                 .lock()
                 .unwrap()
-                .add_warning_string(error);
+                .add_warning_string(format!(
+                    "cannot paste more than {} images into one message",
+                    crate::commands::MAX_IMAGES_PER_MESSAGE
+                ));
             app.ui.conversation_panel.scroll_to_bottom();
-            return;
+            break;
         }
-    };
-    if !app
-        .ui
-        .input_panel
-        .add_image(attachment, image.width, image.height)
-    {
-        app.agent_loop
-            .session
-            .conversation
-            .lock()
-            .unwrap()
-            .add_warning_string(format!(
-                "cannot paste more than {} images into one message",
-                crate::commands::MAX_IMAGES_PER_MESSAGE
-            ));
-        app.ui.conversation_panel.scroll_to_bottom();
     }
     update_completions(app);
 }
