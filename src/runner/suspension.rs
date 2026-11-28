@@ -141,7 +141,10 @@ impl TurnRunner {
                     RunnerPolicy::Llm(p) => {
                         let (light, full) = {
                             let conv = conversation.lock().unwrap();
-                            classify::build_classifier_context(&conv.items().collect::<Vec<_>>())
+                            classify::build_classifier_context(
+                                &conv.items().collect::<Vec<_>>(),
+                                conv.delegated_task_index,
+                            )
                         };
                         classify::classify_llm_with_ask(
                             &crate::classifier::ClassifyContext {

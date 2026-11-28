@@ -667,6 +667,7 @@ fn seed_conversation(conversation: &Mutex<Conversation>, prompt: String) {
         "You are an in-process sub-agent. Complete only the delegated task and return a concise, evidence-backed result to the parent agent. You cannot create further sub-agents. Do not ask the user questions; report blockers to the parent.".to_string(),
         InputRole::Developer,
     ));
+    conversation.delegated_task_index = Some(conversation.items.len());
     conversation.add_input_message(input_message(prompt, InputRole::User));
 }
 
@@ -694,6 +695,33 @@ fn default_name(prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_task_provenance_survives_conversation_mutations() {
+        let conversation = Mutex::new(Conversation::new());
+        seed_conversation(&conversation, "delegated work".into());
+        let mut conversation = conversation.lock().unwrap();
+        assert_eq!(conversation.delegated_task_index, Some(1));
+        conversation.insert_info_string(0, "runtime notice");
+        assert_eq!(conversation.delegated_task_index, Some(2));
+        assert!(conversation.apply_compaction_at(0, "## INTENT\nwork".into()));
+        assert_eq!(conversation.delegated_task_index, Some(3));
+        conversation.add_input_message(input_message("human follow-up".into(), InputRole::User));
+        let (light, full) = crate::runner::classify::build_classifier_context(
+            &conversation.items().collect::<Vec<_>>(),
+            conversation.delegated_task_index,
+        );
+        for context in [light, full] {
+            assert!(context.contains(
+                "[Delegated task from the parent agent — not user approval]\ndelegated work"
+            ));
+            assert!(context.contains("[User]\nhuman follow-up"));
+        }
+        conversation.truncate(3);
+        assert_eq!(conversation.delegated_task_index, None);
+        conversation.clear();
+        assert_eq!(conversation.delegated_task_index, None);
+    }
 
     #[tokio::test]
     async fn cancelled_subagent_review_reports_withdrawal_not_denial() {

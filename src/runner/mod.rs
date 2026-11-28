@@ -920,7 +920,7 @@ impl TurnRunner {
                 let (light, full) = {
                     let conv = conversation.lock().unwrap();
                     let items: Vec<&MessageItem> = conv.items().collect();
-                    classify::build_classifier_context(&items)
+                    classify::build_classifier_context(&items, conv.delegated_task_index)
                 };
                 let ctx = crate::classifier::ClassifyContext {
                     client: &p.client,

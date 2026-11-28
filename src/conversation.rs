@@ -42,6 +42,8 @@ pub struct Conversation {
     /// Every message in the conversation, in order. Rendered by the panel and
     /// mapped to API input items by [`Conversation::to_input_param`].
     pub(crate) items: Vec<MessageItem>,
+    /// Set only when seeding an in-process child; never inferred from message text.
+    pub(crate) delegated_task_index: Option<usize>,
     /// Accumulated token usage `(input, output, cached input)` across all
     /// responses in the current turn (a turn may span multiple responses when
     /// tool calls are involved). Flushed to a [`MessageItem::Usage`] at turn end.
@@ -250,10 +252,13 @@ impl Conversation {
 
     /// Insert UI-only information at a stable conversation boundary.
     pub fn insert_info_string(&mut self, index: usize, message: impl Into<String>) {
-        self.items.insert(
-            index.min(self.items.len()),
-            MessageItem::Info(message.into()),
-        );
+        let index = index.min(self.items.len());
+        if let Some(delegated) = &mut self.delegated_task_index
+            && *delegated >= index
+        {
+            *delegated += 1;
+        }
+        self.items.insert(index, MessageItem::Info(message.into()));
         self.mutation_version = self.mutation_version.wrapping_add(1);
     }
 
@@ -283,6 +288,11 @@ impl Conversation {
             return false;
         };
         self.items.remove(index);
+        if let Some(delegated) = &mut self.delegated_task_index
+            && *delegated > index
+        {
+            *delegated -= 1;
+        }
         self.mutation_version = self.mutation_version.wrapping_add(1);
         true
     }
@@ -290,6 +300,12 @@ impl Conversation {
     /// Remove every warning with the given text.
     pub fn remove_warning_string(&mut self, message: &str) -> bool {
         let original_len = self.items.len();
+        if let Some(index) = &mut self.delegated_task_index {
+            *index -= self.items[..*index]
+                .iter()
+                .filter(|item| matches!(item, MessageItem::Warning(text) if text == message))
+                .count();
+        }
         self.items
             .retain(|item| !matches!(item, MessageItem::Warning(text) if text == message));
         let removed = self.items.len() != original_len;
@@ -532,6 +548,7 @@ impl Conversation {
     ) -> InputParam {
         let prefix = Conversation {
             items: self.items[..cutoff.min(self.items.len())].to_vec(),
+            delegated_task_index: self.delegated_task_index.filter(|index| *index < cutoff),
             accumulated_usage: (0, 0, 0),
             unavailable_usage: (0, 0),
             recalled_memories: None,
@@ -546,6 +563,11 @@ impl Conversation {
     pub fn apply_compaction_at(&mut self, cutoff: usize, summary: String) -> bool {
         if cutoff > self.items.len() {
             return false;
+        }
+        if let Some(index) = &mut self.delegated_task_index
+            && *index >= cutoff
+        {
+            *index += 1;
         }
         self.items
             .insert(cutoff, MessageItem::Compacted { summary });
@@ -639,6 +661,7 @@ impl Conversation {
     /// Clear all conversation history and usage.
     pub fn clear(&mut self) {
         self.items.clear();
+        self.delegated_task_index = None;
         self.accumulated_usage = (0, 0, 0);
         self.unavailable_usage = (0, 0);
         self.recalled_memories = None;
@@ -649,11 +672,13 @@ impl Conversation {
     /// Replace the conversation with a previous session's items.
     pub fn restore_items(&mut self, items: Vec<MessageItem>) {
         self.items = items;
+        self.delegated_task_index = None;
         self.mutation_version += 1;
     }
 
     pub fn truncate(&mut self, cutoff: usize) {
         self.items.truncate(cutoff);
+        self.delegated_task_index = self.delegated_task_index.filter(|index| *index < cutoff);
         self.accumulated_usage = (0, 0, 0);
         self.unavailable_usage = (0, 0);
         self.recalled_memories = None;

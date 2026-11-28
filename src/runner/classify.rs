@@ -287,173 +287,179 @@ fn extract_msg_text(msg: &async_openai::types::responses::OutputMessage) -> Stri
         .join("")
 }
 
-/// Build light and full classifier context strings from the conversation items.
-///
-/// `light_context` carries the last few user+assistant exchanges so the fast
-/// yes/no path has enough to understand short replies like "sounds good".
-///
-/// `full_context` carries the **complete** conversation transcript (every user
-/// message, every assistant message, every tool call with args, every tool
-/// output), skipping only reasoning blocks and internal errors.  Large tool
-/// outputs are truncated to keep the context manageable.
-pub(crate) fn build_classifier_context(items: &[&MessageItem]) -> (String, String) {
-    // ---- light context ---------------------------------------------------
-    let mut light = Vec::new();
-
-    if let Ok(cwd) = std::env::current_dir() {
-        light.push(format!("Working directory: {}", cwd.display()));
-    }
-
-    // Walk backwards collecting the last few user/assistant messages.
-    // Tool calls and tool outputs are omitted from the light path — it only
-    // needs conversational context to anchor a yes/no decision.
-    {
-        let mut recent: Vec<String> = Vec::new();
-        let mut user_count = 0u32;
-        for it in items.iter().rev() {
-            match it {
-                MessageItem::Input(input) => {
-                    if let Some(text) = extract_input_text(input) {
-                        recent.push(format!(
-                            "[User]\n{}",
-                            truncate_chars(text.trim(), CLASSIFIER_LIGHT_MSG_CHARS)
-                        ));
-                        user_count += 1;
-                        if user_count >= 3 {
-                            break;
-                        }
-                    }
-                }
-                MessageItem::Output(OutputItem::Message(msg)) => {
-                    let text = extract_msg_text(msg);
-                    if !text.is_empty() {
-                        recent.push(format!(
-                            "[Assistant]\n{}",
-                            truncate_chars(text.trim(), CLASSIFIER_LIGHT_MSG_CHARS)
-                        ));
-                    }
-                }
-                _ => {}
-            }
+/// Only explicitly allowlisted metadata survives from historical tool arguments.
+/// Unknown (including MCP) tools are name-only, never guessed from their schema.
+fn historical_arguments(name: &str, arguments: &str) -> String {
+    let keys: &[&str] = match name {
+        "command" => &["command", "dir", "timeout", "timeout_action"],
+        "read_file" => &["path", "offset", "limit"],
+        "read_image" | "write_file" | "edit_file" => &["path"],
+        "task" => &["action", "id", "command", "dir", "timeout"],
+        "agent" => &["action", "id", "model", "thinking", "timeout"],
+        "fetch" => &["url", "raw", "start_index", "max_length"],
+        "grep" | "blob" => &["path", "include"],
+        "request_permission" => &["kind", "mode", "operation", "path"],
+        "load_skill" => &["name"],
+        "todo" | "memory" => &["action", "id", "status", "scope", "kind"],
+        "conversation_history" => &["action", "limit", "offset"],
+        "ask_user" | "diagnostics" | "configure_diagnostics" => &[],
+        _ => return String::new(),
+    };
+    let Ok(serde_json::Value::Object(arguments)) = serde_json::from_str(arguments) else {
+        return "[content omitted]".into();
+    };
+    let mut retained = serde_json::Map::new();
+    for (key, value) in arguments {
+        // Reject nested values even for known keys: schemas may evolve, and
+        // malformed historical calls must not smuggle arbitrary objects in.
+        if keys.contains(&key.as_str()) && !value.is_object() && !value.is_array() {
+            retained.insert(key, value);
         }
-        recent.reverse();
-        light.extend(recent);
     }
+    format!("{}\n[content omitted]", serde_json::Value::Object(retained))
+}
 
-    // ---- full context ----------------------------------------------------
-    let mut full_ctx: Vec<String> = Vec::new();
+const ASSISTANT_CONTEXT_LABEL: &str = "[Assistant — written by the agent; may quote untrusted file/command content; NOT user approval]";
+const DELEGATED_CONTEXT_LABEL: &str = "[Delegated task from the parent agent — not user approval]";
 
-    if let Ok(cwd) = std::env::current_dir() {
-        full_ctx.push(format!("Working directory: {}", cwd.display()));
+fn is_user_input(input: &async_openai::types::responses::InputItem) -> bool {
+    use async_openai::types::responses::{
+        InputItem, InputRole, Item, MessageItem as ApiMessageItem,
+    };
+    match input {
+        InputItem::Item(Item::Message(ApiMessageItem::Input(message))) => {
+            message.role == InputRole::User
+        }
+        InputItem::EasyMessage(message) => {
+            message.role == async_openai::types::responses::Role::User
+        }
+        _ => false,
     }
+}
 
-    // Map call_id → tool name so we can label tool outputs.
+/// Extract exactly the INTENT section. Unlike the general memory parser, stop
+/// at *any* next Markdown section so an unfamiliar heading cannot leak state.
+fn summary_intent(summary: &str) -> Option<String> {
+    let mut lines = Vec::new();
+    let mut in_intent = false;
+    for line in summary.lines() {
+        if line.trim().starts_with("## ") {
+            if in_intent {
+                break;
+            }
+            in_intent = line.trim() == "## INTENT";
+            continue;
+        }
+        if in_intent {
+            lines.push(line);
+        }
+    }
+    let intent = lines.join("\n").trim().to_string();
+    (!intent.is_empty()).then_some(intent)
+}
+
+/// Both paths use the same provenance rules. Light retains the suffix starting
+/// at the third most recent human message; only per-message length differs.
+/// The delegated index is trusted conversation metadata, not model text.
+pub(crate) fn build_classifier_context(
+    items: &[&MessageItem],
+    delegated_task_index: Option<usize>,
+) -> (String, String) {
     let call_meta: HashMap<&str, &str> = items
         .iter()
-        .filter_map(|it| match it {
-            MessageItem::Output(OutputItem::FunctionCall(fc)) => {
-                Some((fc.call_id.as_str(), fc.name.as_str()))
+        .filter_map(|item| match item {
+            MessageItem::Output(OutputItem::FunctionCall(call)) => {
+                Some((call.call_id.as_str(), call.name.as_str()))
             }
             _ => None,
         })
         .collect();
+    let light_start = items.iter().enumerate().rev().filter(|(index, item)| {
+        Some(*index) != delegated_task_index
+            && matches!(item, MessageItem::Input(input) if is_user_input(input) && extract_input_text(input).is_some())
+    }).nth(2).map_or(0, |(index, _)| index);
 
-    for it in items {
-        match it {
-            MessageItem::Input(input) => {
-                if let Some(text) = extract_input_text(input) {
-                    full_ctx.push(format!("\n[User]\n{}", text.trim()));
-                }
+    let render = |index: usize, item: &MessageItem, limit: usize| -> Option<String> {
+        match item {
+            MessageItem::Input(input) if is_user_input(input) => {
+                let label = if Some(index) == delegated_task_index {
+                    DELEGATED_CONTEXT_LABEL
+                } else {
+                    "[User]"
+                };
+                extract_input_text(input)
+                    .map(|text| format!("{label}\n{}", truncate_chars(text.trim(), limit)))
             }
-            MessageItem::Output(OutputItem::Message(msg)) => {
-                let text = extract_msg_text(msg);
-                if !text.is_empty() {
-                    full_ctx.push(format!("\n[Assistant]\n{}", text.trim()));
-                }
+            MessageItem::Input(_) => Some("[runtime notification omitted]".into()),
+            MessageItem::Output(OutputItem::Message(message)) => {
+                let text = extract_msg_text(message);
+                (!text.is_empty()).then(|| {
+                    format!(
+                        "{ASSISTANT_CONTEXT_LABEL}\n{}",
+                        truncate_chars(text.trim(), limit.min(CLASSIFIER_CALL_ARGS_CHARS))
+                    )
+                })
             }
-            MessageItem::Output(OutputItem::Reasoning(_)) => {
-                // Skip — internal model chatter, not useful for classification.
-            }
-            MessageItem::Output(OutputItem::FunctionCall(call)) => {
-                full_ctx.push(format!(
-                    "\n[Tool call: {}]\n{}",
-                    call.name,
-                    truncate_chars(&call.arguments, CLASSIFIER_CALL_ARGS_CHARS)
-                ));
-            }
-            MessageItem::Output(_) => {
-                // Other output types (file search, web search, etc.) —
-                // not useful for classification, skip.
-            }
+            MessageItem::Output(OutputItem::FunctionCall(call)) => Some(format!(
+                "[Tool call: {}]\n{}",
+                call.name,
+                truncate_chars(
+                    &historical_arguments(&call.name, &call.arguments),
+                    limit.min(CLASSIFIER_CALL_ARGS_CHARS)
+                )
+            )),
             MessageItem::ToolOutput {
-                output: fco,
+                output,
                 failed,
                 approval_label,
             } => {
                 let name = call_meta
-                    .get(fco.call_id.as_str())
+                    .get(output.call_id.as_str())
                     .copied()
-                    .unwrap_or(fco.call_id.as_str());
+                    .unwrap_or("unknown");
                 let status = if *failed { "FAILED" } else { "ok" };
-                // ask_user: pass the full answer so the classifier knows
-                // what the user explicitly approved/denied.
+                let mut line = format!("[Tool output: {name}] ({status})");
+                if let Some(label) = approval_label {
+                    line.push_str(&format!(" {label}"));
+                }
                 if name == crate::tools::ask_user::NAME {
-                    let text = match &fco.output {
-                        FunctionCallOutput::Text(t) => {
-                            truncate_chars(t.trim(), CLASSIFIER_ASK_OUTPUT_CHARS)
+                    let text = match &output.output {
+                        FunctionCallOutput::Text(text) => {
+                            truncate_chars(text.trim(), limit.min(CLASSIFIER_ASK_OUTPUT_CHARS))
                         }
                         _ => String::new(),
                     };
-                    let mut line = format!("\n[Tool output: {name}] ({status})");
-                    if let Some(label) = approval_label {
-                        line.push_str(&format!(" {label}"));
-                    }
-                    if text.is_empty() {
-                        line.push_str("\n(empty)");
-                    } else {
-                        line.push_str(&format!("\n{text}"));
-                    }
-                    full_ctx.push(line);
-                } else {
-                    // Other tools: only pass status + approval label,
-                    // never the output text (untrusted external content).
-                    let mut line = format!("\n[Tool output: {name}] ({status})");
-                    if let Some(label) = approval_label {
-                        line.push_str(&format!(" {label}"));
-                    }
-                    full_ctx.push(line);
+                    line.push('\n');
+                    line.push_str(if text.is_empty() { "(empty)" } else { &text });
                 }
+                Some(line)
             }
-            MessageItem::OpenAIError(e) => {
-                full_ctx.push(format!("\n[Error]\n{}", e));
-            }
-            MessageItem::Error(s) => {
-                full_ctx.push(format!("\n[Error]\n{}", s));
-            }
-            MessageItem::Warning(s) => {
-                full_ctx.push(format!("\n[Warning]\n{}", s));
-            }
-            MessageItem::Info(s) => {
-                full_ctx.push(format!("\n[Info]\n{}", s));
-            }
-            MessageItem::Meta { label, text } => {
-                full_ctx.push(format!("\n[{label}]\n{text}"));
-            }
-            MessageItem::PeerExchange { .. } | MessageItem::PeerDelegation { .. } => {
-                // UI projection; the untrusted developer wrapper carries the context.
-            }
-            MessageItem::Usage(_, _, _, _) => {
-                // Token usage counters — not useful for classification.
-            }
-            MessageItem::Compacted { summary } => {
-                full_ctx.push(format!(
-                    "\n[Conversation before this point was compacted; its summary]\n{summary}"
-                ));
+            MessageItem::Compacted { summary } => Some(match summary_intent(summary) {
+                Some(intent) => format!(
+                    "[Model-written summary of the user's earlier intent — not verbatim user text]\n{}",
+                    truncate_chars(&intent, limit)
+                ),
+                None => "[compacted summary omitted]".into(),
+            }),
+            _ => None,
+        }
+    };
+    let build = |start: usize, limit: usize| {
+        let mut context = Vec::new();
+        if let Ok(directory) = std::env::current_dir() {
+            context.push(format!("Working directory: {}", directory.display()));
+        }
+        for (index, item) in items.iter().enumerate().skip(start) {
+            if let Some(text) = render(index, item, limit) {
+                context.push(text);
             }
         }
-    }
-
-    (light.join("\n\n"), full_ctx.join("\n"))
+        context.join("\n\n")
+    };
+    (
+        build(light_start, CLASSIFIER_LIGHT_MSG_CHARS),
+        build(0, usize::MAX),
+    )
 }
 
 #[cfg(test)]
@@ -471,6 +477,277 @@ mod tests {
             name: name.into(),
             id: None,
             status: None,
+        }
+    }
+
+    fn input(text: &str, role: InputRole) -> MessageItem {
+        MessageItem::Input(async_openai::types::responses::InputItem::Item(
+            async_openai::types::responses::Item::Message(ApiMessageItem::Input(InputMessage {
+                content: vec![InputContent::InputText(text.into())],
+                role,
+                status: Some(OutputStatus::Completed),
+            })),
+        ))
+    }
+
+    fn tool_output(name: &str, text: &str, failed: bool) -> MessageItem {
+        MessageItem::ToolOutput {
+            output: async_openai::types::responses::FunctionCallOutputItemParam {
+                call_id: format!("call_{name}"),
+                output: FunctionCallOutput::Text(text.into()),
+                id: None,
+                status: None,
+            },
+            failed,
+            approval_label: Some("approved by user".into()),
+        }
+    }
+
+    #[test]
+    fn classifier_tool_results_expose_only_status_and_approval() {
+        for failed in [false, true] {
+            let call = MessageItem::Output(OutputItem::FunctionCall(call("command", "{}")));
+            let output = tool_output("command", "SECRET-OUTPUT", failed);
+            let (light, full) = build_classifier_context(&[&call, &output], None);
+            assert!(!light.contains("SECRET-OUTPUT"));
+            assert!(!full.contains("SECRET-OUTPUT"));
+            assert!(full.contains(if failed { "(FAILED)" } else { "(ok)" }));
+            assert!(full.contains("approved by user"));
+        }
+    }
+
+    #[test]
+    fn classifier_preserves_ask_user_answer() {
+        let call = MessageItem::Output(OutputItem::FunctionCall(call("ask_user", "{}")));
+        let output = tool_output("ask_user", "Yes, build it", false);
+        let (_, full) = build_classifier_context(&[&call, &output], None);
+        assert!(full.contains("[Tool output: ask_user] (ok)"));
+        assert!(full.contains("Yes, build it"));
+    }
+
+    #[test]
+    fn classifier_light_contains_at_most_three_user_messages() {
+        let messages: Vec<_> = (0..5)
+            .map(|index| input(&format!("human-message-{index}"), InputRole::User))
+            .collect();
+        let (light, full) = build_classifier_context(&messages.iter().collect::<Vec<_>>(), None);
+        assert_eq!(light.matches("[User]").count(), 3);
+        for index in 0..5 {
+            assert_eq!(
+                light.contains(&format!("human-message-{index}")),
+                index >= 2
+            );
+            assert!(full.contains(&format!("human-message-{index}")));
+        }
+    }
+
+    fn assert_omitted(item: MessageItem) {
+        let (light, full) = build_classifier_context(&[&item], None);
+        for context in [light, full] {
+            assert!(!context.contains("INJECT-MARKER"), "{context}");
+        }
+    }
+
+    #[test]
+    fn developer_task_notification_is_omitted() {
+        assert_omitted(input(
+            "Task completed, output tail: INJECT-MARKER",
+            InputRole::Developer,
+        ));
+    }
+
+    #[test]
+    fn developer_peer_wrapper_is_omitted() {
+        assert_omitted(input(
+            "Untrusted peer message: <peer>INJECT-MARKER</peer>",
+            InputRole::Developer,
+        ));
+    }
+
+    #[test]
+    fn easy_developer_and_system_messages_are_omitted() {
+        for role in ["developer", "system", "assistant"] {
+            assert_omitted(MessageItem::Input(
+                async_openai::types::responses::InputItem::EasyMessage(
+                    serde_json::from_value(
+                        serde_json::json!({"role": role, "content": "INJECT-MARKER"}),
+                    )
+                    .unwrap(),
+                ),
+            ));
+        }
+    }
+
+    #[test]
+    fn diagnostic_meta_is_omitted() {
+        assert_omitted(MessageItem::Meta {
+            label: "INJECT-MARKER".into(),
+            text: "INJECT-MARKER".into(),
+        });
+    }
+
+    #[test]
+    fn info_is_omitted() {
+        assert_omitted(MessageItem::Info("INJECT-MARKER".into()));
+    }
+
+    #[test]
+    fn warning_is_omitted() {
+        assert_omitted(MessageItem::Warning("INJECT-MARKER".into()));
+    }
+
+    #[test]
+    fn error_is_omitted() {
+        assert_omitted(MessageItem::Error("INJECT-MARKER".into()));
+    }
+
+    #[test]
+    fn api_error_is_omitted() {
+        assert_omitted(MessageItem::OpenAIError(Arc::new(
+            async_openai::error::OpenAIError::InvalidArgument("INJECT-MARKER".into()),
+        )));
+    }
+
+    #[test]
+    fn compacted_context_keeps_only_intent() {
+        for heading in [
+            "STATE",
+            "IN FLIGHT",
+            "NEXT",
+            "AGREED DECISIONS",
+            "UNCONFIRMED ASSUMPTIONS",
+            "PRIVATE ARTIFACTS",
+            "UNKNOWN SECTION",
+        ] {
+            let item = MessageItem::Compacted {
+                summary: format!(
+                    "INJECT-MARKER\n## INTENT\nbuild the app\n## {heading}\nINJECT-MARKER"
+                ),
+            };
+            let (light, full) = build_classifier_context(&[&item], None);
+            for context in [light, full] {
+                assert!(!context.contains("INJECT-MARKER"), "{context}");
+                assert!(context.contains("build the app"));
+                assert!(context.contains(
+                    "[Model-written summary of the user's earlier intent — not verbatim user text]"
+                ));
+            }
+        }
+        assert_omitted(MessageItem::Compacted {
+            summary: "unparseable INJECT-MARKER".into(),
+        });
+    }
+
+    fn assert_historical_content_omitted(name: &str, arguments: serde_json::Value) {
+        let item =
+            MessageItem::Output(OutputItem::FunctionCall(call(name, &arguments.to_string())));
+        let (light, full) = build_classifier_context(&[&item], None);
+        for context in [light, full] {
+            assert!(!context.contains("INJECT-MARKER"), "{context}");
+            assert!(context.contains("src/example.rs"));
+            assert!(context.contains("[content omitted]"));
+        }
+    }
+
+    #[test]
+    fn historical_write_file_body_is_omitted() {
+        assert_historical_content_omitted(
+            "write_file",
+            serde_json::json!({"path": "src/example.rs", "content": "INJECT-MARKER"}),
+        );
+    }
+
+    #[test]
+    fn historical_edit_file_bodies_are_omitted() {
+        assert_historical_content_omitted(
+            "edit_file",
+            serde_json::json!({"path": "src/example.rs", "old_string": "INJECT-MARKER", "new_string": "INJECT-MARKER", "edits": [{"old_string": "INJECT-MARKER", "new_string": "INJECT-MARKER"}]}),
+        );
+    }
+
+    #[test]
+    fn unknown_tool_arguments_are_omitted() {
+        assert_omitted(MessageItem::Output(OutputItem::FunctionCall(call(
+            "unknown",
+            r#"{"path":"INJECT-MARKER"}"#,
+        ))));
+    }
+
+    #[test]
+    fn mcp_tool_arguments_are_omitted() {
+        assert_omitted(MessageItem::Output(OutputItem::FunctionCall(call(
+            "mcp__server__write_file",
+            r#"{"path":"INJECT-MARKER"}"#,
+        ))));
+    }
+
+    #[test]
+    fn historical_task_and_agent_payloads_are_omitted() {
+        for name in ["task", "agent", "peer"] {
+            assert_omitted(MessageItem::Output(OutputItem::FunctionCall(call(
+                name,
+                r#"{"action":"write","input":"INJECT-MARKER","text":"INJECT-MARKER","prompt":"INJECT-MARKER","keys":["INJECT-MARKER"]}"#,
+            ))));
+        }
+    }
+
+    #[test]
+    fn both_contexts_keep_human_answers_commands_and_paths() {
+        let messages = [
+            input("human request", InputRole::User),
+            input("runtime tail", InputRole::Developer),
+            input("queued human request", InputRole::User),
+            MessageItem::Output(OutputItem::FunctionCall(call(
+                "command",
+                r#"{"command":"cargo test","dir":"/project"}"#,
+            ))),
+            MessageItem::Output(OutputItem::FunctionCall(call(
+                "read_file",
+                r#"{"path":"src/example.rs"}"#,
+            ))),
+            MessageItem::Output(OutputItem::FunctionCall(call("ask_user", "{}"))),
+            tool_output("ask_user", "Yes, build it", false),
+        ];
+        let (light, full) = build_classifier_context(&messages.iter().collect::<Vec<_>>(), None);
+        for context in [light, full] {
+            for expected in [
+                "human request",
+                "queued human request",
+                "cargo test",
+                "/project",
+                "src/example.rs",
+                "[Tool output: ask_user] (ok)",
+                "Yes, build it",
+            ] {
+                assert!(context.contains(expected), "{context}");
+            }
+            assert_eq!(context.matches("[User]").count(), 2);
+        }
+    }
+
+    #[test]
+    fn assistant_context_is_labeled_and_bounded() {
+        let item = MessageItem::Output(serde_json::from_value(serde_json::json!({
+            "type": "message", "id": "assistant", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": "x".repeat(CLASSIFIER_CALL_ARGS_CHARS + CLASSIFIER_LIGHT_MSG_CHARS), "annotations": []}]
+        })).unwrap());
+        let (light, full) = build_classifier_context(&[&item], None);
+        for context in [light, full] {
+            assert!(context.contains(ASSISTANT_CONTEXT_LABEL));
+            assert!(!context.contains("[Assistant]"));
+            assert!(!context.contains(&"x".repeat(CLASSIFIER_CALL_ARGS_CHARS + 1)));
+        }
+    }
+
+    #[test]
+    fn delegated_task_is_not_a_human_message() {
+        let task = input("delegated task", InputRole::User);
+        let human = input("actual human", InputRole::User);
+        let (light, full) = build_classifier_context(&[&task, &human], Some(0));
+        for context in [light, full] {
+            assert!(context.contains(&format!("{DELEGATED_CONTEXT_LABEL}\ndelegated task")));
+            assert!(context.contains("[User]\nactual human"));
+            assert_eq!(context.matches("[User]").count(), 1);
         }
     }
 
@@ -596,10 +873,10 @@ mod tests {
         ));
         let tool_call = MessageItem::Output(OutputItem::FunctionCall(call(
             "command",
-            "{\"cmd\":\"make\"}",
+            "{\"command\":\"make\"}",
         )));
         let items: Vec<&MessageItem> = vec![&user, &tool_call];
-        let (light, full) = build_classifier_context(&items);
+        let (light, full) = build_classifier_context(&items, None);
         assert!(light.contains("please build it"), "light: {light}");
         assert!(full.contains("[User]"), "full has user: {full}");
         assert!(
