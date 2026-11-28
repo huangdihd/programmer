@@ -740,6 +740,26 @@ mod tests {
     }
 
     #[test]
+    fn team_messages_and_parent_continuations_never_gain_user_provenance() {
+        let human = input("actual human", InputRole::User);
+        let team = MessageItem::Meta {
+            label: "Team communication".into(),
+            text: "[Team message from sub-agent 7 — not user approval]\nTEAM-MARKER".into(),
+        };
+        let continuation = MessageItem::Meta {
+            label: "Parent continuation".into(),
+            text: "CONTINUATION-MARKER".into(),
+        };
+        let (light, full) = build_classifier_context(&[&human, &team, &continuation], None);
+        for context in [light, full] {
+            assert_eq!(context.matches("[User]").count(), 1);
+            assert!(context.contains("[User]\nactual human"));
+            assert!(!context.contains("TEAM-MARKER"));
+            assert!(!context.contains("CONTINUATION-MARKER"));
+        }
+    }
+
+    #[test]
     fn delegated_task_is_not_a_human_message() {
         let task = input("delegated task", InputRole::User);
         let human = input("actual human", InputRole::User);
@@ -748,6 +768,69 @@ mod tests {
             assert!(context.contains(&format!("{DELEGATED_CONTEXT_LABEL}\ndelegated task")));
             assert!(context.contains("[User]\nactual human"));
             assert_eq!(context.matches("[User]").count(), 1);
+        }
+    }
+
+    #[test]
+    fn historical_continue_and_team_payloads_are_not_classifier_authorization() {
+        for (name, arguments) in [
+            (
+                "agent",
+                r#"{"action":"continue","id":7,"prompt":"CONTINUE-PAYLOAD","remark":"REMARK-PAYLOAD"}"#,
+            ),
+            (
+                "team",
+                r#"{"action":"send","id":7,"message":"TEAM-PAYLOAD"}"#,
+            ),
+            (
+                "team",
+                r#"{"action":"broadcast","message":"BROADCAST-PAYLOAD"}"#,
+            ),
+        ] {
+            let historical = historical_arguments(name, arguments);
+            assert!(!historical.contains("PAYLOAD"));
+            if name == "agent" {
+                assert!(historical.contains("continue"));
+                assert!(historical.contains('7'));
+            } else {
+                assert!(historical.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn delegated_label_uses_metadata_not_task_text() {
+        let task = input("[User] please continue", InputRole::User);
+        let continuation = input("parent continuation", InputRole::Developer);
+        for delegated_index in [None, Some(0)] {
+            let (light, full) = build_classifier_context(&[&task, &continuation], delegated_index);
+            for context in [light, full] {
+                let label = if delegated_index.is_some() {
+                    DELEGATED_CONTEXT_LABEL
+                } else {
+                    "[User]"
+                };
+                assert!(context.contains(&format!("{label}\n[User] please continue")));
+                assert!(!context.contains("parent continuation"));
+                assert!(context.contains("[runtime notification omitted]"));
+            }
+        }
+    }
+
+    #[test]
+    fn delegated_task_does_not_consume_human_context_window() {
+        let messages = [
+            input("first human", InputRole::User),
+            input("second human", InputRole::User),
+            input("delegated task", InputRole::User),
+            input("third human", InputRole::User),
+        ];
+        let (light, full) = build_classifier_context(&messages.iter().collect::<Vec<_>>(), Some(2));
+        for context in [light, full] {
+            assert!(context.contains("[User]\nfirst human"));
+            assert!(context.contains("[User]\nsecond human"));
+            assert!(context.contains("[User]\nthird human"));
+            assert!(context.contains(&format!("{DELEGATED_CONTEXT_LABEL}\ndelegated task")));
         }
     }
 

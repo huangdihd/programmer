@@ -65,7 +65,16 @@ Key features beyond the chat loop:
   sidebar row showing the running phase (tagged with the agent id so it never touches the
   main turn's status bar), and the same automatic memory association as the main session
   (child runners resolve the configured `memory_model` target rather than inheriting a
-  resolved client, so a per-agent model override does not disable recall).
+  resolved client, so a per-agent model override does not disable recall). `agent models`
+  reports default/current models and provider counts; its optional `query` matches all
+  whitespace-separated words case-insensitively and returns at most 50 sorted choices.
+  `continue` resumes terminal children with their live conversation
+  (restored snapshots contain results only). Child-only `team` supports direct text delivery
+  and blocking parent questions; parent `agent reply` releases the wait. Team inboxes are
+  process-local and volatile; delivered messages become runtime-authored conversation items
+  at request boundaries after tool outputs. The sidebar reuses phase text for waiting status.
+  Headless turns have no idle responder: pending questions fail explicitly when the parent
+  turn ends.
 - **Todo list**: per-session task tracking with a `todo` tool and a sidebar panel.
 - **Diagnostics pipeline**: IDE-style error/warning feedback after edits (command + LSP backends).
 - **Slash-commands**: `/init`, `/model`, `/mode`, `/skill`, `/mcp`, `/todo`, etc. with tab-completion.

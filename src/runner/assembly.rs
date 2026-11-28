@@ -68,7 +68,8 @@ pub(crate) fn resolve_memory_model(
 }
 
 /// Local access scope, checkpoints and history remain explicit at the caller.
-/// Extra providers grant capabilities (delegation/peers); children pass none.
+/// Extra providers grant capabilities: parents get delegation/peers, children
+/// get only internal team communication.
 pub(crate) struct AgentSpec {
     pub client: Client<OpenAIConfig>,
     pub model_name: String,
@@ -114,6 +115,7 @@ impl AgentSpec {
             stream_retry_limit: crate::consts::MAX_STREAM_RETRIES,
             max_steps: self.max_steps,
             tool_filter: Default::default(),
+            team_inbox: None,
             metrics: Default::default(),
         }
     }
@@ -171,9 +173,64 @@ mod tests {
                     .iter()
                     .any(|name| name == "agent" || name == "peer_session")
             );
+            assert!(!names.iter().any(|name| name == "team"));
             assert_eq!(runner.memory_model.is_some(), enabled);
             assert_eq!(runner.max_steps, Some(7));
             assert!(runner.hooks.is_empty());
+        }
+    }
+
+    #[test]
+    fn child_team_provider_does_not_grant_parent_tools() {
+        let mut specification = spec(false);
+        specification.extra_providers.push(Arc::new(
+            crate::tools::provider::TeamToolProvider::new(Default::default(), 1),
+        ));
+        let runner = specification.build();
+        let names: Vec<_> = runner
+            .tools
+            .tools()
+            .into_iter()
+            .filter_map(|tool| match tool {
+                async_openai::types::responses::Tool::Function(function) => Some(function.name),
+                _ => None,
+            })
+            .collect();
+        assert!(names.iter().any(|name| name == "team"));
+        assert!(
+            !names
+                .iter()
+                .any(|name| name == "agent" || name == "peer_session")
+        );
+    }
+
+    #[test]
+    fn child_team_tool_obeys_allowlist_and_deny_precedence() {
+        for (allowed, disallowed, expected) in [
+            (vec!["read_*".into()], Vec::new(), false),
+            (vec!["team".into()], Vec::new(), true),
+            (vec!["*".into()], vec!["team".into()], false),
+        ] {
+            let mut specification = spec(false);
+            specification.extra_providers.push(Arc::new(
+                crate::tools::provider::TeamToolProvider::new(Default::default(), 1),
+            ));
+            let mut runner = specification.build();
+            assert!(
+                runner
+                    .set_tool_filter(crate::runner::ToolFilter {
+                        allowed,
+                        disallowed,
+                    })
+                    .is_empty()
+            );
+            assert_eq!(
+                runner.available_tools().iter().any(|tool| matches!(
+                    tool, async_openai::types::responses::Tool::Function(function)
+                        if function.name == "team"
+                )),
+                expected
+            );
         }
     }
 

@@ -1048,29 +1048,29 @@ impl App<'_> {
             self.agent_loop.session.uuid.clone(),
             self.provider_manager.clone(),
         )));
-        Some(
-            AgentSpec {
-                client: client.clone(),
-                model_name,
-                model_str,
-                local,
-                skills: self.agent_loop.skill_registry.clone(),
-                mcp: self.mcp_runtime.connections().cloned(),
-                extra_providers: base_providers,
-                policy,
-                soul: self.config.soul.clone(),
-                coauthor: self.config.git_coauthor.clone(),
-                vision_enabled: self.agent_loop.session.vision_enabled,
-                thinking_level: self.agent_loop.session.thinking_level,
-                memory_model,
-                hooks: crate::runner::hooks::standard_hooks(
-                    self.agent_loop.session.diagnostics_state.clone(),
-                ),
-                stream_retrying: self.agent_loop.cancel.stream_retrying.clone(),
-                max_steps: None,
-            }
-            .build(),
-        )
+        let mut runner = AgentSpec {
+            client: client.clone(),
+            model_name,
+            model_str,
+            local,
+            skills: self.agent_loop.skill_registry.clone(),
+            mcp: self.mcp_runtime.connections().cloned(),
+            extra_providers: base_providers,
+            policy,
+            soul: self.config.soul.clone(),
+            coauthor: self.config.git_coauthor.clone(),
+            vision_enabled: self.agent_loop.session.vision_enabled,
+            thinking_level: self.agent_loop.session.thinking_level,
+            memory_model,
+            hooks: crate::runner::hooks::standard_hooks(
+                self.agent_loop.session.diagnostics_state.clone(),
+            ),
+            stream_retrying: self.agent_loop.cancel.stream_retrying.clone(),
+            max_steps: None,
+        }
+        .build();
+        runner.team_inbox = Some((self.agent_loop.session.agents.clone(), None));
+        Some(runner)
     }
 
     /// Run the application's main loop. Returns the final session UUID.

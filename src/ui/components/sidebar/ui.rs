@@ -767,7 +767,7 @@ impl Sidebar {
     ) {
         for agent in agents {
             let (icon, color) = match agent.status {
-                AgentStatus::Running => ("▶", palette::YELLOW),
+                AgentStatus::Running | AgentStatus::WaitingForParent => ("▶", palette::YELLOW),
                 AgentStatus::Completed => ("✓", palette::GREEN),
                 AgentStatus::Failed => ("✗", palette::RED),
                 AgentStatus::Cancelled => ("⊘", palette::MUTED),
@@ -786,10 +786,14 @@ impl Sidebar {
             let prefix_width = spans_width(&prefix_spans);
             // While a sub-agent runs, its current phase (including the memory
             // model's association pass) is shown next to the elapsed time.
-            let phase = agent
-                .phase
-                .map(|phase| format!(" · {}", phase.label()))
-                .unwrap_or_default();
+            let phase = if agent.status == AgentStatus::WaitingForParent {
+                " · waiting for parent".to_string()
+            } else {
+                agent
+                    .phase
+                    .map(|phase| format!(" · {}", phase.label()))
+                    .unwrap_or_default()
+            };
             let before = lines.len();
             wrapped_item(
                 lines,
@@ -1288,6 +1292,37 @@ mod tests {
     }
 
     #[test]
+    fn waiting_agent_uses_existing_phase_text() {
+        let sidebar = Sidebar::new();
+        let mut lines = Vec::new();
+        let mut targets = Vec::new();
+        sidebar.render_agents(
+            &mut lines,
+            &mut targets,
+            80,
+            &[AgentSnapshot {
+                id: 2,
+                name: "reviewer".into(),
+                prompt: "review".into(),
+                status: AgentStatus::WaitingForParent,
+                elapsed: Duration::ZERO,
+                result: None,
+                phase: Some(crate::runner::RunnerPhase::Associating),
+                pending_question: Some("question".into()),
+                message_summary: String::new(),
+            }],
+        );
+        let text = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("waiting for parent"));
+        assert!(!text.contains("associating"));
+        assert_eq!(lines.len(), targets.len());
+    }
+
+    #[test]
     fn agents_section_shows_live_status_and_label() {
         let mut sidebar = Sidebar::new();
         // Wide enough that the agent row stays on one line, so the phase
@@ -1302,6 +1337,8 @@ mod tests {
             elapsed: Duration::from_secs(3),
             result: None,
             phase: Some(crate::runner::RunnerPhase::Associating),
+            pending_question: None,
+            message_summary: String::new(),
         }];
 
         sidebar.render(

@@ -32,6 +32,7 @@ pub mod read_image;
 pub mod request_permission;
 mod search_budget;
 pub mod task;
+pub mod team;
 pub mod todo;
 pub mod write_file;
 

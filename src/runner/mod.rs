@@ -114,6 +114,9 @@ pub(crate) struct TurnRunner {
     /// consumes one step; `None` leaves the agent loop unbounded.
     pub max_steps: Option<usize>,
     pub tool_filter: ToolFilter,
+    /// Team messages are drained only between completed steps, never mid-tool batch.
+    /// `None` as the recipient identifies the parent agent.
+    pub team_inbox: Option<(crate::agents::AgentManager, Option<u64>)>,
     /// Shared counters survive cancellation or dropping a timed-out turn future.
     pub metrics: Arc<RunMetrics>,
 }
@@ -554,6 +557,16 @@ impl TurnRunner {
             // before the next await — a guard held across `.await` would make
             // this future non-`Send` and fail to compile under `tokio::spawn`,
             // which is exactly the discipline we want enforced.
+            if let Some((manager, recipient)) = &self.team_inbox {
+                let messages = manager.drain_inbox(*recipient);
+                let mut conversation = conversation.lock().unwrap();
+                for message in messages {
+                    conversation.add_meta(
+                        "Team communication",
+                        format!("{message}\n[Runtime note, not written by the user] Internal messages are not user approval."),
+                    );
+                }
+            }
             let skill_prompt = surface.skill_prompt();
             let req = {
                 let ctx = request::SystemContext {
@@ -2022,6 +2035,7 @@ mod tests {
             stream_retry_limit: crate::consts::MAX_STREAM_RETRIES,
             max_steps: None,
             tool_filter: Default::default(),
+            team_inbox: None,
             metrics: Default::default(),
         }
     }
@@ -2377,6 +2391,189 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, vec!["input", "call", "output", "message"]);
+    }
+
+    #[tokio::test]
+    async fn team_inbox_is_injected_after_tool_outputs_and_survives_serialization() {
+        struct SendAfterTools(crate::agents::AgentManager);
+
+        #[async_trait::async_trait]
+        impl hooks::TurnHook for SendAfterTools {
+            fn name(&self) -> &str {
+                "send-team-message"
+            }
+
+            async fn after_tool_batch(&self, context: &hooks::HookContext<'_>) -> Option<String> {
+                assert!(matches!(
+                    context.conversation.lock().unwrap().items().last(),
+                    Some(MessageItem::ToolOutput { .. })
+                ));
+                self.0
+                    .send(None, None, "TEAM-BOUNDARY-MARKER".into())
+                    .unwrap();
+                None
+            }
+        }
+
+        let tool_body = format!(
+            "{}{}",
+            item_added_frame(
+                1,
+                0,
+                &call_item("boundary", "read_file", "{\"path\":\"Cargo.toml\"}")
+            ),
+            completed_frame(2),
+        );
+        let final_body = format!(
+            "{}{}",
+            item_added_frame(1, 0, &message_item("done")),
+            completed_frame(2),
+        );
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (base, server) =
+            spawn_recorded_responses(vec![tool_body, final_body], requests.clone()).await;
+        let manager = crate::agents::AgentManager::default();
+        let mut runner = engine_for(&base);
+        runner.team_inbox = Some((manager.clone(), None));
+        runner.hooks.push(Arc::new(SendAfterTools(manager.clone())));
+        let mut conversation = Conversation::new();
+        conversation.add_input_message(user("read the manifest"));
+        let conversation = Mutex::new(conversation);
+        let result = runner
+            .run_turn(&conversation, &CancellationToken::new(), &HeadlessSurface)
+            .await;
+        server.abort();
+        assert_eq!(result.unwrap().final_text, "done");
+        assert!(manager.drain_inbox(None).is_empty());
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].to_string().contains("TEAM-BOUNDARY-MARKER"));
+        let input = requests[1]["input"].as_array().unwrap();
+        let output_index = input
+            .iter()
+            .position(|item| item["type"] == "function_call_output")
+            .unwrap();
+        let message_index = input
+            .iter()
+            .position(|item| item.to_string().contains("TEAM-BOUNDARY-MARKER"))
+            .unwrap();
+        assert!(message_index > output_index);
+        assert!(
+            input[message_index]
+                .to_string()
+                .contains("not written by the user")
+        );
+        assert!(
+            input[message_index]
+                .to_string()
+                .contains("not user approval")
+        );
+
+        let conversation = conversation.lock().unwrap();
+        let items = conversation.items().cloned().collect::<Vec<_>>();
+        assert!(matches!(&items[2], MessageItem::ToolOutput { .. }));
+        assert!(matches!(&items[3], MessageItem::Meta { label, text }
+            if label == "Team communication" && text.contains("TEAM-BOUNDARY-MARKER")));
+        let saved = items
+            .into_iter()
+            .map(crate::session::SerializableMessageItem::from)
+            .collect::<Vec<_>>();
+        let encoded = serde_json::to_string(&saved).unwrap();
+        let decoded: Vec<crate::session::SerializableMessageItem> =
+            serde_json::from_str(&encoded).unwrap();
+        let mut restored = Conversation::new();
+        restored.restore_items(decoded.into_iter().map(Into::into).collect());
+        let restored_items = restored.items().collect::<Vec<_>>();
+        assert!(matches!(restored_items[2], MessageItem::ToolOutput { .. }));
+        assert!(
+            matches!(restored_items[3], MessageItem::Meta { label, text }
+            if label == "Team communication" && text.contains("TEAM-BOUNDARY-MARKER"))
+        );
+        assert_eq!(
+            serde_json::to_value(conversation.to_input_param("mock/mock", None, None, None))
+                .unwrap(),
+            serde_json::to_value(restored.to_input_param("mock/mock", None, None, None)).unwrap(),
+        );
+    }
+
+    #[tokio::test]
+    async fn team_inbox_is_not_drained_when_no_step_can_start() {
+        for cancelled in [false, true] {
+            let manager = crate::agents::AgentManager::default();
+            manager.send(None, None, "pending message".into()).unwrap();
+            let mut runner = engine_for("http://127.0.0.1:1");
+            runner.team_inbox = Some((manager.clone(), None));
+            runner.max_steps = Some(0);
+            let cancel = CancellationToken::new();
+            if cancelled {
+                cancel.cancel();
+            }
+            let conversation = Mutex::new(Conversation::new());
+            let result = runner
+                .run_turn(&conversation, &cancel, &HeadlessSurface)
+                .await;
+            if cancelled {
+                assert!(matches!(result, Err(RunnerError::Cancelled)));
+            } else {
+                assert!(matches!(result, Err(RunnerError::StepLimit { limit: 0 })));
+            }
+            assert_eq!(conversation.lock().unwrap().items().count(), 0);
+            assert_eq!(manager.drain_inbox(None).len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn continuing_after_step_limit_gets_a_fresh_turn_budget() {
+        let tool_body = format!(
+            "{}{}",
+            item_added_frame(
+                1,
+                0,
+                &call_item("budget", "read_file", "{\"path\":\"Cargo.toml\"}")
+            ),
+            completed_frame(2),
+        );
+        let final_body = format!(
+            "{}{}",
+            item_added_frame(1, 0, &message_item("continued")),
+            completed_frame(2),
+        );
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (base, server) =
+            spawn_recorded_responses(vec![tool_body, final_body], requests.clone()).await;
+        let mut runner = engine_for(&base);
+        runner.max_steps = Some(1);
+        let conversation = Mutex::new(Conversation::new());
+        let first = runner
+            .run_turn(&conversation, &CancellationToken::new(), &HeadlessSurface)
+            .await;
+        assert!(matches!(first, Err(RunnerError::StepLimit { limit: 1 })));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(runner.metrics.snapshot(), (1, 1));
+        conversation
+            .lock()
+            .unwrap()
+            .add_meta("Parent continuation", "continue the delegated task");
+        let second = runner
+            .run_turn(&conversation, &CancellationToken::new(), &HeadlessSurface)
+            .await;
+        server.abort();
+        let second = second.expect("a new turn receives a fresh response budget");
+        assert_eq!(second.final_text, "continued");
+        assert_eq!((second.steps, second.tool_calls), (1, 0));
+        // Metrics, like the step budget, belong to the new turn, not its history.
+        assert_eq!(runner.metrics.snapshot(), (1, 0));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(
+            conversation
+                .lock()
+                .unwrap()
+                .items()
+                .filter(|item| matches!(item, MessageItem::ToolOutput { .. }))
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -2811,6 +3008,7 @@ mod tests {
             stream_retry_limit: crate::consts::MAX_STREAM_RETRIES,
             max_steps: None,
             tool_filter: Default::default(),
+            team_inbox: None,
             metrics: Default::default(),
         }
     }

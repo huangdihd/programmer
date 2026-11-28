@@ -712,6 +712,7 @@ impl HeadlessAgent {
             max_steps: args.max_steps,
         }
         .build();
+        runner.team_inbox = Some((agents.clone(), None));
         for pattern in runner.set_tool_filter(tool_filter) {
             eprintln!("warning: tool pattern '{pattern}' matches no available tools");
         }
@@ -808,6 +809,7 @@ impl HeadlessAgent {
                 self.mode.label()
             ),
         };
+        self.agents.parent_started();
         let result = if let Some((checkpoint, answer)) = resume {
             self.runner
                 .run_turn_from(
@@ -823,6 +825,8 @@ impl HeadlessAgent {
                 .run_turn(&self.conversation, &self.cancel, &surface)
                 .await
         };
+        // Headless has no idle event loop to answer children after this turn.
+        self.agents.parent_finished();
         if let Err(crate::runner::RunnerError::InputRequired { checkpoint }) = &result {
             *self.pending.lock().unwrap() = Some(pending::Pending::tool(
                 (**checkpoint).clone(),
@@ -1537,6 +1541,80 @@ fn normalize_answer(pending: &crate::runner::Pending, answer: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn ended_headless_turn_releases_live_child_question() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut configuration = crate::config::programmer_config::ProgrammerConfig::default();
+        configuration.providers.clear();
+        configuration.providers.insert(
+            "test".into(),
+            crate::config::programmer_config::ProviderConfig {
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                api_key: "unused".into(),
+                models: Some(vec!["test".into()]),
+                default_model: Some("test".into()),
+            },
+        );
+        configuration.default_provider = "test".into();
+        configuration.memory.enabled = false;
+        configuration.mcp_servers.clear();
+        let cancel = crate::cancel::CancellationToken::new();
+        let agent = super::HeadlessAgent::build(
+            &agent_args(&["--model", "test/test"]),
+            configuration,
+            cancel.clone(),
+            std::sync::Arc::new(std::sync::Mutex::new(super::Progress::default())),
+            super::AgentOutputFormat::Json,
+            None,
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+            false,
+        )
+        .await
+        .unwrap();
+        let questions = crate::tools::ask_user::QuestionHandler::default();
+        let context = crate::tools::provider::ToolCtx {
+            questions: &questions,
+            cancel: &cancel,
+            operation_id: crate::cancel::OperationId::UNTAGGED,
+        };
+        let call = serde_json::from_value(serde_json::json!({
+            "type": "function_call", "name": "agent", "call_id": "spawn-child",
+            "arguments": r#"{"action":"spawn","prompt":"wait for instructions"}"#
+        }))
+        .unwrap();
+        agent.runner.tools.call(&call, &context).await.unwrap();
+        let child = agent.agents.snapshot_all().pop().unwrap();
+        let question = agent.agents.ask_parent(child.id, "which file?".into());
+        tokio::pin!(question);
+        assert!(futures::poll!(&mut question).is_pending());
+        // Cancellation gives a deterministic main-turn exit without provider I/O.
+        cancel.cancel();
+        assert!(
+            agent
+                .run_turn(
+                    "stop".into(),
+                    super::InputRole::User,
+                    super::AgentOutputFormat::Json
+                )
+                .await
+                .is_err()
+        );
+        let answer = futures::poll!(&mut question);
+        let std::task::Poll::Ready(Err(error)) = answer else {
+            panic!("ended parent must release the child question: {answer:?}");
+        };
+        assert!(error.contains("parent turn ended"));
+        assert!(
+            agent
+                .agents
+                .snapshot(child.id)
+                .unwrap()
+                .pending_question
+                .is_none()
+        );
+        agent.agents.shutdown().await.unwrap();
+    }
+
     #[test]
     fn abnormal_run_notes_persist_the_known_reason_only() {
         for (outcome, expected) in [

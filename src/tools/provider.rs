@@ -48,8 +48,8 @@ pub(crate) enum ToolApproval {
 }
 
 /// The parent-only provider for the `agent` lifecycle tool. Child runners use
-/// the base registry stored in `runtime`, which omits this provider and thereby
-/// cannot create grandchildren.
+/// their own registry, which omits this provider and thereby cannot create
+/// grandchildren. They receive only the separate `TeamToolProvider`.
 pub(crate) struct AgentToolProvider {
     manager: crate::agents::AgentManager,
     runtime: crate::agents::AgentRuntime,
@@ -71,7 +71,10 @@ impl ToolProvider for AgentToolProvider {
     }
 
     fn approval(&self, name: &str, arguments: &str) -> ToolApproval {
-        if name == agent::NAME && agent::is_observational(arguments) {
+        // Internal text does not authorize execution or bypass security reviews.
+        if name == agent::NAME
+            && (agent::is_observational(arguments) || agent::is_internal_message(arguments))
+        {
             ToolApproval::AutoApprove
         } else {
             ToolApproval::Classify
@@ -84,6 +87,45 @@ impl ToolProvider for AgentToolProvider {
         _ctx: &ToolCtx<'_>,
     ) -> Result<FunctionCallOutput, String> {
         agent::run(&call.arguments, &self.manager, &self.runtime)
+            .await
+            .map(FunctionCallOutput::Text)
+    }
+}
+
+/// Child-only internal messaging touches neither files nor external systems, so
+/// it bypasses classification. This approves text delivery only: recipients still
+/// pass their normal approval gates for any subsequent tool execution.
+pub(crate) struct TeamToolProvider {
+    manager: crate::agents::AgentManager,
+    id: u64,
+}
+
+impl TeamToolProvider {
+    pub(crate) fn new(manager: crate::agents::AgentManager, id: u64) -> Self {
+        Self { manager, id }
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolProvider for TeamToolProvider {
+    fn tools(&self) -> Vec<Tool> {
+        vec![super::team::tool()]
+    }
+
+    fn approval(&self, name: &str, _arguments: &str) -> ToolApproval {
+        if name == super::team::NAME {
+            ToolApproval::AutoApprove
+        } else {
+            ToolApproval::Classify
+        }
+    }
+
+    async fn call(
+        &self,
+        call: &FunctionToolCall,
+        _context: &ToolCtx<'_>,
+    ) -> Result<FunctionCallOutput, String> {
+        super::team::run(&call.arguments, &self.manager, self.id)
             .await
             .map(FunctionCallOutput::Text)
     }
@@ -649,6 +691,57 @@ mod tests {
             name: name.into(),
             id: None,
             status: None,
+        }
+    }
+
+    #[test]
+    fn team_approval_only_delivers_internal_text_and_remains_serial() {
+        let provider = TeamToolProvider::new(Default::default(), 1);
+        for action in ["list", "ask_parent", "send"] {
+            assert_eq!(
+                provider.approval("team", &format!(r#"{{"action":"{action}"}}"#)),
+                ToolApproval::AutoApprove
+            );
+        }
+        assert_eq!(
+            provider.approval("agent", r#"{"action":"spawn"}"#),
+            ToolApproval::Classify
+        );
+        assert!(!provider.is_read_only("team"));
+        assert!(!provider.requires_interaction("team"));
+        assert!(
+            matches!(&provider.tools()[..], [Tool::Function(function)] if function.name == "team")
+        );
+        assert!(!LocalToolProvider::default().tools().iter().any(|tool| matches!(tool,
+            Tool::Function(function) if matches!(function.name.as_str(), "team" | "agent" | "peer_session")
+        )));
+    }
+
+    #[tokio::test]
+    async fn team_bypass_cannot_dispatch_lifecycle_actions() {
+        let registry =
+            ToolRegistry::new(vec![Arc::new(TeamToolProvider::new(Default::default(), 1))]);
+        let questions = ask_user::QuestionHandler::default();
+        let cancel = crate::cancel::CancellationToken::new();
+        let context = ToolCtx {
+            questions: &questions,
+            cancel: &cancel,
+            operation_id: OperationId::UNTAGGED,
+        };
+        for action in ["spawn", "continue", "cancel", "result", "reply", "models"] {
+            let arguments = serde_json::json!({"action": action}).to_string();
+            let error = registry
+                .call(&call("team", &arguments), &context)
+                .await
+                .unwrap_err();
+            assert!(error.contains("unknown action"), "{error}");
+        }
+        for name in ["agent", "peer_session"] {
+            let error = registry
+                .call(&call(name, r#"{"action":"list"}"#), &context)
+                .await
+                .unwrap_err();
+            assert!(error.contains("unknown tool"), "{error}");
         }
     }
 

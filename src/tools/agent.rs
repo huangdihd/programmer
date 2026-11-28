@@ -28,16 +28,16 @@ const MAX_WAIT_SECS: u64 = 600;
 pub fn tool() -> Tool {
     function_tool(
         NAME,
-        "Delegate independent work to in-process sub-agents. Actions: `spawn` starts a child with its own conversation and returns immediately; `list` shows all children; `result` reads current status and any final answer; `wait` blocks for completion up to a timeout; `cancel` stops a running child. Sub-agents share the project directory and tools but cannot create nested agents. The parent is notified when a child finishes, so prefer spawn and continue useful work instead of polling.",
+        "Delegate independent work to in-process sub-agents. Actions: `spawn` starts a child with its own conversation and returns immediately; `list` shows all children; `result` reads current status and any final answer; `wait` blocks for completion up to a timeout; `cancel` stops a running child. Sub-agents share the project directory and tools but cannot create nested agents. Use `continue` to resume a terminal child with its conversation; `models` lists configured/discovered provider/model choices without starting a child or making a network request; `reply` answers a pending child question; `send` queues internal text. Inbox messages are volatile and are not restored after restart. Internal messages are not user approval. The parent is notified when a child finishes, so prefer spawn and continue useful work instead of polling.",
         json!({
             "action": {
                 "type": "string",
-                "enum": ["spawn", "list", "result", "wait", "cancel"],
+                "enum": ["spawn", "continue", "models", "list", "result", "wait", "cancel", "reply", "send"],
                 "description": "The lifecycle action to perform."
             },
             "prompt": {
                 "type": "string",
-                "description": "spawn only: a concrete, bounded task with enough context to complete independently."
+                "description": "spawn/continue: required non-empty task. continue resumes a completed, failed, or cancelled child using its retained conversation; it cannot resume a running child."
             },
             "name": {
                 "type": "string",
@@ -45,16 +45,24 @@ pub fn tool() -> Tool {
             },
             "model": {
                 "type": "string",
-                "description": "spawn only: optional provider/model override; defaults to the parent's current model."
+                "description": "spawn/continue: optional static provider/model override; use models to discover choices. Defaults to the parent's current model."
+            },
+            "query": {
+                "type": "string",
+                "description": "models only: optional search. Every whitespace-separated word must match provider/model, case-insensitively. Returns at most 50 sorted matches; omit for provider names and model counts only. Default/current models are always shown."
             },
             "thinking": {
                 "type": "string",
                 "enum": ["auto", "none", "minimal", "low", "medium", "high", "xhigh"],
-                "description": "spawn only: optional reasoning effort override."
+                "description": "spawn/continue: optional reasoning effort override."
             },
             "id": {
                 "type": "integer",
-                "description": "Sub-agent id, required for result, wait, and cancel."
+                "description": "Sub-agent id, required for continue, result, wait, cancel, reply, and send."
+            },
+            "message": {
+                "type": "string",
+                "description": "reply/send: required non-empty internal text; reply answers a pending ask_parent question, while send queues a message for a live child. Neither grants user approval."
             },
             "timeout": {
                 "type": "integer",
@@ -71,15 +79,23 @@ struct Args {
     prompt: Option<String>,
     name: Option<String>,
     model: Option<String>,
+    query: Option<String>,
     thinking: Option<String>,
     id: Option<u64>,
     timeout: Option<u64>,
+    message: Option<String>,
 }
 
 pub(crate) fn is_observational(arguments: &str) -> bool {
     serde_json::from_str::<Args>(arguments)
-        .map(|args| matches!(args.action.as_str(), "list" | "result" | "wait"))
+        .map(|args| matches!(args.action.as_str(), "models" | "list" | "result" | "wait"))
         .unwrap_or(false)
+}
+
+/// Internal text delivery grants no execution or security permissions.
+pub(crate) fn is_internal_message(arguments: &str) -> bool {
+    serde_json::from_str::<Args>(arguments)
+        .is_ok_and(|args| matches!(args.action.as_str(), "reply" | "send"))
 }
 
 pub(crate) fn is_wait(arguments: &str) -> bool {
@@ -94,6 +110,41 @@ pub(crate) async fn run(
     let args: Args = serde_json::from_str(arguments)
         .map_err(|error| format!("error: invalid arguments: {error}"))?;
     match args.action.as_str() {
+        "models" => {
+            let providers = &runtime.provider_manager;
+            let choices = providers
+                .provider_names()
+                .into_iter()
+                .map(|provider| (provider, providers.models_for(provider)))
+                .collect();
+            Ok(render_models(
+                &providers.default_model(),
+                &runtime.model_str,
+                choices,
+                args.query.as_deref(),
+            ))
+        }
+        "continue" => {
+            let id = require_id(args.id, "continue")?;
+            let prompt = require_text(args.prompt, "prompt", "continue")?;
+            let runtime =
+                runtime.with_overrides(args.model.as_deref(), args.thinking.as_deref())?;
+            let events = runtime.events.clone();
+            manager.continue_agent(id, prompt, runtime, events)?;
+            Ok(format!(
+                "continued sub-agent {id}; the parent will be notified when it finishes"
+            ))
+        }
+        "reply" | "send" => {
+            let id = require_id(args.id, &args.action)?;
+            let message = require_text(args.message, "message", &args.action)?;
+            if args.action == "reply" {
+                manager.reply(id, message)?;
+            } else {
+                manager.send(None, Some(id), message)?;
+            }
+            Ok(format!("message delivered to sub-agent {id}"))
+        }
         "spawn" => {
             let prompt = args
                 .prompt
@@ -133,13 +184,7 @@ pub(crate) async fn run(
             let id = require_id(args.id, "wait")?;
             let timeout = args.timeout.unwrap_or(DEFAULT_WAIT_SECS).min(MAX_WAIT_SECS);
             let snapshot = manager.wait(id, Duration::from_secs(timeout)).await?;
-            let mut result = render_full(&snapshot);
-            if snapshot.status == AgentStatus::Running {
-                result.push_str(&format!(
-                    "\n[still running after {timeout}s — the parent will be notified on completion]"
-                ));
-            }
-            Ok(result)
+            Ok(render_wait(&snapshot, timeout))
         }
         "cancel" => {
             let id = require_id(args.id, "cancel")?;
@@ -149,23 +194,108 @@ pub(crate) async fn run(
             ))
         }
         other => Err(format!(
-            "error: unknown action '{other}' — use spawn, list, result, wait, or cancel"
+            "error: unknown action '{other}' — use spawn, continue, models, list, result, wait, cancel, reply, or send"
         )),
     }
+}
+
+pub(crate) fn require_text(
+    value: Option<String>,
+    field: &str,
+    action: &str,
+) -> Result<String, String> {
+    value
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| format!("error: '{field}' is required for {action}"))
 }
 
 fn require_id(id: Option<u64>, action: &str) -> Result<u64, String> {
     id.ok_or_else(|| format!("error: 'id' is required for {action}"))
 }
 
+fn render_models(
+    default_model: &str,
+    current_model: &str,
+    mut choices: Vec<(&str, Vec<&str>)>,
+    query: Option<&str>,
+) -> String {
+    let mut output = format!(
+        "Default: {default_model}\nCurrent: {current_model}\nUse action=spawn or action=continue with model=\"provider/model\" to select a model."
+    );
+    let words: Vec<_> = query
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    if words.is_empty() {
+        choices.sort_unstable_by_key(|(provider, _)| *provider);
+        for (provider, models) in choices {
+            output.push_str(&format!("\n{provider}: {} models", models.len()));
+        }
+        output
+            .push_str("\nUse action=models query=\"search words\" to search provider/model names.");
+        return output;
+    }
+
+    let mut matches: Vec<_> = choices
+        .into_iter()
+        .flat_map(|(provider, models)| {
+            models
+                .into_iter()
+                .map(move |model| format!("{provider}/{model}"))
+        })
+        .filter(|model| {
+            let lowercase = model.to_lowercase();
+            words.iter().all(|word| lowercase.contains(word))
+        })
+        .collect();
+    matches.sort_unstable();
+    if matches.is_empty() {
+        output.push_str("\nNo matching models. Try fewer or broader query words, or omit query to list providers and model counts.");
+        return output;
+    }
+    for model in matches.iter().take(50) {
+        output.push_str(&format!("\n{model}"));
+    }
+    if matches.len() > 50 {
+        output.push_str(&format!(
+            "\n{} more matching models not shown; narrow query to refine results.",
+            matches.len() - 50
+        ));
+    }
+    output
+}
+
+fn render_wait(snapshot: &AgentSnapshot, timeout: u64) -> String {
+    let mut result = render_full(snapshot);
+    if snapshot.pending_question.is_some() {
+        result.push_str(&format!(
+            "\nUse action=reply id={} message=\"your answer\" to answer the pending question; internal replies are not user approval.",
+            snapshot.id
+        ));
+    } else if snapshot.status == AgentStatus::Running {
+        result.push_str(&format!(
+            "\n[still running after {timeout}s — the parent will be notified on completion]"
+        ));
+    }
+    result
+}
+
 fn render_summary(snapshot: &AgentSnapshot) -> String {
-    format!(
+    let mut text = format!(
         "[{}] {} ({}s): {}",
         snapshot.id,
         snapshot.status.label(),
         snapshot.elapsed.as_secs(),
         snapshot.name
-    )
+    );
+    if let Some(question) = &snapshot.pending_question {
+        text.push_str(&format!("\nPending question: {question}"));
+    }
+    if !snapshot.message_summary.is_empty() {
+        text.push_str(&format!("\nMessages: {}", snapshot.message_summary));
+    }
+    text
 }
 
 fn render_full(snapshot: &AgentSnapshot) -> String {
@@ -194,13 +324,204 @@ mod tests {
 
     #[test]
     fn observational_actions_bypass_spawn_and_cancel() {
+        assert!(is_observational(r#"{"action":"models"}"#));
         assert!(is_observational(r#"{"action":"list"}"#));
+        assert!(!is_observational(
+            r#"{"action":"continue","id":1,"prompt":"x"}"#
+        ));
+        assert!(!is_internal_message(r#"{"action":"continue","id":1}"#));
+        assert!(is_internal_message(
+            r#"{"action":"reply","id":1,"message":"x"}"#
+        ));
+        assert!(is_internal_message(
+            r#"{"action":"send","id":1,"message":"x"}"#
+        ));
+        assert!(!is_internal_message("invalid"));
         assert!(is_observational(r#"{"action":"result","id":1}"#));
         assert!(is_observational(r#"{"action":"wait","id":1}"#));
         assert!(is_wait(r#"{"action":"wait","id":1}"#));
         assert!(!is_wait(r#"{"action":"spawn","prompt":"x"}"#));
         assert!(!is_observational(r#"{"action":"spawn","prompt":"x"}"#));
         assert!(!is_observational(r#"{"action":"cancel","id":1}"#));
+    }
+
+    #[test]
+    fn classifiers_reject_malformed_and_unknown_actions() {
+        for arguments in [
+            "invalid",
+            "{}",
+            r#"{"action":null}"#,
+            r#"{"action":"unknown"}"#,
+            r#"{"action":"models","id":-1}"#,
+        ] {
+            assert!(!is_observational(arguments));
+            assert!(!is_internal_message(arguments));
+            assert!(!is_wait(arguments));
+        }
+        for action in ["reply", "send"] {
+            assert!(!is_observational(&json!({"action": action}).to_string()));
+        }
+        for action in ["models", "list", "result", "wait", "spawn", "cancel"] {
+            assert!(!is_internal_message(&json!({"action": action}).to_string()));
+        }
+    }
+
+    #[test]
+    fn models_render_empty_catalog_and_distinct_default_and_current() {
+        let rendered = render_models("default/model", "current/override", vec![], None);
+        assert!(rendered.contains("Default: default/model\nCurrent: current/override"));
+        assert!(rendered.contains("action=spawn or action=continue"));
+        assert!(rendered.contains("model=\"provider/model\""));
+    }
+
+    #[test]
+    fn models_without_query_render_only_sorted_provider_counts() {
+        let rendered = render_models(
+            "alpha/a",
+            "zeta/z",
+            vec![
+                ("zeta", vec!["z", "nested/model", "a"]),
+                ("empty", vec![]),
+                ("alpha", vec!["a"]),
+            ],
+            None,
+        );
+        let entries: Vec<_> = rendered.lines().skip(3).take(3).collect();
+        assert_eq!(
+            entries,
+            ["alpha: 1 models", "empty: 0 models", "zeta: 3 models"]
+        );
+    }
+
+    #[test]
+    fn models_blank_queries_match_absent_query() {
+        let choices = vec![("provider", vec!["hidden/model"])];
+        let expected = render_models("default/model", "current/model", choices.clone(), None);
+        assert!(!expected.contains("provider/hidden/model"));
+        for query in ["", " \t\n", "\u{2003}"] {
+            assert_eq!(
+                render_models(
+                    "default/model",
+                    "current/model",
+                    choices.clone(),
+                    Some(query)
+                ),
+                expected
+            );
+        }
+        let arguments: Args = serde_json::from_str(r#"{"action":"models","query":"a b"}"#).unwrap();
+        assert_eq!(arguments.query.as_deref(), Some("a b"));
+        assert!(is_observational(r#"{"action":"models","query":"a b"}"#));
+    }
+
+    #[test]
+    fn models_query_matches_all_words_case_insensitively_across_full_name() {
+        let rendered = render_models(
+            "default/model",
+            "current/model",
+            vec![
+                ("Zeta", vec!["nested/FAST-z", "nested/fast-a", "slow"]),
+                ("alpha", vec!["nested/FAST"]),
+            ],
+            Some("  FAST\tZeTa\nnested/ "),
+        );
+        assert!(rendered.starts_with("Default: default/model\nCurrent: current/model\n"));
+        assert_eq!(
+            rendered.lines().skip(3).collect::<Vec<_>>(),
+            ["Zeta/nested/FAST-z", "Zeta/nested/fast-a"]
+        );
+    }
+
+    #[test]
+    fn models_query_no_match_includes_help_and_default_current() {
+        for choices in [vec![], vec![("provider", vec!["model"])]] {
+            let rendered =
+                render_models("default/model", "current/model", choices, Some("missing"));
+            assert!(rendered.starts_with("Default: default/model\nCurrent: current/model\n"));
+            assert!(rendered.contains("No matching models"));
+            assert!(rendered.contains("fewer or broader query words"));
+            assert!(rendered.contains("omit query"));
+        }
+    }
+
+    #[test]
+    fn models_query_sorts_full_names_and_caps_at_fifty_with_remaining_count() {
+        let names: Vec<_> = (0..52)
+            .rev()
+            .map(|index| format!("model-{index:02}"))
+            .collect();
+        for count in [49, 50, 52] {
+            let rendered = render_models(
+                "default/model",
+                "current/model",
+                vec![
+                    ("zeta", vec!["unrelated"]),
+                    ("alpha", names[..count].iter().map(String::as_str).collect()),
+                ],
+                Some("model"),
+            );
+            let entries: Vec<_> = rendered
+                .lines()
+                .filter(|line| line.starts_with("alpha/"))
+                .collect();
+            assert_eq!(entries.len(), count.min(50));
+            assert!(entries.windows(2).all(|pair| pair[0] < pair[1]));
+            assert_eq!(rendered.contains("more matching models"), count > 50);
+            if count > 50 {
+                assert!(rendered.contains("2 more matching models"));
+                assert!(!entries.contains(&"alpha/model-50"));
+                assert!(!entries.contains(&"alpha/model-51"));
+            }
+        }
+        let rendered = render_models(
+            "d/m",
+            "c/m",
+            vec![("zeta", vec!["model"]), ("alpha", vec!["model"])],
+            Some("model"),
+        );
+        assert_eq!(
+            rendered.lines().skip(3).collect::<Vec<_>>(),
+            ["alpha/model", "zeta/model"]
+        );
+    }
+
+    #[test]
+    fn required_text_rejects_missing_or_blank_without_rewriting_messages() {
+        for action in ["continue", "reply", "send"] {
+            for value in [None, Some(String::new()), Some(" \n\t".into())] {
+                assert_eq!(
+                    require_text(value, "message", action).unwrap_err(),
+                    format!("error: 'message' is required for {action}")
+                );
+            }
+            assert_eq!(
+                require_id(None, action).unwrap_err(),
+                format!("error: 'id' is required for {action}")
+            );
+        }
+        assert_eq!(
+            require_text(Some("  keep spacing\n".into()), "message", "send").unwrap(),
+            "  keep spacing\n"
+        );
+    }
+
+    #[test]
+    fn schema_advertises_every_action_and_internal_message_boundary() {
+        let Tool::Function(function) = tool() else {
+            panic!("expected function tool")
+        };
+        let parameters = function.parameters.unwrap();
+        assert_eq!(
+            parameters["properties"]["action"]["enum"],
+            json!([
+                "spawn", "continue", "models", "list", "result", "wait", "cancel", "reply", "send"
+            ])
+        );
+        assert_eq!(parameters["required"], json!(["action"]));
+        assert_eq!(parameters["properties"]["query"]["type"], "string");
+        let description = function.description.unwrap();
+        assert!(description.contains("not user approval"));
+        assert!(description.contains("not restored after restart"));
     }
 
     #[test]
@@ -213,10 +534,14 @@ mod tests {
             elapsed: Duration::from_secs(2),
             result: Some("no issues".into()),
             phase: None,
+            pending_question: Some("need direction".into()),
+            message_summary: "one queued message".into(),
         };
         let rendered = render_full(&snapshot);
         assert!(rendered.contains("[4] completed"));
         assert!(rendered.contains("review the parser"));
         assert!(rendered.contains("no issues"));
+        assert!(rendered.contains("Pending question: need direction"));
+        assert!(rendered.contains("Messages: one queued message"));
     }
 }

@@ -303,6 +303,13 @@ fn format_agent_updates(agents: &[crate::agents::AgentSnapshot]) -> String {
             secs = agent.elapsed.as_secs(),
             prompt = agent.prompt,
         );
+        if let Some(question) = &agent.pending_question {
+            let _ = writeln!(
+                text,
+                "[Runtime note, not written by the user]\nSub-agent #{} is waiting for parent: {question}\nUse agent reply id={} message=… to answer.",
+                agent.id, agent.id,
+            );
+        }
         if let Some(result) = &agent.result {
             let was_truncated = result.chars().count() > MAX_RESULT_CHARS;
             let mut rendered: String = result.chars().take(MAX_RESULT_CHARS).collect();
@@ -2754,6 +2761,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn agent_update_question_tells_parent_how_to_unblock_child() {
+        let prompt = format_agent_updates(&[crate::agents::AgentSnapshot {
+            id: 7,
+            name: "reviewer".into(),
+            prompt: "review".into(),
+            status: crate::agents::AgentStatus::WaitingForParent,
+            elapsed: Duration::ZERO,
+            result: None,
+            phase: None,
+            pending_question: Some("Which branch?".into()),
+            message_summary: String::new(),
+        }]);
+        assert!(prompt.contains("[Runtime note, not written by the user]"));
+        assert!(prompt.contains("Which branch?"));
+        assert!(prompt.contains("agent reply id=7 message=…"));
+        assert!(!prompt.contains("[User]"));
+    }
+
+    #[test]
     fn agent_update_prompt_carries_results_with_a_size_limit() {
         let prompt = format_agent_updates(&[crate::agents::AgentSnapshot {
             id: 3,
@@ -2763,6 +2789,8 @@ pub(crate) mod tests {
             elapsed: Duration::from_secs(2),
             result: Some("x".repeat(13_000)),
             phase: None,
+            pending_question: None,
+            message_summary: String::new(),
         }]);
 
         assert!(prompt.contains("<sub_agent_updates>"));

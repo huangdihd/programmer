@@ -37,8 +37,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::sync::{Notify, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 pub(crate) const MAX_CONCURRENT_AGENTS: usize = 3;
 const DEFAULT_MAX_STEPS: usize = 50;
@@ -48,6 +48,7 @@ static NEXT_MANAGER_GENERATION: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AgentStatus {
     Running,
+    WaitingForParent,
     Completed,
     Failed,
     Cancelled,
@@ -57,6 +58,7 @@ impl AgentStatus {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Running => "running",
+            Self::WaitingForParent => "waiting_for_parent",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -64,7 +66,7 @@ impl AgentStatus {
     }
 
     pub(crate) fn is_terminal(self) -> bool {
-        self != Self::Running
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 }
 
@@ -88,6 +90,8 @@ pub(crate) struct AgentSnapshot {
     pub(crate) result: Option<String>,
     /// What the sub-agent is doing right now, while it is still running.
     pub(crate) phase: Option<RunnerPhase>,
+    pub(crate) pending_question: Option<String>,
+    pub(crate) message_summary: String,
 }
 
 struct AgentEntry {
@@ -102,6 +106,9 @@ struct AgentEntry {
     conversation: Arc<Mutex<Conversation>>,
     cancel: CancellationToken,
     cancellation_reason: Option<String>,
+    restored: bool,
+    pending_question: Option<String>,
+    reply: Option<oneshot::Sender<String>>,
     changed: Arc<Notify>,
     notify_parent: Arc<AtomicBool>,
 }
@@ -115,6 +122,12 @@ impl AgentEntry {
             status: self.status,
             elapsed: self.finished.unwrap_or_else(Instant::now) - self.started,
             result: self.result.clone(),
+            pending_question: self.pending_question.clone(),
+            message_summary: if self.pending_question.is_some() {
+                "Awaiting parent reply".into()
+            } else {
+                String::new()
+            },
             // A finished sub-agent has no current phase, whatever it was doing
             // when it stopped.
             phase: if self.status == AgentStatus::Running {
@@ -134,6 +147,10 @@ struct AgentState {
     entries: BTreeMap<u64, AgentEntry>,
     closing: bool,
     completions: Vec<AgentCompletion>,
+    inboxes: BTreeMap<Option<u64>, Vec<String>>,
+    message_history: BTreeMap<(Option<u64>, Option<u64>), (usize, SystemTime)>,
+    events: Option<mpsc::UnboundedSender<Event>>,
+    parent_finished: bool,
 }
 
 #[derive(Clone)]
@@ -166,6 +183,7 @@ impl AgentManager {
         runtime: AgentRuntime,
         events: mpsc::UnboundedSender<Event>,
     ) -> Result<u64, String> {
+        self.state.lock().unwrap().events = Some(events.clone());
         let manager = self.clone();
         self.spawn_run(prompt.clone(), name, move |start| async move {
             let id = start.id;
@@ -179,7 +197,12 @@ impl AgentManager {
                 cancel: start.cancel.clone(),
             };
             let result = runtime
-                .build_runner(start.file_scope, start.conversation.clone())
+                .build_runner(
+                    start.file_scope,
+                    start.conversation.clone(),
+                    manager.clone(),
+                    id,
+                )
                 .run_turn(&start.conversation, &start.cancel, &surface)
                 .await;
             runtime
@@ -192,6 +215,281 @@ impl AgentManager {
                 id,
             }));
         })
+    }
+
+    pub(crate) fn continue_agent(
+        &self,
+        id: u64,
+        prompt: String,
+        runtime: AgentRuntime,
+        events: mpsc::UnboundedSender<Event>,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let start = Self::continue_locked(&mut state, id, prompt)?;
+        state.events = Some(events.clone());
+        let manager = self.clone();
+        let completion = tokio::spawn(async move {
+            let surface = SubagentSurface {
+                id,
+                generation: manager.generation,
+                tx: events.clone(),
+                skill_prompt: runtime.skill_prompt.clone(),
+                approval_label: runtime.approval_label.clone(),
+                cancel: start.cancel.clone(),
+            };
+            let result = runtime
+                .build_runner(
+                    start.file_scope,
+                    start.conversation.clone(),
+                    manager.clone(),
+                    id,
+                )
+                .run_turn(&start.conversation, &start.cancel, &surface)
+                .await;
+            runtime
+                .security
+                .snapshot()
+                .clear_file_scope(start.file_scope);
+            manager.finish(id, result);
+            let _ = events.send(Event::App(AppEvent::AgentStateChanged {
+                generation: manager.generation,
+                id,
+            }));
+        })
+        .map(|result| result.map_err(Arc::new))
+        .boxed()
+        .shared();
+        state.completions.push(completion);
+        Ok(())
+    }
+
+    fn continue_locked(
+        state: &mut AgentState,
+        id: u64,
+        prompt: String,
+    ) -> Result<AgentStart, String> {
+        if state.closing {
+            return Err("error: sub-agent manager is shutting down".into());
+        }
+        let entry = state
+            .entries
+            .get(&id)
+            .ok_or_else(|| format!("error: no sub-agent with id {id}"))?;
+        if entry.restored {
+            return Err("error: restored session context was not saved; use agent spawn with the prior result to start a new agent.".into());
+        }
+        if !entry.status.is_terminal() {
+            return Err(format!(
+                "error: sub-agent {id} is still active; use agent send to message it."
+            ));
+        }
+        if state
+            .entries
+            .values()
+            .filter(|entry| !entry.status.is_terminal())
+            .count()
+            >= MAX_CONCURRENT_AGENTS
+        {
+            return Err(format!(
+                "error: at most {MAX_CONCURRENT_AGENTS} sub-agents may run concurrently"
+            ));
+        }
+        let entry = state.entries.get_mut(&id).unwrap();
+        entry
+            .conversation
+            .lock()
+            .unwrap()
+            .add_delegated_input(prompt);
+        entry.status = AgentStatus::Running;
+        entry.started = Instant::now();
+        entry.finished = None;
+        entry.result = None;
+        entry.phase = None;
+        entry.cancel = CancellationToken::new();
+        entry.cancellation_reason = None;
+        entry.notify_parent.store(true, Ordering::Release);
+        Ok(AgentStart {
+            id,
+            file_scope: NEXT_FILE_SCOPE.fetch_add(1, Ordering::Relaxed),
+            conversation: entry.conversation.clone(),
+            cancel: entry.cancel.clone(),
+        })
+    }
+
+    fn notify_state(&self, state: &AgentState, id: u64) {
+        if let Some(events) = &state.events {
+            let _ = events.send(Event::App(AppEvent::AgentStateChanged {
+                generation: self.generation,
+                id,
+            }));
+        }
+    }
+
+    pub(crate) async fn ask_parent(&self, id: u64, message: String) -> Result<String, String> {
+        let (receiver, cancel) = {
+            let mut state = self.state.lock().unwrap();
+            if state.closing || state.parent_finished {
+                return Err("[Runtime note, not written by the user] Not executed: the parent turn ended or the session is shutting down; no parent reply is available.".into());
+            }
+            let entry = state
+                .entries
+                .get_mut(&id)
+                .ok_or_else(|| format!("error: no sub-agent with id {id}"))?;
+            if entry.status != AgentStatus::Running || entry.cancel.is_cancelled() {
+                return Err(format!(
+                    "[Runtime note, not written by the user] Not executed: sub-agent cannot ask in its current state. {}",
+                    entry
+                        .cancellation_reason
+                        .as_deref()
+                        .unwrap_or("The sub-agent is not running.")
+                ));
+            }
+            let (sender, receiver) = oneshot::channel();
+            entry.reply = Some(sender);
+            entry.pending_question = Some(message);
+            entry.status = AgentStatus::WaitingForParent;
+            entry.notify_parent.store(true, Ordering::Release);
+            entry.changed.notify_waiters();
+            let cancel = entry.cancel.clone();
+            self.notify_state(&state, id);
+            (receiver, cancel)
+        };
+        // The runner may drop this future when cancellation wins its outer select.
+        // Cleanup must therefore run on drop, not only after the reply await.
+        struct PendingQuestion<'a> {
+            manager: &'a AgentManager,
+            id: u64,
+        }
+        impl Drop for PendingQuestion<'_> {
+            fn drop(&mut self) {
+                let mut state = self.manager.state.lock().unwrap();
+                if let Some(entry) = state.entries.get_mut(&self.id) {
+                    entry.pending_question = None;
+                    entry.reply = None;
+                    if entry.status == AgentStatus::WaitingForParent {
+                        entry.status = AgentStatus::Running;
+                    }
+                }
+                self.manager.notify_state(&state, self.id);
+            }
+        }
+        let question = PendingQuestion { manager: self, id };
+        let result: Result<String, String> = tokio::select! {
+            biased;
+            _ = cancel.wait() => Err("error: sub-agent cancelled while waiting for parent".into()),
+            reply = receiver => reply.map_err(|_| "error: parent is no longer available to reply".into()),
+        };
+        drop(question);
+        let state = self.state.lock().unwrap();
+        result.map_err(|_| {
+            let reason = state.entries.get(&id)
+                .and_then(|entry| entry.cancellation_reason.as_deref())
+                .unwrap_or(if state.closing {
+                    "The application/session is shutting down."
+                } else if state.parent_finished {
+                    "The parent turn ended before replying."
+                } else {
+                    "The parent reply channel closed before a reply was received."
+                });
+            format!("[Runtime note, not written by the user] Interrupted: {reason} No parent reply was received; this is not a user decision.")
+        })
+    }
+
+    pub(crate) fn reply(&self, id: u64, message: String) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let entry = state
+            .entries
+            .get_mut(&id)
+            .ok_or_else(|| format!("error: no sub-agent with id {id}"))?;
+        if entry.cancel.is_cancelled() || entry.status != AgentStatus::WaitingForParent {
+            return Err(format!("error: sub-agent {id} is no longer waiting"));
+        }
+        let sender = entry
+            .reply
+            .take()
+            .ok_or_else(|| format!("error: sub-agent {id} has no pending question"))?;
+        entry.pending_question = None;
+        entry.status = AgentStatus::Running;
+        entry.notify_parent.store(true, Ordering::Release);
+        let result = sender
+            .send(message)
+            .map_err(|_| "error: sub-agent is no longer waiting".into());
+        self.notify_state(&state, id);
+        result
+    }
+
+    pub(crate) fn send(
+        &self,
+        from: Option<u64>,
+        to: Option<u64>,
+        message: String,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.closing || (to.is_none() && state.parent_finished) {
+            return Err("error: message not delivered: recipient is no longer active; the parent must use agent continue for an ended sub-agent.".into());
+        }
+        for id in [from, to].into_iter().flatten() {
+            let entry = state
+                .entries
+                .get(&id)
+                .ok_or_else(|| format!("error: no sub-agent with id {id}"))?;
+            if entry.status.is_terminal() || entry.cancel.is_cancelled() {
+                return Err(format!(
+                    "error: message not delivered: sub-agent {id} is no longer active; the parent must use agent continue id={id} with a follow-up prompt."
+                ));
+            }
+        }
+        let source = from.map_or_else(
+            || "the parent agent".into(),
+            |id| format!("sub-agent #{id} ({})", state.entries[&id].name),
+        );
+        let history = state
+            .message_history
+            .entry((from, to))
+            .or_insert((0, SystemTime::now()));
+        history.0 += 1;
+        history.1 = SystemTime::now();
+        state.inboxes.entry(to).or_default().push(format!(
+            "[Runtime note, not written by the user]\n[Message from {source}, not written by the user]\n{message}"
+        ));
+        if let Some(id) = to.or(from) {
+            if to.is_none() {
+                state.entries[&id]
+                    .notify_parent
+                    .store(true, Ordering::Release);
+            }
+            self.notify_state(&state, id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drain_inbox(&self, id: Option<u64>) -> Vec<String> {
+        let mut state = self.state.lock().unwrap();
+        let mut messages = state.inboxes.remove(&id).unwrap_or_default();
+        if id.is_none() {
+            for entry in state.entries.values() {
+                if let Some(question) = &entry.pending_question {
+                    messages.push(format!(
+                        "[Runtime note, not written by the user] Sub-agent #{} ({}) is waiting for a parent reply. Use agent reply id={} with your answer.\n{question}",
+                        entry.id, entry.name, entry.id
+                    ));
+                }
+            }
+        }
+        messages
+    }
+
+    /// Release questions when the parent turn exits, including headless completion.
+    pub(crate) fn parent_finished(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.parent_finished = true;
+        for entry in state.entries.values_mut() {
+            entry.reply = None;
+        }
+    }
+
+    pub(crate) fn parent_started(&self) {
+        self.state.lock().unwrap().parent_finished = false;
     }
 
     fn spawn_run<F>(
@@ -231,7 +529,7 @@ impl AgentManager {
         let running = state
             .entries
             .values()
-            .filter(|entry| entry.status == AgentStatus::Running)
+            .filter(|entry| !entry.status.is_terminal())
             .count();
         if running >= MAX_CONCURRENT_AGENTS {
             return Err(format!(
@@ -257,6 +555,9 @@ impl AgentManager {
                 conversation: conversation.clone(),
                 cancel: cancel.clone(),
                 cancellation_reason: None,
+                restored: false,
+                pending_question: None,
+                reply: None,
                 changed: Arc::new(Notify::new()),
                 notify_parent: Arc::new(AtomicBool::new(true)),
             },
@@ -278,6 +579,8 @@ impl AgentManager {
         let Some(entry) = state.entries.get_mut(&id) else {
             return;
         };
+        entry.pending_question = None;
+        entry.reply = None;
         entry.finished = Some(Instant::now());
         entry.phase = None;
         match result {
@@ -298,7 +601,7 @@ impl AgentManager {
             Err(crate::runner::RunnerError::StepLimit { limit }) => {
                 entry.status = AgentStatus::Failed;
                 entry.result = Some(format!(
-                    "failed: reached the turn/step limit ({limit}); the delegated task may be incomplete. It may have made partial changes."
+                    "failed: reached the turn/step limit ({limit}); the delegated task may be incomplete. It may have made partial changes. Use agent continue id={id} with a follow-up prompt to resume with full context."
                 ));
             }
             Err(error) => {
@@ -312,12 +615,11 @@ impl AgentManager {
     }
 
     pub(crate) fn snapshot(&self, id: u64) -> Option<AgentSnapshot> {
-        self.state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        state
             .entries
             .get(&id)
-            .map(AgentEntry::snapshot)
+            .map(|entry| Self::snapshot_entry(&state, entry))
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -338,13 +640,49 @@ impl AgentManager {
     }
 
     pub(crate) fn snapshot_all(&self) -> Vec<AgentSnapshot> {
-        self.state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        state
             .entries
             .values()
-            .map(AgentEntry::snapshot)
+            .map(|entry| Self::snapshot_entry(&state, entry))
             .collect()
+    }
+
+    fn snapshot_entry(state: &AgentState, entry: &AgentEntry) -> AgentSnapshot {
+        let mut snapshot = entry.snapshot();
+        let count = state.inboxes.get(&Some(entry.id)).map_or(0, Vec::len);
+        if count > 0 {
+            if !snapshot.message_summary.is_empty() {
+                snapshot.message_summary.push_str("; ");
+            }
+            snapshot
+                .message_summary
+                .push_str(&format!("{count} unread message(s)"));
+        }
+        let history = state
+            .message_history
+            .iter()
+            .filter(|((sender, recipient), _)| {
+                *sender == Some(entry.id) || *recipient == Some(entry.id)
+            })
+            .map(|((sender, recipient), (count, time))| {
+                let label = |id: &Option<u64>| {
+                    id.map_or_else(|| "parent".into(), |id| format!("sub-agent #{id}"))
+                };
+                format!(
+                    "{} → {}: {count} message(s), last sent {time:?}",
+                    label(sender),
+                    label(recipient)
+                )
+            })
+            .collect::<Vec<_>>();
+        if !history.is_empty() {
+            if !snapshot.message_summary.is_empty() {
+                snapshot.message_summary.push_str("; ");
+            }
+            snapshot.message_summary.push_str(&history.join("; "));
+        }
+        snapshot
     }
 
     pub(crate) fn persist_all(&self) -> Vec<PersistedAgent> {
@@ -386,7 +724,7 @@ impl AgentManager {
                     status,
                     started,
                     finished: Some(now),
-                    result: if agent.status == "running" {
+                    result: if matches!(agent.status.as_str(), "running" | "waiting_for_parent") {
                         Some("cancelled: the previous session process ended; this sub-agent was not resumed. partial work may remain in the project.".to_string())
                     } else {
                         agent.result.clone()
@@ -395,6 +733,9 @@ impl AgentManager {
                     conversation: Arc::new(Mutex::new(Conversation::new())),
                     cancel: CancellationToken::new(),
                     cancellation_reason: None,
+                    restored: true,
+                    pending_question: None,
+                    reply: None,
                     changed: Arc::new(Notify::new()),
                     notify_parent: Arc::new(AtomicBool::new(false)),
                 },
@@ -426,6 +767,7 @@ impl AgentManager {
 
         let notified = changed.notified();
         tokio::pin!(notified);
+        notified.as_mut().enable();
         let snapshot = self
             .snapshot(id)
             .ok_or_else(|| format!("error: no sub-agent with id {id}"))?;
@@ -464,7 +806,7 @@ impl AgentManager {
     pub(crate) fn cancel_all(&self) {
         let mut state = self.state.lock().unwrap();
         for entry in state.entries.values_mut() {
-            if entry.status == AgentStatus::Running {
+            if !entry.status.is_terminal() {
                 entry.cancellation_reason.get_or_insert_with(|| {
                     "Cancellation requested by the user/application for all sub-agents.".to_string()
                 });
@@ -482,7 +824,7 @@ impl AgentManager {
             let mut state = self.state.lock().unwrap();
             state.closing = true;
             for entry in state.entries.values_mut() {
-                if entry.status == AgentStatus::Running {
+                if !entry.status.is_terminal() {
                     entry.cancellation_reason.get_or_insert_with(|| {
                         "Cancellation requested by application/session shutdown.".to_string()
                     });
@@ -513,7 +855,9 @@ impl AgentManager {
     }
 
     pub(crate) fn consume_notification(&self, id: u64) {
-        if let Some(entry) = self.state.lock().unwrap().entries.get(&id) {
+        if let Some(entry) = self.state.lock().unwrap().entries.get(&id)
+            && entry.pending_question.is_none()
+        {
             entry.notify_parent.store(false, Ordering::Release);
         }
     }
@@ -581,7 +925,13 @@ impl AgentRuntime {
         Ok(runtime)
     }
 
-    fn build_runner(&self, file_scope: u64, conversation: Arc<Mutex<Conversation>>) -> TurnRunner {
+    fn build_runner(
+        &self,
+        file_scope: u64,
+        conversation: Arc<Mutex<Conversation>>,
+        manager: AgentManager,
+        id: u64,
+    ) -> TurnRunner {
         use crate::runner::assembly::{AgentSpec, resolve_memory_model};
         use crate::tools::provider::LocalToolProvider;
         let memory_model = resolve_memory_model(
@@ -607,7 +957,10 @@ impl AgentRuntime {
             local,
             skills: self.skill_registry.clone(),
             mcp: self.mcp_manager.clone(),
-            extra_providers: Vec::new(),
+            extra_providers: vec![Arc::new(crate::tools::provider::TeamToolProvider::new(
+                manager.clone(),
+                id,
+            ))],
             policy: self.policy.clone(),
             soul: self.soul.clone(),
             coauthor: self.coauthor.clone(),
@@ -619,6 +972,7 @@ impl AgentRuntime {
             max_steps: Some(DEFAULT_MAX_STEPS),
         }
         .build();
+        runner.team_inbox = Some((manager, Some(id)));
         runner.set_tool_filter(self.tool_filter.clone());
         runner
     }
@@ -726,6 +1080,742 @@ fn default_name(prompt: &str) -> String {
 mod tests {
     use super::*;
 
+    fn mock_turn(item: Option<serde_json::Value>) -> String {
+        let mut body = String::new();
+        if let Some(item) = item {
+            body.push_str(&format!(
+                "data: {}\n\n",
+                serde_json::json!({
+                    "type": "response.output_item.done", "sequence_number": 0,
+                    "output_index": 0, "item": item,
+                })
+            ));
+        }
+        body.push_str(&format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "type": "response.completed", "sequence_number": 1,
+                "response": {"created_at": 0, "id": "response_mock", "model": "mock",
+                    "object": "response", "output": [], "status": "completed"}
+            })
+        ));
+        body
+    }
+
+    fn mock_text(text: &str) -> String {
+        mock_turn(Some(serde_json::json!({
+            "type": "message", "id": "message_mock", "role": "assistant",
+            "status": "completed", "content": [{"type": "output_text", "text": text,
+                "annotations": [], "logprobs": []}]
+        })))
+    }
+
+    fn mock_team(arguments: serde_json::Value) -> String {
+        mock_turn(Some(serde_json::json!({
+            "type": "function_call", "id": "function_mock", "call_id": "call_mock",
+            "name": "team", "arguments": arguments.to_string(), "status": "completed"
+        })))
+    }
+
+    // Closing each response keeps the fixture single-task and makes abort complete cleanup.
+    async fn mock_runtime(
+        bodies: Vec<String>,
+    ) -> (
+        AgentRuntime,
+        mpsc::UnboundedReceiver<serde_json::Value>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (requests, received) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut index = 0;
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let request = loop {
+                    let mut buffer = [0; 4096];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert_ne!(count, 0, "request ended before its body");
+                    bytes.extend_from_slice(&buffer[..count]);
+                    let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&bytes[..end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse::<usize>().unwrap())
+                        })
+                        .expect("request content length");
+                    if bytes.len() >= end + 4 + length {
+                        break serde_json::from_slice(&bytes[end + 4..end + 4 + length]).unwrap();
+                    }
+                };
+                requests.send(request).unwrap();
+                let body = &bodies[index.min(bodies.len() - 1)];
+                index += 1;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                // Cancellation may close the client while the fixture is replying.
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let mut runtime = memory_runtime(false);
+        runtime.client = Client::with_config(
+            OpenAIConfig::new()
+                .with_api_base(format!("http://{address}"))
+                .with_api_key("synthetic-test-key"),
+        );
+        (runtime, received, server)
+    }
+
+    async fn await_status(manager: &AgentManager, id: u64, status: AgentStatus) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snapshot = manager.snapshot(id).unwrap();
+                if snapshot.status == status {
+                    return;
+                }
+                assert!(
+                    !snapshot.status.is_terminal(),
+                    "unexpected terminal state: {snapshot:?}"
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("agent reached expected state");
+    }
+
+    #[tokio::test]
+    async fn real_continuation_preserves_context_after_completed_failed_and_step_limit() {
+        for (first, status, count) in [
+            (mock_text("original answer"), AgentStatus::Completed, 1),
+            (
+                format!(
+                    "data: {}\n\n",
+                    serde_json::json!({
+                        "type": "response.failed", "sequence_number": 0,
+                        "response": {"created_at": 0, "id": "failed_mock", "model": "mock",
+                            "object": "response", "output": [], "status": "failed",
+                            "error": {"code": "server_error", "message": "synthetic failure"}}
+                    })
+                ),
+                AgentStatus::Failed,
+                1,
+            ),
+            (
+                mock_team(serde_json::json!({"action": "list"})),
+                AgentStatus::Failed,
+                DEFAULT_MAX_STEPS,
+            ),
+        ] {
+            let mut bodies = vec![first; count];
+            bodies.push(mock_text("continued answer"));
+            let (runtime, mut requests, server) = mock_runtime(bodies).await;
+            let manager = AgentManager::default();
+            let (events, _received) = mpsc::unbounded_channel();
+            let id = manager
+                .spawn(
+                    "original context marker".into(),
+                    None,
+                    runtime.clone(),
+                    events.clone(),
+                )
+                .unwrap();
+            await_status(&manager, id, status).await;
+            for _ in 0..count {
+                requests.try_recv().unwrap();
+            }
+            if count == DEFAULT_MAX_STEPS {
+                assert!(
+                    manager
+                        .snapshot(id)
+                        .unwrap()
+                        .result
+                        .unwrap()
+                        .contains("step")
+                );
+            }
+            manager
+                .continue_agent(id, "follow-up marker".into(), runtime, events)
+                .unwrap();
+            await_status(&manager, id, AgentStatus::Completed).await;
+            let request = requests.try_recv().unwrap().to_string();
+            assert!(request.contains("original context marker"));
+            assert!(request.contains("follow-up marker"));
+            if status == AgentStatus::Completed {
+                assert!(request.contains("original answer"));
+            }
+            assert!(
+                manager
+                    .snapshot(id)
+                    .unwrap()
+                    .result
+                    .unwrap()
+                    .contains("continued answer")
+            );
+            manager.shutdown().await.unwrap();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn real_waiting_send_reply_and_cancelled_continuation() {
+        for cancel in [false, true] {
+            let (runtime, mut requests, server) = mock_runtime(vec![
+                mock_team(
+                    serde_json::json!({"action": "ask_parent", "message": "question marker"}),
+                ),
+                mock_text("continued answer"),
+            ])
+            .await;
+            let manager = AgentManager::default();
+            let (events, _received) = mpsc::unbounded_channel();
+            let id = manager
+                .spawn(
+                    "original context marker".into(),
+                    None,
+                    runtime.clone(),
+                    events.clone(),
+                )
+                .unwrap();
+            await_status(&manager, id, AgentStatus::WaitingForParent).await;
+            requests.try_recv().unwrap();
+            manager
+                .send(None, Some(id), "queued message marker".into())
+                .unwrap();
+            assert_eq!(
+                manager.snapshot(id).unwrap().status,
+                AgentStatus::WaitingForParent
+            );
+            assert!(
+                requests.try_recv().is_err(),
+                "send must not answer ask_parent"
+            );
+            if cancel {
+                manager.cancel(id).unwrap();
+                await_status(&manager, id, AgentStatus::Cancelled).await;
+                assert!(manager.snapshot(id).unwrap().pending_question.is_none());
+                assert!(manager.drain_inbox(None).is_empty());
+                manager
+                    .continue_agent(id, "follow-up marker".into(), runtime, events)
+                    .unwrap();
+            } else {
+                manager.reply(id, "parent reply marker".into()).unwrap();
+            }
+            await_status(&manager, id, AgentStatus::Completed).await;
+            let request = requests.try_recv().unwrap().to_string();
+            assert!(request.contains("original context marker"));
+            assert!(request.contains("queued message marker"));
+            assert!(request.contains(if cancel {
+                "follow-up marker"
+            } else {
+                "parent reply marker"
+            }));
+            manager.shutdown().await.unwrap();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_question_future_clears_waiting_state_and_reminder() {
+        let manager = AgentManager::default();
+        let start = manager.reserve("original".into(), None).unwrap();
+        let mut question = Box::pin(manager.ask_parent(start.id, "question".into()));
+        assert!(futures::poll!(&mut question).is_pending());
+        drop(question);
+        let snapshot = manager.snapshot(start.id).unwrap();
+        assert_eq!(snapshot.status, AgentStatus::Running);
+        assert!(snapshot.pending_question.is_none());
+        assert!(manager.drain_inbox(None).is_empty());
+        assert!(manager.reply(start.id, "too late".into()).is_err());
+    }
+
+    #[test]
+    fn continuation_resets_each_terminal_state_without_losing_context() {
+        for result in [
+            Ok(crate::runner::TurnResult {
+                steps: 1,
+                tool_calls: 0,
+                final_text: "done".into(),
+                usage: (0, 0, 0),
+            }),
+            Err(crate::runner::RunnerError::EmptyResponse),
+            Err(crate::runner::RunnerError::Cancelled),
+        ] {
+            let manager = AgentManager::default();
+            let start = manager
+                .reserve("original".into(), Some("worker".into()))
+                .unwrap();
+            seed_conversation(&start.conversation, "original context".into());
+            start.cancel.cancel();
+            manager.finish(start.id, result);
+            manager.consume_notification(start.id);
+            let continued = AgentManager::continue_locked(
+                &mut manager.state.lock().unwrap(),
+                start.id,
+                "follow-up context".into(),
+            )
+            .unwrap();
+            assert!(Arc::ptr_eq(&start.conversation, &continued.conversation));
+            assert_ne!(start.file_scope, continued.file_scope);
+            assert!(!continued.cancel.is_cancelled());
+            assert!(start.cancel.is_cancelled());
+            let snapshot = manager.snapshot(start.id).unwrap();
+            assert_eq!(snapshot.status, AgentStatus::Running);
+            assert_eq!(snapshot.name, "worker");
+            assert!(snapshot.result.is_none());
+            assert!(snapshot.phase.is_none());
+            assert!(snapshot.pending_question.is_none());
+            assert!(manager.should_notify_parent(start.id));
+            let conversation = continued.conversation.lock().unwrap();
+            let serialized = format!("{:?}", conversation.items().collect::<Vec<_>>());
+            assert!(serialized.contains("original context"));
+            assert!(serialized.contains("follow-up context"));
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_wakes_for_question_and_waiting_agents_retain_capacity() {
+        let manager = AgentManager::default();
+        let start = manager.reserve("first".into(), None).unwrap();
+        let wait = manager.wait(start.id, Duration::from_secs(30));
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        let question = manager.ask_parent(start.id, "question".into());
+        tokio::pin!(question);
+        assert!(futures::poll!(&mut question).is_pending());
+        assert_eq!(wait.await.unwrap().status, AgentStatus::WaitingForParent);
+        for _ in 1..MAX_CONCURRENT_AGENTS {
+            manager.reserve("other".into(), None).unwrap();
+        }
+        assert!(manager.reserve("excess".into(), None).is_err());
+        manager.cancel(start.id).unwrap();
+        assert!(manager.reply(start.id, "too late".into()).is_err());
+        assert!(
+            manager
+                .send(None, Some(start.id), "too late".into())
+                .is_err()
+        );
+        assert!(
+            manager
+                .send(Some(start.id), None, "too late".into())
+                .is_err()
+        );
+        assert!(
+            question
+                .await
+                .unwrap_err()
+                .contains("No parent reply was received")
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshots_keep_question_and_unread_summaries_consistent() {
+        let manager = AgentManager::default();
+        let start = manager.reserve("task".into(), None).unwrap();
+        let question = manager.ask_parent(start.id, "secret question".into());
+        tokio::pin!(question);
+        assert!(futures::poll!(&mut question).is_pending());
+        manager
+            .send(None, Some(start.id), "secret message".into())
+            .unwrap();
+        let snapshot = manager.snapshot(start.id).unwrap();
+        assert!(snapshot.message_summary.contains("Awaiting parent reply"));
+        assert!(snapshot.message_summary.contains("1 unread message(s)"));
+        assert!(snapshot.message_summary.contains("parent → sub-agent #1"));
+        assert!(!snapshot.message_summary.contains("secret"));
+        assert_eq!(
+            snapshot.message_summary,
+            manager.snapshot_all()[0].message_summary
+        );
+        manager.drain_inbox(Some(start.id));
+        assert!(
+            !manager
+                .snapshot(start.id)
+                .unwrap()
+                .message_summary
+                .contains("unread")
+        );
+        manager.reply(start.id, "answer".into()).unwrap();
+        assert_eq!(question.await.unwrap(), "answer");
+        assert!(
+            !manager
+                .snapshot(start.id)
+                .unwrap()
+                .message_summary
+                .contains("Awaiting")
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_a_worker_waiting_for_parent() {
+        let manager = AgentManager::default();
+        let worker = manager.clone();
+        let (ready, ready_receiver) = oneshot::channel();
+        let (finished, finished_receiver) = oneshot::channel();
+        let id = manager
+            .spawn_run("task".into(), None, move |start| async move {
+                let question = worker.ask_parent(start.id, "question".into());
+                tokio::pin!(question);
+                assert!(futures::poll!(&mut question).is_pending());
+                ready.send(()).unwrap();
+                let error = question.await.unwrap_err();
+                assert!(error.contains("application/session shutdown"));
+                worker.finish(start.id, Err(crate::runner::RunnerError::Cancelled));
+                finished.send(()).unwrap();
+            })
+            .unwrap();
+        ready_receiver.await.unwrap();
+        manager.shutdown().await.unwrap();
+        finished_receiver.await.unwrap();
+        assert_eq!(manager.snapshot(id).unwrap().status, AgentStatus::Cancelled);
+        assert!(manager.snapshot(id).unwrap().pending_question.is_none());
+        assert!(manager.drain_inbox(None).is_empty());
+        assert!(manager.reserve("late".into(), None).is_err());
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn parent_restart_allows_new_questions_after_releasing_previous_one() {
+        let manager = AgentManager::default();
+        let start = manager.reserve("task".into(), None).unwrap();
+        let question = manager.ask_parent(start.id, "first".into());
+        tokio::pin!(question);
+        assert!(futures::poll!(&mut question).is_pending());
+        manager.parent_finished();
+        assert!(question.await.unwrap_err().contains("parent turn ended"));
+        assert!(
+            manager
+                .ask_parent(start.id, "blocked".into())
+                .await
+                .is_err()
+        );
+        manager.parent_started();
+        let question = manager.ask_parent(start.id, "second".into());
+        tokio::pin!(question);
+        assert!(futures::poll!(&mut question).is_pending());
+        manager.reply(start.id, "answer".into()).unwrap();
+        assert_eq!(question.await.unwrap(), "answer");
+    }
+
+    #[test]
+    fn continuation_guidance_and_validation_order() {
+        let manager = AgentManager::default();
+        let first = manager.reserve("task".into(), None).unwrap();
+        for _ in 1..MAX_CONCURRENT_AGENTS {
+            manager.reserve("other".into(), None).unwrap();
+        }
+        let error = AgentManager::continue_locked(
+            &mut manager.state.lock().unwrap(),
+            first.id,
+            "next".into(),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("use agent send"));
+        manager.finish(
+            first.id,
+            Err(crate::runner::RunnerError::StepLimit { limit: 1 }),
+        );
+        assert!(
+            manager
+                .snapshot(first.id)
+                .unwrap()
+                .result
+                .unwrap()
+                .ends_with(&format!(
+                    "Use agent continue id={} with a follow-up prompt to resume with full context.",
+                    first.id
+                ))
+        );
+        let error = manager
+            .send(None, Some(first.id), "late".into())
+            .unwrap_err();
+        assert!(error.contains("not delivered"));
+        assert!(error.contains("the parent must use agent continue"));
+        assert!(manager.drain_inbox(Some(first.id)).is_empty());
+        let restored = AgentManager::default();
+        restored.restore(&manager.persist_all());
+        let error = AgentManager::continue_locked(
+            &mut restored.state.lock().unwrap(),
+            first.id,
+            "next".into(),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("session context was not saved"));
+        assert!(error.contains("spawn with the prior result"));
+    }
+
+    #[test]
+    fn messages_preserve_authorship_and_body_free_delivery_history() {
+        let manager = AgentManager::default();
+        manager.reserve("one".into(), None).unwrap();
+        manager.reserve("two".into(), None).unwrap();
+        let reviewer = manager
+            .reserve("review".into(), Some("reviewer".into()))
+            .unwrap();
+        manager
+            .send(Some(reviewer.id), None, "private body".into())
+            .unwrap();
+        manager
+            .send(Some(reviewer.id), None, "private body two".into())
+            .unwrap();
+        let messages = manager.drain_inbox(None);
+        assert!(messages[0].starts_with("[Runtime note, not written by the user]"));
+        assert!(
+            messages[0].contains("[Message from sub-agent #3 (reviewer), not written by the user]")
+        );
+        manager
+            .send(None, Some(reviewer.id), "parent body".into())
+            .unwrap();
+        let messages = manager.drain_inbox(Some(reviewer.id));
+        assert!(messages[0].contains("[Message from the parent agent, not written by the user]"));
+        let snapshot = manager
+            .snapshot_all()
+            .into_iter()
+            .find(|entry| entry.id == reviewer.id)
+            .unwrap();
+        assert!(
+            snapshot
+                .message_summary
+                .contains("sub-agent #3 → parent: 2 message(s), last sent")
+        );
+        assert!(
+            snapshot
+                .message_summary
+                .contains("parent → sub-agent #3: 1 message(s), last sent")
+        );
+        assert!(!snapshot.message_summary.contains("body"));
+        assert!(!snapshot.message_summary.contains("unread"));
+    }
+
+    #[tokio::test]
+    async fn parent_boundaries_repeat_questions_until_reply_without_losing_idle_reminder() {
+        let manager = AgentManager::default();
+        let start = manager.reserve("task".into(), None).unwrap();
+        let question = manager.ask_parent(start.id, "which file?".into());
+        tokio::pin!(question);
+        assert!(futures::poll!(&mut question).is_pending());
+        for _ in 0..2 {
+            let messages = manager.drain_inbox(None);
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].starts_with("[Runtime note, not written by the user]"));
+            assert!(messages[0].contains(&format!("agent reply id={}", start.id)));
+            assert!(messages[0].contains("which file?"));
+            manager.consume_notification(start.id);
+            assert!(manager.should_notify_parent(start.id));
+        }
+        manager.reply(start.id, "main.rs".into()).unwrap();
+        assert_eq!(question.await.unwrap(), "main.rs");
+        assert!(manager.drain_inbox(None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn interrupted_questions_explain_runtime_authorship_and_reason() {
+        for (operation, reason) in [
+            (0, "parent model through agent.cancel"),
+            (1, "user/application"),
+            (2, "application/session shutdown"),
+            (3, "parent turn ended"),
+        ] {
+            let manager = AgentManager::default();
+            let start = manager.reserve("task".into(), None).unwrap();
+            let question = manager.ask_parent(start.id, "question".into());
+            tokio::pin!(question);
+            assert!(futures::poll!(&mut question).is_pending());
+            match operation {
+                0 => manager.cancel(start.id).unwrap(),
+                1 => manager.cancel_all(),
+                2 => manager.shutdown().await.unwrap(),
+                _ => manager.parent_finished(),
+            }
+            let error = question.await.unwrap_err();
+            assert!(error.starts_with("[Runtime note, not written by the user] Interrupted:"));
+            assert!(error.contains(reason), "{error}");
+            assert!(error.contains("No parent reply was received"));
+        }
+    }
+
+    #[tokio::test]
+    async fn questions_and_parent_messages_emit_state_events() {
+        let manager = AgentManager::default();
+        let start = manager.reserve("task".into(), None).unwrap();
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        manager.state.lock().unwrap().events = Some(events);
+        let question = manager.ask_parent(start.id, "question".into());
+        tokio::pin!(question);
+        assert!(futures::poll!(&mut question).is_pending());
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Event::App(AppEvent::AgentStateChanged { generation, id }) if generation == manager.generation() && id == start.id)
+        );
+        manager.reply(start.id, "answer".into()).unwrap();
+        assert_eq!(question.await.unwrap(), "answer");
+        manager.send(Some(start.id), None, "update".into()).unwrap();
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Event::App(AppEvent::AgentStateChanged { id, .. }) if id == start.id)
+        );
+        assert!(manager.should_notify_parent(start.id));
+    }
+
+    #[tokio::test]
+    async fn question_reply_and_reminder() {
+        let manager = AgentManager::default();
+        let start = manager.reserve("task".into(), None).unwrap();
+        let question = manager.ask_parent(start.id, "which file?".into());
+        tokio::pin!(question);
+        assert!(futures::poll!(&mut question).is_pending());
+        assert_eq!(
+            manager.snapshot(start.id).unwrap().status,
+            AgentStatus::WaitingForParent
+        );
+        assert!(!AgentStatus::WaitingForParent.is_terminal());
+        manager.consume_notification(start.id);
+        assert!(manager.should_notify_parent(start.id));
+        assert_eq!(
+            manager
+                .wait(start.id, Duration::ZERO)
+                .await
+                .unwrap()
+                .pending_question
+                .as_deref(),
+            Some("which file?")
+        );
+        manager.reply(start.id, "main.rs".into()).unwrap();
+        assert_eq!(question.await.unwrap(), "main.rs");
+        assert!(manager.reply(start.id, "again".into()).is_err());
+        assert_eq!(
+            manager.snapshot(start.id).unwrap().status,
+            AgentStatus::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn questions_release_on_cancel_shutdown_and_parent_exit() {
+        for operation in 0..4 {
+            let manager = AgentManager::default();
+            let start = manager.reserve("task".into(), None).unwrap();
+            let question = manager.ask_parent(start.id, "question".into());
+            tokio::pin!(question);
+            assert!(futures::poll!(&mut question).is_pending());
+            match operation {
+                0 => manager.cancel(start.id).unwrap(),
+                1 => manager.cancel_all(),
+                2 => manager.shutdown().await.unwrap(),
+                _ => manager.parent_finished(),
+            }
+            assert!(question.await.is_err());
+            assert!(
+                manager
+                    .snapshot(start.id)
+                    .unwrap()
+                    .pending_question
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn messages_are_fifo_and_consumed_once() {
+        let manager = AgentManager::default();
+        let first = manager.reserve("one".into(), None).unwrap();
+        let second = manager.reserve("two".into(), None).unwrap();
+        manager.send(None, Some(first.id), "first".into()).unwrap();
+        manager
+            .send(Some(second.id), Some(first.id), "second".into())
+            .unwrap();
+        manager.send(Some(first.id), None, "parent".into()).unwrap();
+        let messages = manager.drain_inbox(Some(first.id));
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].contains("parent agent"));
+        assert!(messages[0].ends_with("first"));
+        assert!(messages[1].ends_with("second"));
+        assert!(manager.drain_inbox(Some(first.id)).is_empty());
+        assert_eq!(manager.drain_inbox(None).len(), 1);
+        assert!(manager.send(None, Some(999), "invalid".into()).is_err());
+        manager.parent_finished();
+        assert!(manager.send(Some(first.id), None, "late".into()).is_err());
+    }
+
+    #[test]
+    fn continuation_preserves_conversation_and_rejects_active_restored_and_closed() {
+        let manager = AgentManager::default();
+        let start = manager.reserve("task".into(), None).unwrap();
+        seed_conversation(&start.conversation, "original".into());
+        assert!(
+            AgentManager::continue_locked(
+                &mut manager.state.lock().unwrap(),
+                start.id,
+                "next".into()
+            )
+            .is_err()
+        );
+        manager.finish(
+            start.id,
+            Err(crate::runner::RunnerError::StepLimit { limit: 1 }),
+        );
+        let continued = AgentManager::continue_locked(
+            &mut manager.state.lock().unwrap(),
+            start.id,
+            "next".into(),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&start.conversation, &continued.conversation));
+        assert_ne!(start.file_scope, continued.file_scope);
+        assert!(!continued.cancel.is_cancelled());
+        let conversation = continued.conversation.lock().unwrap();
+        let serialized = format!("{:?}", conversation.items().collect::<Vec<_>>());
+        assert!(serialized.contains("Parent agent follow-up"));
+        assert!(serialized.contains("Developer"));
+        drop(conversation);
+        manager.state.lock().unwrap().closing = true;
+        assert!(
+            AgentManager::continue_locked(
+                &mut manager.state.lock().unwrap(),
+                start.id,
+                "closed".into()
+            )
+            .is_err()
+        );
+        let restored = AgentManager::default();
+        restored.restore(&manager.persist_all());
+        assert!(
+            AgentManager::continue_locked(
+                &mut restored.state.lock().unwrap(),
+                start.id,
+                "next".into()
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_wait_result_lifecycle_characterization() {
+        let manager = AgentManager::default();
+        let worker = manager.clone();
+        let id = manager
+            .spawn_run("task".into(), None, move |start| async move {
+                worker.finish(
+                    start.id,
+                    Err(crate::runner::RunnerError::StepLimit { limit: 2 }),
+                );
+            })
+            .unwrap();
+        let snapshot = manager.wait(id, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(snapshot.status, AgentStatus::Failed);
+        assert!(snapshot.result.unwrap().contains("limit (2)"));
+        assert!(!manager.should_notify_parent(id));
+        manager.shutdown().await.unwrap();
+    }
+
     #[test]
     fn seeded_task_provenance_survives_conversation_mutations() {
         let conversation = Mutex::new(Conversation::new());
@@ -831,6 +1921,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn models_query_is_available_without_admitting_or_mutating_agents() {
+        let manager = AgentManager::default();
+        let runtime = memory_runtime(false);
+        manager.shutdown().await.unwrap();
+        let models = crate::tools::agent::run(r#"{"action":"models"}"#, &manager, &runtime)
+            .await
+            .unwrap();
+        assert!(models.contains("Current: openai/memory-model"));
+        assert!(models.contains("Default:"));
+        assert!(models.contains("action=continue"));
+        assert!(manager.snapshot_all().is_empty());
+        assert!(manager.state.lock().unwrap().closing);
+        assert_eq!(runtime.model_str, "openai/memory-model");
+    }
+
     #[test]
     fn child_inherits_filter_and_disabled_memory_and_mcp() {
         let mut runtime = memory_runtime(false);
@@ -839,7 +1945,12 @@ mod tests {
             disallowed: vec!["read_image".into()],
         };
         let overridden = runtime.with_overrides(Some("openai/child"), None).unwrap();
-        let runner = overridden.build_runner(0, Arc::new(Mutex::new(Conversation::new())));
+        let runner = overridden.build_runner(
+            0,
+            Arc::new(Mutex::new(Conversation::new())),
+            AgentManager::default(),
+            1,
+        );
         assert_eq!(runner.tool_filter, runtime.tool_filter);
         assert!(runner.memory_model.is_none());
         let names: Vec<_> = runner
@@ -988,16 +2099,24 @@ mod tests {
 
     #[test]
     fn sub_agents_recall_memories_like_the_main_session() {
-        let runner =
-            memory_runtime(true).build_runner(0, Arc::new(Mutex::new(Conversation::new())));
+        let runner = memory_runtime(true).build_runner(
+            0,
+            Arc::new(Mutex::new(Conversation::new())),
+            AgentManager::default(),
+            1,
+        );
         assert!(
             runner.memory_model.is_some(),
             "a sub-agent runner should associate memories"
         );
 
         // Disabling the store disables recall, not just the tool.
-        let disabled =
-            memory_runtime(false).build_runner(0, Arc::new(Mutex::new(Conversation::new())));
+        let disabled = memory_runtime(false).build_runner(
+            0,
+            Arc::new(Mutex::new(Conversation::new())),
+            AgentManager::default(),
+            1,
+        );
         assert!(disabled.memory_model.is_none());
     }
 
@@ -1016,7 +2135,12 @@ mod tests {
         );
         assert!(
             overridden
-                .build_runner(0, Arc::new(Mutex::new(Conversation::new())))
+                .build_runner(
+                    0,
+                    Arc::new(Mutex::new(Conversation::new())),
+                    AgentManager::default(),
+                    1
+                )
                 .memory_model
                 .is_some()
         );

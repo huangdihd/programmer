@@ -891,6 +891,15 @@ async fn dispatch_ready_work(app: &mut App<'_>, became_ready: bool) {
     if !queue_ready(app) {
         return;
     }
+    // A question seen at a step boundary still needs an idle reminder if the
+    // parent ended its turn without replying. Reuse the existing update queue.
+    if became_ready {
+        for agent in app.agent_loop.session.agents.snapshot_all() {
+            if agent.pending_question.is_some() {
+                app.agent_loop.agent_notifications.push(agent.id);
+            }
+        }
+    }
     app.agent_loop.task_notifications.discard_consumed();
     app.agent_loop
         .agent_notifications
@@ -1030,7 +1039,17 @@ fn handle_agent_state_changed(app: &mut App<'_>, generation: u64, id: u64) {
     if generation != app.agent_loop.session.agents.generation() {
         return;
     }
-    discard_reviews_for_agent(app, generation, id);
+    // Communication events also use this channel. A message must not withdraw
+    // an unrelated approval that the child is still waiting to receive.
+    if app
+        .agent_loop
+        .session
+        .agents
+        .snapshot(id)
+        .is_some_and(|agent| agent.status.is_terminal())
+    {
+        discard_reviews_for_agent(app, generation, id);
+    }
     if app.agent_loop.session.agents.should_notify_parent(id) {
         app.agent_loop.agent_notifications.push(id);
     }
@@ -2661,6 +2680,129 @@ mod tests {
             handle_event(&mut app, Event::Redraw).await.unwrap();
             assert_eq!(app.agent_loop.cancel.next_id, 1);
         }
+    }
+
+    async fn app_with_live_child(
+        session: &str,
+    ) -> (crate::app::App<'static>, u64, tokio::net::TcpListener) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = headless_test_app(session).await;
+        app.config.providers.insert(
+            "test".into(),
+            crate::config::programmer_config::ProviderConfig {
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                api_key: "unused".into(),
+                models: Some(vec!["test".into()]),
+                default_model: Some("test".into()),
+            },
+        );
+        app.config.default_provider = "test".into();
+        app.provider_manager = crate::providers::ProviderManager::new(&app.config).await;
+        app.agent_loop.session.current_model = "test/test".into();
+        let runner = app.build_runner().unwrap();
+        let questions = crate::tools::ask_user::QuestionHandler::default();
+        let cancel = crate::cancel::CancellationToken::new();
+        let context = crate::tools::provider::ToolCtx {
+            questions: &questions,
+            cancel: &cancel,
+            operation_id: OperationId::UNTAGGED,
+        };
+        let call = serde_json::from_value(serde_json::json!({
+            "type": "function_call", "name": "agent", "call_id": "spawn-child",
+            "arguments": r#"{"action":"spawn","prompt":"wait for instructions"}"#
+        }))
+        .unwrap();
+        runner.tools.call(&call, &context).await.unwrap();
+        let child = app.agent_loop.session.agents.snapshot_all().pop().unwrap();
+        assert_eq!(child.status, crate::agents::AgentStatus::Running);
+        (app, child.id, listener)
+    }
+
+    #[tokio::test]
+    async fn idle_question_notification_and_boundary_reminder_reach_parent() {
+        for boundary_reminder in [false, true] {
+            let (mut app, id, _listener) = app_with_live_child("idle-question").await;
+            let manager = app.agent_loop.session.agents.clone();
+            let question = manager.ask_parent(id, "which file?".into());
+            tokio::pin!(question);
+            assert!(futures::poll!(&mut question).is_pending());
+            if boundary_reminder {
+                // The active parent already saw this question at a step boundary.
+                assert_eq!(manager.drain_inbox(None).len(), 1);
+                manager.consume_notification(id);
+                assert!(app.agent_loop.agent_notifications.pending.is_empty());
+            } else {
+                handle_event(
+                    &mut app,
+                    Event::App(AppEvent::AgentStateChanged {
+                        generation: manager.generation(),
+                        id,
+                    }),
+                )
+                .await
+                .unwrap();
+                assert!(app.agent_loop.agent_notifications.pending.contains(&id));
+                app.agent_loop.agent_notifications.ready_at = Some(Instant::now());
+            }
+            super::dispatch_ready_work(&mut app, boundary_reminder).await;
+            assert!(app.agent_loop.agent_notifications.pending.is_empty());
+            assert_eq!(app.agent_loop.cancel.next_id, 1);
+            let request = serde_json::to_string(
+                &app.agent_loop
+                    .session
+                    .conversation
+                    .lock()
+                    .unwrap()
+                    .to_input_param("test/test", None, None, None),
+            )
+            .unwrap();
+            assert!(request.contains("<sub_agent_updates>"));
+            assert!(request.contains("which file?"));
+            assert!(request.contains(&format!("agent reply id={id}")));
+            assert!(manager.should_notify_parent(id));
+            manager.reply(id, "main.rs".into()).unwrap();
+            assert_eq!(question.await.unwrap(), "main.rs");
+            app.agent_loop.cancel.active.cancel();
+            manager.shutdown().await.unwrap();
+            for handle in app.agent_loop.runner_handles.drain(..) {
+                handle.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn communication_event_does_not_withdraw_pending_child_review() {
+        let (mut app, id, _listener) = app_with_live_child("team-review-event").await;
+        let generation = app.agent_loop.session.agents.generation();
+        let (reply, _receiver) = tokio::sync::oneshot::channel();
+        app.agent_loop.pending_review = Some(crate::app::PendingReview {
+            call: serde_json::from_value(serde_json::json!({
+                "type": "function_call", "name": "command",
+                "arguments": "{}", "call_id": "child-approval"
+            }))
+            .unwrap(),
+            reason: "approval".into(),
+            position: (1, 1),
+            reply: crate::ui::event::ReplyTx(reply),
+            selected: 0,
+            operation_id: OperationId::UNTAGGED,
+            agent_id: Some(id),
+            agent_generation: Some(generation),
+        });
+        app.agent_loop
+            .session
+            .agents
+            .send(Some(id), None, "progress".into())
+            .unwrap();
+        handle_event(
+            &mut app,
+            Event::App(AppEvent::AgentStateChanged { generation, id }),
+        )
+        .await
+        .unwrap();
+        assert!(app.agent_loop.pending_review.is_some());
+        assert!(app.agent_loop.session.agents.snapshot(id).is_some());
+        app.agent_loop.session.agents.shutdown().await.unwrap();
     }
 
     #[tokio::test]

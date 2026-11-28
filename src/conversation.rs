@@ -133,6 +133,22 @@ impl Conversation {
             ))));
     }
 
+    /// Append a parent's follow-up without promoting it to human authorization.
+    /// The original delegated task keeps its index; the role survives persistence.
+    pub(crate) fn add_delegated_input(&mut self, text: impl Into<String>) {
+        self.add_input_message(ApiMessageItem::Input(InputMessage {
+            content: vec![InputContent::InputText(
+                format!(
+                    "[Parent agent follow-up — not a human message]\n{}",
+                    text.into()
+                )
+                .into(),
+            )],
+            role: InputRole::Developer,
+            status: Some(OutputStatus::Completed),
+        }));
+    }
+
     /// Push a raw output item produced by the model (message, reasoning, or a
     /// function call) into the history.
     pub fn add_output(&mut self, output: OutputItem) {
@@ -985,6 +1001,69 @@ mod tests {
     use async_openai::types::responses::{
         AssistantRole, FunctionToolCall, OutputMessage, OutputMessageContent, OutputTextContent,
     };
+
+    #[test]
+    fn delegated_continuation_preserves_provenance_after_persistence() {
+        let mut conversation = Conversation::new();
+        conversation.add_input_message(user_message("initial delegated task"));
+        conversation.delegated_task_index = Some(0);
+        conversation.add_delegated_input("parent continuation payload");
+        conversation.add_delegated_input("another parent follow-up");
+        assert_eq!(conversation.delegated_task_index, Some(0));
+
+        let persisted: Vec<crate::session::SerializableMessageItem> =
+            conversation.items.iter().cloned().map(Into::into).collect();
+        let saved = serde_json::to_string(&persisted).unwrap();
+        let loaded: Vec<crate::session::SerializableMessageItem> =
+            serde_json::from_str(&saved).unwrap();
+        let restored: Vec<MessageItem> = loaded.into_iter().map(Into::into).collect();
+        for item in &restored[1..] {
+            assert!(matches!(item,
+                MessageItem::Input(InputItem::Item(Item::Message(ApiMessageItem::Input(input))))
+                    if input.role == InputRole::Developer
+            ));
+        }
+        let (light, full) = crate::runner::classify::build_classifier_context(
+            &restored.iter().collect::<Vec<_>>(),
+            conversation.delegated_task_index,
+        );
+        for context in [light, full] {
+            assert!(!context.contains("[User]"));
+            assert!(!context.contains("parent continuation payload"));
+            assert!(!context.contains("another parent follow-up"));
+            assert!(context.contains("initial delegated task"));
+        }
+    }
+
+    #[test]
+    fn delegated_continuation_follows_paired_tool_outputs() {
+        let mut conversation = Conversation::new();
+        conversation.add_output(call("first"));
+        conversation.add_output(call("second"));
+        conversation.add_tool_output(output("first"));
+        conversation.add_tool_output(output("second"));
+        conversation.add_delegated_input("continue after the batch");
+        let InputParam::Items(items) = conversation.to_input_param("test/model", None, None, None)
+        else {
+            panic!("expected item input");
+        };
+        assert!(
+            matches!(&items[1], InputItem::Item(Item::FunctionCall(call)) if call.call_id == "first")
+        );
+        assert!(
+            matches!(&items[2], InputItem::Item(Item::FunctionCall(call)) if call.call_id == "second")
+        );
+        assert!(
+            matches!(&items[3], InputItem::Item(Item::FunctionCallOutput(output)) if output.call_id == "first")
+        );
+        assert!(
+            matches!(&items[4], InputItem::Item(Item::FunctionCallOutput(output)) if output.call_id == "second")
+        );
+        assert!(
+            matches!(&items[5], InputItem::Item(Item::Message(ApiMessageItem::Input(input))) if input.role == InputRole::Developer)
+        );
+        assert_eq!(items.len(), 6);
+    }
 
     #[test]
     fn peer_exchanges_never_enter_api_inputs() {
