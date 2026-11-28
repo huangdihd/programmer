@@ -53,7 +53,7 @@ pub(crate) fn classifier_denied_output(
         param: async_openai::types::responses::FunctionCallOutputItemParam {
             call_id: call.call_id.clone(),
             output: FunctionCallOutput::Text(format!(
-                "error: tool call blocked by classifier — {reason}"
+                "Blocked by the safety classifier (not run): {reason}. Do not retry the same action; choose a safer alternative or ask the user."
             )),
             id: None,
             status: None,
@@ -61,6 +61,81 @@ pub(crate) fn classifier_denied_output(
         failed: true,
         approval_label: Some(format!("\u{274c} denied by classifier — {reason}")),
     }
+}
+
+/// Approval was required but no interactive reviewer is available.
+pub(crate) fn approval_unavailable_output(
+    call: &FunctionToolCall,
+    reason: &str,
+) -> crate::tools::ToolOutput {
+    blocked_output(
+        call,
+        "approval unavailable",
+        &format!(
+            "Not run: this action needs user approval, but no user is available here ({reason}). Report this to the parent or the user instead of retrying."
+        ),
+    )
+}
+
+/// An explicit user choice, not the classifier's explanation for asking.
+pub(crate) fn user_denied_output(
+    call: &FunctionToolCall,
+    reason: Option<&str>,
+) -> crate::tools::ToolOutput {
+    let reason = reason.map(str::trim).filter(|reason| !reason.is_empty());
+    let explanation = reason.map_or_else(
+        || "No reason was given.".to_string(),
+        |reason| format!("User reason: {reason}."),
+    );
+    blocked_output(
+        call,
+        "denied by user",
+        &format!(
+            "The user explicitly denied this {} call (it was not run). {explanation} Do not retry the same call; ask the user how to proceed or try a different approach.",
+            call.name
+        ),
+    )
+}
+
+pub(crate) fn classifier_error_output(
+    call: &FunctionToolCall,
+    error: &str,
+) -> crate::tools::ToolOutput {
+    blocked_output(
+        call,
+        "classifier unavailable",
+        &format!(
+            "Not run: the safety classifier failed ({error}); this is NOT a policy denial. You may retry once."
+        ),
+    )
+}
+
+fn auto_ask_output(call: &FunctionToolCall) -> crate::tools::ToolOutput {
+    blocked_output(
+        call,
+        "classifier unsure",
+        "Not run: the safety classifier was unsure, and Auto mode never asks the user. Explain the action and ask the user to approve it or to switch modes.",
+    )
+}
+
+pub(crate) fn subagent_review_cancelled_output(
+    call: &FunctionToolCall,
+) -> crate::tools::ToolOutput {
+    blocked_output(
+        call,
+        "approval cancelled",
+        "Not run: the approval request was withdrawn because this sub-agent was cancelled.",
+    )
+}
+
+fn blocked_output(
+    call: &FunctionToolCall,
+    category: &str,
+    reason: &str,
+) -> crate::tools::ToolOutput {
+    let mut output = crate::tools::make_tool_output_for_call(call, Err(reason.to_string()));
+    output.approval_label = Some(format!("✖ {category} — {reason}"));
+    output
 }
 
 /// Build a failed result for a malformed or unknown call. Validation failures
@@ -151,12 +226,16 @@ pub(crate) async fn classify_llm_with_ask(
                 no_logprobs.lock().unwrap().insert(ctx.model.to_string());
             }
 
+            if let Some(reason) = outcome.failure {
+                return Some(Decision::Deny(classifier_error_output(&call, &reason)));
+            }
             Some(match outcome.verdict {
                 Verdict::Allow => Decision::Allow(call),
                 Verdict::Ask { reason } if preserve_ask => Decision::Ask(call, reason),
-                Verdict::Deny { reason } | Verdict::Ask { reason } => {
+                Verdict::Deny { reason } => {
                     Decision::Deny(classifier_denied_output(&call, &reason))
                 }
+                Verdict::Ask { .. } => Decision::Deny(auto_ask_output(&call)),
             })
         }))
         .buffered(MAX_CONCURRENT_CLASSIFICATIONS)
@@ -409,6 +488,76 @@ mod tests {
                     reason: "confirm?".into(),
                 },
             }
+        }
+    }
+
+    #[test]
+    fn denial_categories_have_exact_actionable_text() {
+        let call = call("command", "{}");
+        for (output, expected) in [
+            (
+                classifier_denied_output(&call, "unsafe"),
+                "Blocked by the safety classifier (not run): unsafe. Do not retry the same action; choose a safer alternative or ask the user.",
+            ),
+            (
+                classifier_error_output(&call, "timeout"),
+                "Not run: the safety classifier failed (timeout); this is NOT a policy denial. You may retry once.",
+            ),
+            (
+                auto_ask_output(&call),
+                "Not run: the safety classifier was unsure, and Auto mode never asks the user. Explain the action and ask the user to approve it or to switch modes.",
+            ),
+            (
+                subagent_review_cancelled_output(&call),
+                "Not run: the approval request was withdrawn because this sub-agent was cancelled.",
+            ),
+            (
+                user_denied_output(&call, None),
+                "The user explicitly denied this command call (it was not run). No reason was given. Do not retry the same call; ask the user how to proceed or try a different approach.",
+            ),
+            (
+                user_denied_output(&call, Some("not needed")),
+                "The user explicitly denied this command call (it was not run). User reason: not needed. Do not retry the same call; ask the user how to proceed or try a different approach.",
+            ),
+        ] {
+            assert!(output.failed);
+            assert_eq!(output.param.call_id, call.call_id);
+            let FunctionCallOutput::Text(text) = output.param.output else {
+                panic!("expected text")
+            };
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn approval_unavailable_names_the_execution_context() {
+        let call = call("command", "{}");
+        for context in ["non-interactive", "headless", "sub-agent"] {
+            let output = approval_unavailable_output(&call, context);
+            assert!(output.failed);
+            let FunctionCallOutput::Text(text) = output.param.output else {
+                panic!("expected text")
+            };
+            assert_eq!(
+                text,
+                format!(
+                    "Not run: this action needs user approval, but no user is available here ({context}). Report this to the parent or the user instead of retrying."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn empty_user_reason_is_not_fabricated() {
+        let call = call("command", "{}");
+        for reason in [None, Some(""), Some("   ")] {
+            let output = user_denied_output(&call, reason);
+            let FunctionCallOutput::Text(text) = output.param.output else {
+                panic!("expected text")
+            };
+            assert!(text.contains("No reason was given."));
+            assert!(!text.contains("User reason:"));
+            assert!(!text.contains("classifier"));
         }
     }
 

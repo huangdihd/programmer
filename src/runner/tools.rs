@@ -45,11 +45,23 @@ async fn run_labeled_call(
         cancel: &cancel,
         operation_id,
     };
-    // Race the tool execution against cancellation so MCP, fetch, task wait,
-    // and long-running commands don't leave the UI stuck in Cancelling.
-    let result = match cancel.wait_or(registry.call(&call, &ctx)).await {
-        Some(r) => r,
-        None => Err("cancelled".to_string()),
+    // Commands own process-tree cleanup and partial-output collection. Dropping
+    // their future here would bypass both and leave the shell running.
+    let result = if cancel.is_cancelled() {
+        Err(crate::tool_outcome::interrupted_call(
+            &call,
+            &crate::tool_outcome::CallInterruption::NotStartedCancelled,
+        ))
+    } else if call.name == crate::tools::command::NAME {
+        registry.call(&call, &ctx).await
+    } else {
+        match cancel.wait_or(registry.call(&call, &ctx)).await {
+            Some(result) => result,
+            None => Err(crate::tool_outcome::interrupted_call(
+                &call,
+                &crate::tool_outcome::CallInterruption::RunningCancelled,
+            )),
+        }
     };
     let mut out = crate::tools::make_tool_output_for_call(&call, result);
     if out.approval_label.is_none() {
@@ -221,6 +233,68 @@ mod tests {
         // Cancelled before running anything allowed: only the denial remains.
         assert_eq!(outputs.len(), 1);
         assert!(outputs[0].failed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_batch_command_stops_process_tree_and_keeps_output() {
+        let manager = crate::tasks::TaskManager::default();
+        let registry = Arc::new(ToolRegistry::new(vec![Arc::new(
+            crate::tools::provider::LocalToolProvider::default().with_tasks(manager.clone()),
+        )]));
+        let cancel = CancellationToken::new();
+        let command = call(
+            "command",
+            r#"{"command":"sleep 60 & child=$!; printf 'child=%s\\n' \"$child\"; printf 'partial stderr\\n' >&2; wait","timeout":120}"#,
+        );
+        let call_id = command.call_id.clone();
+        let handle = tokio::spawn(run_tool_batch(
+            vec![command],
+            vec![],
+            cancel.clone(),
+            "test-label".into(),
+            QuestionHandler::default(),
+            registry,
+            OperationId(1),
+        ));
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(output) = manager.command_live_output(&call_id)
+                    && output.contains("child=")
+                    && output.contains("partial stderr")
+                {
+                    break output;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("command must start before cancellation");
+        let child = output
+            .lines()
+            .find_map(|line| line.strip_prefix("child="))
+            .unwrap();
+        cancel.cancel();
+        let outputs = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", child])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        // Ensure the reproducer itself never leaves its long-lived child behind.
+        manager.kill_all();
+        assert!(!alive, "cancelled run_tool_batch leaked child {child}");
+        assert!(outputs[0].failed);
+        let text = text_of(&outputs[0]);
+        assert!(text.contains("child="), "lost partial stdout: {text}");
+        assert!(
+            text.contains("partial stderr"),
+            "lost partial stderr: {text}"
+        );
     }
 
     #[tokio::test]

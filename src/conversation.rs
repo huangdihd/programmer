@@ -835,8 +835,10 @@ impl Conversation {
                             None => FunctionCallOutputItemParam {
                                 call_id: call.call_id.clone(),
                                 output: FunctionCallOutput::Text(
-                                    "error: tool execution was cancelled before it completed"
-                                        .to_string(),
+                                    crate::tool_outcome::interrupted_call(
+                                        call,
+                                        &crate::tool_outcome::CallInterruption::NotStartedCancelled,
+                                    ),
                                 ),
                                 id: None,
                                 status: None,

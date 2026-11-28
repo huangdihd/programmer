@@ -343,6 +343,22 @@ async fn handle_app_event(app: &mut App<'_>, app_event: AppEvent) {
             if !app.agent_loop.cancel.finish(op_id) {
                 return;
             }
+            if std::mem::take(&mut app.agent_loop.cancel.interruption_note_pending) {
+                let ending = if app.agent_loop.pending_request.is_some() {
+                    "The user's next message follows — treat it as the current instruction and do not resume the interrupted work unless it asks you to."
+                } else {
+                    "Wait for the user's next instruction."
+                };
+                let note = format!(
+                    "[Runtime note, not written by the user] The user interrupted (Esc) your previous turn before it finished. Your last message may be truncated, and tool calls that were in progress were interrupted or not executed. Background tasks and sub-agents started earlier keep running. {ending}"
+                );
+                app.agent_loop
+                    .session
+                    .conversation
+                    .lock()
+                    .unwrap()
+                    .add_meta("Runtime interruption", note);
+            }
             app.agent_loop.runner = None;
             // Clear the active operation so stale events from this (or any
             // earlier) turn are dropped and Esc won't try to cancel a
@@ -1143,8 +1159,10 @@ async fn handle_cancel(app: &mut App<'_>) {
                 .to_string(),
         );
     }
+    app.agent_loop.cancel.interruption_note_pending = true;
     app.agent_loop.cancel.cancel_current();
     if restore_draft && let Some(request) = app.agent_loop.cancel.active_user_request.take() {
+        app.agent_loop.cancel.interruption_note_pending = false;
         app.agent_loop
             .session
             .conversation
@@ -1974,6 +1992,7 @@ mod tests {
         use async_openai::types::responses::{ImageDetail, InputImageContent};
 
         let mut pending_request = Some(super::super::scheduling::UserRequest {
+            queued_messages: Vec::new(),
             text: "queued during compact".to_string(),
             images: vec![InputImageContent {
                 detail: ImageDetail::Auto,
@@ -1996,6 +2015,7 @@ mod tests {
 
         let mut app = headless_test_app("queued-draft-recall").await;
         app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+            queued_messages: Vec::new(),
             text: "queued image request".into(),
             images: vec![InputImageContent {
                 detail: ImageDetail::Auto,
@@ -2304,6 +2324,7 @@ mod tests {
         app.agent_loop.auto_compact.last_input_tokens = Some(u32::MAX);
         app.agent_loop.auto_compact.mandatory_waiting = true;
         app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+            queued_messages: Vec::new(),
             text: "111".to_string(),
             images: Vec::new(),
         });
@@ -2529,7 +2550,10 @@ mod tests {
         ));
         handle_cancel(&mut app).await;
         assert!(app.ui.runner_prompts.is_empty());
-        assert_eq!(second_receiver.try_recv().unwrap(), "(cancelled)");
+        assert!(matches!(
+            second_receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
     }
 
     async fn cancelled_terminal(app: &mut crate::app::App<'_>, id: u64) {
@@ -2607,6 +2631,7 @@ mod tests {
         for blocker in ["draft", "approval", "shutdown"] {
             let mut app = headless_test_app("central-queue").await;
             app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+                queued_messages: Vec::new(),
                 text: "queued request".into(),
                 images: Vec::new(),
             });
@@ -2738,6 +2763,7 @@ mod tests {
         let (resume, receiver) = tokio::sync::oneshot::channel();
         app.agent_loop.auto_compact.mandatory_resume = Some(resume);
         app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+            queued_messages: Vec::new(),
             text: "queued successor".into(),
             images: Vec::new(),
         });
@@ -2760,6 +2786,7 @@ mod tests {
     async fn compaction_before_cancelled_terminal_preserves_the_owner_until_handoff() {
         let mut app = cancellation_test_app().await;
         app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+            queued_messages: Vec::new(),
             text: "queued successor".into(),
             images: Vec::new(),
         });
@@ -2782,6 +2809,7 @@ mod tests {
         let mut app = cancellation_test_app().await;
         app.agent_loop.phase = ActivePhase::Compacting;
         app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+            queued_messages: Vec::new(),
             text: "queued input".into(),
             images: Vec::new(),
         });
@@ -2814,6 +2842,7 @@ mod tests {
         app.agent_loop.auto_compact.cancellation = Some(cancellation.clone());
         app.agent_loop.auto_compact.mandatory_waiting = true;
         app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+            queued_messages: Vec::new(),
             text: "queued input".into(),
             images: Vec::new(),
         });
@@ -2841,10 +2870,19 @@ mod tests {
         );
     }
 
+    // Lifecycle characterization: these dispatch/restore assertions must remain
+    // unchanged when adding model-visible interruption metadata.
+    #[test]
+    fn cancellation_preserves_queue_dispatch_and_draft_restore_contracts() {
+        cancel_queue_waits_for_matching_terminal_then_dispatches_once();
+        cancel_without_queue_restores_draft_without_restarting();
+    }
+
     #[tokio::test]
     async fn cancel_queue_waits_for_matching_terminal_then_dispatches_once() {
         let mut app = cancellation_test_app().await;
         app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+            queued_messages: Vec::new(),
             text: "queued successor".into(),
             images: Vec::new(),
         });
@@ -2881,9 +2919,14 @@ mod tests {
                 if serde_json::to_string(input).unwrap().contains("queued successor"))
                 })
         );
+        let items = app.ui.conversation_panel.items_snapshot();
+        let note = items.iter().position(|item| matches!(item, MessageItem::Meta { text, .. } if text.starts_with("[Runtime note") && text.contains("The user's next message follows"))).expect("interruption note");
+        let successor_input = items.iter().position(|item| matches!(item, MessageItem::Input(input) if serde_json::to_string(input).unwrap().contains("queued successor"))).unwrap();
+        assert!(note < successor_input);
         // Keep a real successor owner: stale terminal events cannot release it.
         let successor = app.agent_loop.cancel.begin(None);
         app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+            queued_messages: Vec::new(),
             text: "later".into(),
             images: Vec::new(),
         });
@@ -2896,6 +2939,52 @@ mod tests {
                 .map(|request| request.text.as_str()),
             Some("later")
         );
+    }
+
+    #[tokio::test]
+    async fn interruption_note_follows_outputs_once_without_starting_request() {
+        use async_openai::types::responses::{FunctionToolCall, OutputItem};
+        let mut app = cancellation_test_app().await;
+        app.agent_loop.cancel.response_started = true;
+        app.agent_loop
+            .session
+            .conversation
+            .lock()
+            .unwrap()
+            .add_output(OutputItem::FunctionCall(FunctionToolCall {
+                arguments: "{}".into(),
+                call_id: "interrupted-call".into(),
+                namespace: None,
+                name: "read_file".into(),
+                id: None,
+                status: None,
+            }));
+        handle_cancel(&mut app).await;
+        handle_cancel(&mut app).await;
+        crate::runner::ensure_tool_output_pairing(
+            &app.agent_loop.session.conversation,
+            &crate::tool_outcome::CallInterruption::NotStartedCancelled,
+        );
+        cancelled_terminal(&mut app, 7).await;
+        handle_cancel(&mut app).await;
+        cancelled_terminal(&mut app, 7).await;
+        handle_event(&mut app, Event::Redraw).await.unwrap();
+        assert_eq!(
+            app.agent_loop.cancel.next_id, 7,
+            "metadata must not start a request"
+        );
+        let items = app.ui.conversation_panel.items_snapshot();
+        let notes: Vec<_> = items.iter().enumerate().filter(|(_, item)| matches!(item, MessageItem::Meta { text, .. } if text.starts_with("[Runtime note, not written by the user]"))).collect();
+        assert_eq!(notes.len(), 1);
+        let output = items.iter().position(|item| matches!(item, MessageItem::ToolOutput { output, .. } if output.call_id == "interrupted-call")).unwrap();
+        assert!(output < notes[0].0);
+        assert!(
+            matches!(notes[0].1, MessageItem::Meta { text, .. } if text.ends_with("Wait for the user's next instruction."))
+        );
+        let mut restored = cancellation_test_app().await;
+        handle_cancel(&mut restored).await;
+        cancelled_terminal(&mut restored, 7).await;
+        assert!(!restored.ui.conversation_panel.items_snapshot().iter().any(|item| matches!(item, MessageItem::Meta { text, .. } if text.starts_with("[Runtime note"))));
     }
 
     #[tokio::test]
@@ -2937,6 +3026,7 @@ mod tests {
     async fn cancel_queue_preserves_unsent_draft_and_waits_for_it() {
         let mut app = cancellation_test_app().await;
         app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+            queued_messages: Vec::new(),
             text: "queued successor".into(),
             images: Vec::new(),
         });
@@ -2983,6 +3073,7 @@ mod tests {
         for peer_consent in [false, true] {
             let mut app = cancellation_test_app().await;
             app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+                queued_messages: Vec::new(),
                 text: "queued successor".into(),
                 images: Vec::new(),
             });

@@ -96,25 +96,16 @@ impl AgentSurface for TuiSurface {
             agent_id: None,
             agent_generation: None,
         }));
-        // Race the user's approval against Esc (cancel). If the cancel token
-        // fires first, the ReplyTx is dropped and `reply_rx` sees a closed
-        // channel → denial.
         match self.cancel.wait_or(reply_rx).await {
             Some(Ok(decision)) => decision,
-            _ => ReviewDecision::Deny {
-                output: crate::tools::ToolOutput {
-                    param: async_openai::types::responses::FunctionCallOutputItemParam {
-                        call_id: call.call_id.clone(),
-                        output: async_openai::types::responses::FunctionCallOutput::Text(
-                            "error: tool approval cancelled; tool was not executed".into(),
-                        ),
-                        id: None,
-                        status: None,
-                    },
-                    failed: true,
-                    approval_label: Some("Approval cancelled; tool was not executed".into()),
-                },
-            },
+            None => crate::runner::surface::interrupted_review(
+                call,
+                crate::tool_outcome::CallInterruption::NotStartedCancelled,
+            ),
+            Some(Err(_)) => crate::runner::surface::interrupted_review(
+                call,
+                crate::tool_outcome::CallInterruption::ApplicationClosed,
+            ),
         }
     }
 
@@ -188,6 +179,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_approval_is_not_a_user_decision() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let surface = TuiSurface {
+            tx: sender,
+            skill_prompt: None,
+            plan_prompt: None,
+            approval_label: "test".into(),
+            operation_id: OperationId(42),
+            cancel: CancellationToken::new(),
+        };
+        let call: FunctionToolCall = serde_json::from_value(serde_json::json!({
+            "type": "function_call", "call_id": "closed-test",
+            "name": "command", "arguments": "{}"
+        }))
+        .unwrap();
+        let review = surface.review(&call, "requires approval", (1, 1));
+        tokio::pin!(review);
+        assert!(futures::poll!(&mut review).is_pending());
+        drop(receiver.try_recv().unwrap());
+        let ReviewDecision::Deny { output } = review.await else {
+            panic!("must not execute")
+        };
+        assert!(output.failed);
+        let async_openai::types::responses::FunctionCallOutput::Text(text) = output.param.output
+        else {
+            panic!("expected text")
+        };
+        assert!(text.contains("application closed"));
+        assert!(text.contains("not a user decision"));
+        assert!(!text.contains("classifier"));
+    }
+
+    #[tokio::test]
     async fn cancelled_approval_is_not_attributed_to_the_classifier() {
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
@@ -222,7 +246,7 @@ mod tests {
         else {
             panic!("expected cancellation text");
         };
-        assert!(text.contains("not executed"));
+        assert!(text.contains("Not executed"));
         assert!(!text.contains("classifier"));
     }
 

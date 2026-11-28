@@ -638,10 +638,18 @@ impl AgentSurface for SubagentSurface {
         }));
         match self.cancel.wait_or(reply_rx).await {
             Some(Ok(decision)) => decision,
-            _ => ReviewDecision::Deny {
-                output: crate::runner::classify::classifier_denied_output(call, "cancelled"),
+            None => ReviewDecision::Deny {
+                output: crate::runner::classify::subagent_review_cancelled_output(call),
             },
+            Some(Err(_)) => crate::runner::surface::interrupted_review(
+                call,
+                crate::tool_outcome::CallInterruption::ApplicationClosed,
+            ),
         }
+    }
+
+    fn approval_unavailable_context(&self) -> &'static str {
+        "sub-agent"
     }
 
     fn skill_prompt(&self) -> Option<String> {
@@ -686,6 +694,48 @@ fn default_name(prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_subagent_review_reports_withdrawal_not_denial() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let surface = SubagentSurface {
+            id: 7,
+            generation: 1,
+            tx: sender,
+            skill_prompt: None,
+            approval_label: "test".into(),
+            cancel: cancel.clone(),
+        };
+        assert_eq!(surface.approval_unavailable_context(), "sub-agent");
+        let call: FunctionToolCall = serde_json::from_value(serde_json::json!({
+            "type": "function_call", "call_id": "cancelled-review",
+            "name": "command", "arguments": "{}"
+        }))
+        .unwrap();
+        let review = surface.review(&call, "classifier review reason", (1, 1));
+        tokio::pin!(review);
+        assert!(futures::poll!(&mut review).is_pending());
+        let request = receiver.try_recv().unwrap();
+        assert!(matches!(
+            request,
+            Event::App(AppEvent::ReviewRequest { .. })
+        ));
+        cancel.cancel();
+        let ReviewDecision::Deny { output } = review.await else {
+            panic!("cancelled approval must not run")
+        };
+        assert!(output.failed);
+        assert_eq!(output.param.call_id, call.call_id);
+        let async_openai::types::responses::FunctionCallOutput::Text(text) = output.param.output
+        else {
+            panic!("expected text")
+        };
+        assert_eq!(
+            text,
+            "Not run: the approval request was withdrawn because this sub-agent was cancelled."
+        );
+    }
 
     /// A runtime with one resolvable provider, so memory-model resolution can
     /// be exercised without a network or a real config file.

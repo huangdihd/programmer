@@ -189,6 +189,8 @@ pub(crate) struct CancelState {
     /// Becomes true after the current request produces any model output. It
     /// stays true after the live response has been committed.
     pub(crate) response_started: bool,
+    /// Emit interruption metadata only after the runner has paired its outputs.
+    pub(crate) interruption_note_pending: bool,
     /// Original editable draft for a user request, retained until completion
     /// so an early cancellation can put it back in the input.
     pub(crate) active_user_request: Option<ActiveUserRequest>,
@@ -801,6 +803,7 @@ impl App<'_> {
                     turn_conversation_cutoff: None,
                     stream_retrying: Arc::new(AtomicBool::new(false)),
                     response_started: false,
+                    interruption_note_pending: false,
                     active_user_request: None,
                 },
                 session: SessionState {

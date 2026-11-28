@@ -21,6 +21,12 @@
 
 - `run --suspend` (implicit in manual mode) persists `headless_pending` in ordinary session snapshots. `src/runner/suspension.rs` owns sequential batch checkpoints and `run_turn_from`; completed outputs are committed once and pending calls never receive synthetic cancellation outputs on headless save. `src/headless_pending.rs` provides the output/persistence envelope, and `src/headless_interaction.rs` validates plan answers. `--answer`/`--answer-file` and optional `--answer-id` resume without a new user turn. TUI API conversion safely pairs unmatched calls but does not answer headless pending interactions; child agents and MCP retain their existing approval behavior.
 
+## Interruption outcomes
+
+- `src/tool_outcome.rs` centralizes model-visible interruption reasons; runner pairing distinguishes unstarted calls from executing calls and stream/API failures from user cancellation.
+- Foreground `command` futures must finish their own process-tree cleanup on cancellation (including suspendable headless execution); do not race them with a dropping outer cancellation future. Background tasks and child agents survive parent-turn Esc.
+- TUI cancellation metadata is appended as a persisted, explicitly runtime-authored `Meta` only after `TurnFinished`, after tool outputs and before queued user input. Restoring the original draft does not append this note or start another request.
+
 ## Overview
 
 **programmer** is a terminal-based AI coding agent TUI written in Rust. It

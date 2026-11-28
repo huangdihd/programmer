@@ -42,6 +42,7 @@ use crate::conversation::Conversation;
 use crate::response::message_item::MessageItem;
 use crate::response::partial_response::PartialResponse;
 use crate::response::response_finish_reason::ResponseFinishReason;
+use crate::tool_outcome::{CallInterruption, interrupted_call};
 use async_openai::Client;
 use async_openai::config::OpenAIConfig;
 use async_openai::error::OpenAIError;
@@ -313,16 +314,19 @@ async fn poll_memory_association(
     )
 }
 
-pub(crate) fn ensure_tool_output_pairing(conversation: &Mutex<Conversation>) {
+pub(crate) fn ensure_tool_output_pairing(
+    conversation: &Mutex<Conversation>,
+    reason: &CallInterruption,
+) {
     use async_openai::types::responses::{FunctionCallOutput, OutputItem};
     use std::collections::HashSet;
 
     let mut conv = conversation.lock().unwrap();
     // Collect call_ids from committed function-call items.
-    let call_ids: HashSet<String> = conv
+    let calls: Vec<FunctionToolCall> = conv
         .items()
         .filter_map(|item| match item {
-            MessageItem::Output(OutputItem::FunctionCall(c)) => Some(c.call_id.clone()),
+            MessageItem::Output(OutputItem::FunctionCall(c)) => Some(c.clone()),
             _ => None,
         })
         .collect();
@@ -335,16 +339,16 @@ pub(crate) fn ensure_tool_output_pairing(conversation: &Mutex<Conversation>) {
         })
         .collect();
     // For each unmatched call, inject a synthetic cancelled output.
-    for call_id in call_ids.difference(&matched) {
+    for call in calls.iter().filter(|call| !matched.contains(&call.call_id)) {
         conv.add_tool_output(crate::tools::ToolOutput {
             param: async_openai::types::responses::FunctionCallOutputItemParam {
-                call_id: call_id.clone(),
-                output: FunctionCallOutput::Text("cancelled".to_string()),
+                call_id: call.call_id.clone(),
+                output: FunctionCallOutput::Text(interrupted_call(call, reason)),
                 id: None,
                 status: None,
             },
             failed: true,
-            approval_label: Some("\u{2716} cancelled by user".to_string()),
+            approval_label: Some(reason.approval_label()),
         });
     }
 }
@@ -391,7 +395,14 @@ fn commit_aborted_response(
     };
     // Retained completed calls were not executed. Pair them before another
     // request can observe this history, just as on cancellation after a commit.
-    ensure_tool_output_pairing(conversation);
+    ensure_tool_output_pairing(
+        conversation,
+        &if cancelled {
+            CallInterruption::NotStartedCancelled
+        } else {
+            CallInterruption::StreamError
+        },
+    );
     surface.on_event(RunnerEvent::ResponseAborted {
         start,
         retained_indices,
@@ -493,7 +504,7 @@ impl TurnRunner {
         }
         loop {
             if cancel.is_cancelled() {
-                ensure_tool_output_pairing(conversation);
+                ensure_tool_output_pairing(conversation, &CallInterruption::NotStartedCancelled);
                 return Err(RunnerError::Cancelled);
             }
             if let Some(task) = &mut association {
@@ -507,7 +518,10 @@ impl TurnRunner {
                 };
                 match poll_memory_association(task, grace, cancel).await {
                     AssociationPoll::Cancelled => {
-                        ensure_tool_output_pairing(conversation);
+                        ensure_tool_output_pairing(
+                            conversation,
+                            &CallInterruption::NotStartedCancelled,
+                        );
                         return Err(RunnerError::Cancelled);
                     }
                     AssociationPoll::Pending => {}
@@ -529,7 +543,7 @@ impl TurnRunner {
             if let Some(limit) = self.max_steps
                 && steps >= limit
             {
-                ensure_tool_output_pairing(conversation);
+                ensure_tool_output_pairing(conversation, &CallInterruption::StepLimit(limit));
                 return Err(RunnerError::StepLimit { limit });
             }
             steps += 1;
@@ -834,7 +848,10 @@ impl TurnRunner {
                     }
                 }
                 None => {
-                    ensure_tool_output_pairing(conversation);
+                    ensure_tool_output_pairing(
+                        conversation,
+                        &CallInterruption::NotStartedCancelled,
+                    );
                     return Err(RunnerError::Cancelled);
                 }
             }
@@ -867,8 +884,10 @@ impl TurnRunner {
             } else if let Err(reason) = self.tools.validate(&call) {
                 denied.push(classify::invalid_tool_call_output(&call, &reason));
             } else if self.tools.requires_interaction(&call.name) && questions.is_none() {
-                let reason = format!("{} is unavailable in non-interactive mode", call.name);
-                denied.push(classify::classifier_denied_output(&call, &reason));
+                denied.push(classify::approval_unavailable_output(
+                    &call,
+                    surface.approval_unavailable_context(),
+                ));
             } else {
                 classifiable.push(call);
             }
@@ -1012,7 +1031,7 @@ impl TurnRunner {
                 })
                 .await
             else {
-                ensure_tool_output_pairing(conversation);
+                ensure_tool_output_pairing(conversation, &CallInterruption::NotStartedCancelled);
                 return Err(RunnerError::Cancelled);
             };
             if let Some(text) = out
@@ -1349,6 +1368,11 @@ mod tests {
                     .count(),
                 if cancelled { 0 } else { 1 }
             );
+            if !cancelled {
+                assert!(conversation.items().any(|item| matches!(item, MessageItem::ToolOutput { output, approval_label, .. }
+                    if matches!(&output.output, async_openai::types::responses::FunctionCallOutput::Text(text) if text.starts_with("Not executed:") && text.contains("stream/API error"))
+                    && approval_label.as_ref().is_some_and(|label| !label.contains("user")))));
+            }
             assert_eq!(
                 *surface.boundaries.lock().unwrap(),
                 vec![(0, if cancelled { vec![1, 2] } else { vec![1, 2, 3] })]
@@ -3043,7 +3067,7 @@ mod tests {
                 approval_label: None,
             });
 
-        ensure_tool_output_pairing(&conv);
+        ensure_tool_output_pairing(&conv, &CallInterruption::NotStartedCancelled);
 
         // Now both call_ids should have outputs.
         let items: Vec<_> = conv.lock().unwrap().items().cloned().collect();
@@ -3106,8 +3130,8 @@ mod tests {
             });
 
         // Called twice; should not add duplicates.
-        ensure_tool_output_pairing(&conv);
-        ensure_tool_output_pairing(&conv);
+        ensure_tool_output_pairing(&conv, &CallInterruption::NotStartedCancelled);
+        ensure_tool_output_pairing(&conv, &CallInterruption::NotStartedCancelled);
 
         let outputs: Vec<_> = conv
             .lock()

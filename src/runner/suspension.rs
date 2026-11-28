@@ -96,7 +96,10 @@ impl TurnRunner {
         }
         while let Some(call) = state.remaining_calls.first().cloned() {
             if cancel.is_cancelled() {
-                ensure_tool_output_pairing(conversation);
+                ensure_tool_output_pairing(
+                    conversation,
+                    &crate::tool_outcome::CallInterruption::NotStartedCancelled,
+                );
                 return Err(RunnerError::Cancelled);
             }
             let resumed = answer.take();
@@ -108,20 +111,13 @@ impl TurnRunner {
                         answer.trim().to_ascii_lowercase().as_str(),
                         "yes" | "y" | "approve" | "approved"
                     ) {
-                        let reason = answer.strip_prefix("deny:").unwrap_or_else(|| {
-                            state.pending.reason.as_deref().unwrap_or("denied by user")
-                        });
-                        let mut denied = crate::tools::make_tool_output_for_call(
+                        output = Some(classify::user_denied_output(
                             &call,
-                            Err(format!(
-                                "error: tool call denied by user in Manual mode — {reason}"
-                            )),
-                        );
-                        denied.approval_label = Some(format!(
-                            "{} denied in Manual mode by user",
-                            crate::classifier::WorkMode::Manual.icon()
+                            answer
+                                .strip_prefix("deny:")
+                                .map(str::trim)
+                                .filter(|reason| !reason.is_empty()),
                         ));
-                        output = Some(denied);
                     }
                 } else {
                     tool_answer = Some(answer);
@@ -164,7 +160,10 @@ impl TurnRunner {
                     }
                 };
                 let Some(mut outcome) = outcome else {
-                    ensure_tool_output_pairing(conversation);
+                    ensure_tool_output_pairing(
+                        conversation,
+                        &crate::tool_outcome::CallInterruption::NotStartedCancelled,
+                    );
                     return Err(RunnerError::Cancelled);
                 };
                 output = outcome.denied.pop();
@@ -202,7 +201,13 @@ impl TurnRunner {
                         operation_id: surface.operation_id(),
                     };
                     surface.on_event(RunnerEvent::Phase(RunnerPhase::RunningTools));
-                    let execution = cancel.wait_or(self.tools.call(&call, &ctx));
+                    let execution = async {
+                        if call.name == "command" {
+                            Some(self.tools.call(&call, &ctx).await)
+                        } else {
+                            cancel.wait_or(self.tools.call(&call, &ctx)).await
+                        }
+                    };
                     tokio::pin!(execution);
                     let result = tokio::select! {
                         biased;
@@ -221,7 +226,19 @@ impl TurnRunner {
                         result = &mut execution => result,
                     };
                     let Some(result) = result else {
-                        ensure_tool_output_pairing(conversation);
+                        conversation.lock().unwrap().add_tool_output(
+                            crate::tools::make_tool_output_for_call(
+                                &call,
+                                Err(crate::tool_outcome::interrupted_call(
+                                    &call,
+                                    &crate::tool_outcome::CallInterruption::RunningCancelled,
+                                )),
+                            ),
+                        );
+                        ensure_tool_output_pairing(
+                            conversation,
+                            &crate::tool_outcome::CallInterruption::NotStartedCancelled,
+                        );
                         return Err(RunnerError::Cancelled);
                     };
                     let mut output = crate::tools::make_tool_output_for_call(&call, result);

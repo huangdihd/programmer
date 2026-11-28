@@ -1170,36 +1170,10 @@ fn handle_approval_key(app: &mut App<'_>, key_event: KeyEvent) -> color_eyre::Re
         KeyCode::Enter => {
             if let Some(review) = app.agent_loop.pending_review.take() {
                 use crate::runner::ReviewDecision;
-                use async_openai::types::responses::{
-                    FunctionCallOutput, FunctionCallOutputItemParam,
-                };
                 let decision = match review.selected {
                     0 => ReviewDecision::Approve,
                     _ => ReviewDecision::Deny {
-                        output: crate::tools::ToolOutput {
-                            param: FunctionCallOutputItemParam {
-                                call_id: review.call.call_id.clone(),
-                                output: FunctionCallOutput::Text(if review.agent_id.is_some() {
-                                    format!(
-                                        "error: sub-agent tool call denied by user — {}",
-                                        review.reason
-                                    )
-                                } else {
-                                    format!(
-                                        "error: tool call denied by user in Manual mode — {}",
-                                        review.reason,
-                                    )
-                                }),
-                                id: None,
-                                status: None,
-                            },
-                            failed: true,
-                            approval_label: Some(if review.agent_id.is_some() {
-                                "✖ denied by user (sub-agent)".to_string()
-                            } else {
-                                format!("{} denied in Manual mode by user", WorkMode::Manual.icon())
-                            }),
-                        },
+                        output: crate::runner::classify::user_denied_output(&review.call, None),
                     },
                 };
                 let _ = review.reply.0.send(decision);

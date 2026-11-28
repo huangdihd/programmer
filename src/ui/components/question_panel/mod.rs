@@ -18,7 +18,9 @@
 //! showing the question, options, and/or free-text input.
 //!
 //! Pressing Enter sends the answer back to the blocked tool call via a
-//! oneshot channel, then the input panel is restored.
+//! oneshot channel, then the input panel is restored. Esc dismisses an ordinary
+//! question without cancelling the turn. Dropping an unanswered panel closes the
+//! channel instead of inventing a user decision.
 
 mod delegation;
 pub mod ui;
@@ -30,7 +32,7 @@ use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKin
 use ratatui::style::{Modifier, Style};
 use ratatui_textarea::TextArea;
 
-use crate::tools::ask_user::{Question, QuestionKind};
+use crate::tools::ask_user::{QUESTION_DISMISSED, Question, QuestionKind};
 use crate::ui::event::AnswerTx;
 use crate::ui::markdown_theme::palette;
 
@@ -154,7 +156,7 @@ impl QuestionPanel {
                         }
                         AnswerAction::None
                     }
-                    KeyCode::Esc => AnswerAction::Answer("(cancelled)".to_string()),
+                    KeyCode::Esc => AnswerAction::Answer(QUESTION_DISMISSED.to_string()),
                     KeyCode::Enter => {
                         if *selected == *other_index {
                             self.mode = Mode::Text {
@@ -170,7 +172,7 @@ impl QuestionPanel {
                 }
             }
             Mode::Text { textarea } => match key.code {
-                KeyCode::Esc => AnswerAction::Answer("(cancelled)".to_string()),
+                KeyCode::Esc => AnswerAction::Answer(QUESTION_DISMISSED.to_string()),
                 KeyCode::Enter => {
                     let text = textarea.lines().join("\n");
                     AnswerAction::Answer(text)
@@ -254,14 +256,6 @@ impl QuestionPanel {
         if let Mode::Text { textarea } = &mut self.mode {
             let clean: String = data.chars().filter(|c| *c != '\n' && *c != '\r').collect();
             textarea.insert_str(&clean);
-        }
-    }
-}
-
-impl Drop for QuestionPanel {
-    fn drop(&mut self) {
-        if let Some(tx) = self.answer_tx.take() {
-            tx.send("(cancelled)".to_string());
         }
     }
 }

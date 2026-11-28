@@ -52,6 +52,8 @@ struct Args {
     /// Maximum runtime in seconds. Defaults to 120 (two minutes).
     #[serde(default)]
     timeout: Option<u64>,
+    /// On timeout: "kill" (default) stops the process tree and returns an error
+    /// with partial output; "background" keeps it running and returns a task ID.
     #[serde(default)]
     timeout_action: TimeoutAction,
     #[serde(default)]
@@ -133,16 +135,22 @@ async fn run_inner(
 
     match outcome {
         Ok(Some(Ok(CommandOutcome::Finished(snapshot)))) => completed_result(manager, id, snapshot),
-        Ok(Some(Ok(CommandOutcome::Promoted))) => Ok(background_result(id)),
+        Ok(Some(Ok(CommandOutcome::Promoted))) => {
+            Ok(background_result(manager, id, "the user pressed Ctrl+Z"))
+        }
         Ok(Some(Err(error))) => {
             manager.forget_command(id);
             Err(error)
         }
-        Ok(None) => interrupted_result(manager, id, "cancelled").await,
+        Ok(None) => interrupted_result(manager, id, "command cancelled by the user").await,
         Err(_) if args.timeout_action == TimeoutAction::Background => {
             use crate::tasks::ForegroundCommandResolution;
             match manager.promote_command_at_deadline(id) {
-                Ok(ForegroundCommandResolution::Background) => Ok(background_result(id)),
+                Ok(ForegroundCommandResolution::Background) => Ok(background_result(
+                    manager,
+                    id,
+                    &format!("command timed out after {timeout_secs}s; timeout_action=background"),
+                )),
                 Ok(ForegroundCommandResolution::Finished(snapshot)) => {
                     completed_result(manager, id, snapshot)
                 }
@@ -209,10 +217,21 @@ fn completed_result(
     }
 }
 
-fn background_result(id: u64) -> String {
+fn background_result(manager: &crate::tasks::TaskManager, id: u64, reason: &str) -> String {
+    let partial = manager
+        .snapshot(id)
+        .map(|snapshot| combined_output(&snapshot.output, &snapshot.stderr))
+        .unwrap_or_default();
+    let tail: String = partial
+        .chars()
+        .rev()
+        .take(4000)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
     format!(
-        "Command is still running as background task {id}.\n\
-         Its stdin is closed. Use the task tool or /terminal {id} to inspect or stop it."
+        "Command is still running as background task {id}. Reason: {reason}. You will be notified when it finishes. Its stdin is closed. Use task action=output id={id}, task action=wait id={id}, or task action=kill id={id}. Output captured so far (tail):\n{tail}"
     )
 }
 
@@ -230,7 +249,11 @@ async fn interrupted_result(
 ) -> Result<String, String> {
     use crate::tasks::ForegroundCommandResolution;
     match manager.stop_foreground_command(id) {
-        Ok(ForegroundCommandResolution::Background) => Ok(background_result(id)),
+        Ok(ForegroundCommandResolution::Background) => Ok(background_result(
+            manager,
+            id,
+            "the user pressed Ctrl+Z before cancellation or timeout",
+        )),
         Ok(ForegroundCommandResolution::Finished(snapshot)) => {
             completed_result(manager, id, snapshot)
         }
@@ -244,25 +267,65 @@ async fn stopped_result(
     id: u64,
     reason: &str,
 ) -> Result<String, String> {
-    let stopped = matches!(
-        tokio::time::timeout(STOP_GRACE, manager.wait_until_finished(id)).await,
-        Ok(Ok(_))
-    );
-    manager.forget_command(id);
-    Err(command_stopped_error(reason, stopped))
-}
-
-fn command_stopped_error(reason: &str, stopped: bool) -> String {
-    let cleanup = if stopped {
-        ""
-    } else {
-        "; process cleanup did not finish within 1s"
+    let finished = tokio::time::timeout(STOP_GRACE, manager.wait_until_finished(id)).await;
+    let (snapshot, cleanup) = match finished {
+        Ok(Ok(snapshot)) => (Some(snapshot), "process tree stopped".to_string()),
+        Ok(Err(error)) => (
+            manager.snapshot(id),
+            format!("process cleanup failed: {error}"),
+        ),
+        Err(_) => (
+            manager.snapshot(id),
+            "process cleanup did not finish within 1s; termination is not confirmed".to_string(),
+        ),
     };
-    format!("error: failed to run command: {reason}{cleanup}")
+    let partial = snapshot
+        .map(|snapshot| combined_output(&snapshot.output, &snapshot.stderr))
+        .unwrap_or_default();
+    let output = if cleanup == "process tree stopped" {
+        if let Some(seconds) = reason
+            .strip_prefix("command timed out after ")
+            .and_then(|value| value.strip_suffix('s'))
+        {
+            format!(
+                "error: command killed after exceeding its {seconds}s timeout (the process tree was terminated). Output captured before the kill:\n{partial}\nRe-run with a larger timeout, or timeout_action=\"background\" to keep it running."
+            )
+        } else {
+            format!(
+                "Interrupted: the user cancelled this turn (Esc); the command's process tree was terminated. Output captured before the interrupt:\n{partial}"
+            )
+        }
+    } else {
+        format!(
+            "Interrupted: {reason}; {cleanup}. Output captured before the interrupt:\n{partial}"
+        )
+    };
+    manager.forget_command(id);
+    Err(output)
 }
 
 fn format_output(code: Option<i32>, stdout: &str, stderr: &str) -> String {
-    let failed = code.unwrap_or(-1) != 0;
+    let failed = code != Some(0);
+    let mut body = combined_output(stdout, stderr);
+    if failed {
+        push_line_break(&mut body);
+        match code {
+            Some(code) => body.push_str(&format!("[exit code: {code}]")),
+            None => body.push_str("[terminated by signal; no exit code]"),
+        }
+    }
+    let mut result = String::new();
+    if failed {
+        result.push_str("error: ");
+    }
+    result.push_str(&body);
+    if result.is_empty() {
+        result.push_str("[no output]");
+    }
+    result
+}
+
+fn combined_output(stdout: &str, stderr: &str) -> String {
     // CLIs often force colour and draw progress bars even when their output is
     // a pipe; clean the terminal control noise so the conversation and the
     // tokens sent to the model stay readable.
@@ -276,19 +339,7 @@ fn format_output(code: Option<i32>, stdout: &str, stderr: &str) -> String {
         push_line_break(&mut body);
         body.push_str(&stderr);
     }
-    if failed {
-        push_line_break(&mut body);
-        body.push_str(&format!("[exit code: {}]", code.unwrap_or(-1)));
-    }
-    let mut result = String::new();
-    if failed {
-        result.push_str("error: ");
-    }
-    result.push_str(&body);
-    if result.is_empty() {
-        result.push_str("[no output]");
-    }
-    result
+    body
 }
 
 fn push_line_break(text: &mut String) {
@@ -521,13 +572,49 @@ mod live_tests {
             .expect("timeout cleanup must not hang")
             .expect_err("command should time out");
         assert!(
-            error.contains("command timed out after 1s"),
+            error.contains("command killed after exceeding its 1s timeout"),
             "unexpected error: {error}"
         );
         assert!(
             manager.snapshot(1).is_none(),
             "timed-out foreground command must leave the registry after its process tree stops"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_preserves_partial_output_and_reports_reason() {
+        let manager = crate::tasks::TaskManager::default();
+        let error = run(&manager, r#"{"command":"printf 'stdout-marker\\n'; printf 'stderr-marker\\n' >&2; sleep 30","timeout":1}"#)
+            .await.expect_err("command must time out");
+        assert!(
+            error.contains("command killed after exceeding its 1s timeout"),
+            "{error}"
+        );
+        assert!(error.contains("process tree was terminated"), "{error}");
+        assert!(error.contains("stdout-marker"), "{error}");
+        assert!(error.contains("stderr-marker"), "{error}");
+        assert!(!error.contains("exit code: -1"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signal_exit_does_not_invent_an_exit_code() {
+        let manager = crate::tasks::TaskManager::default();
+        let error = run(&manager, r#"{"command":"kill -TERM $$"}"#)
+            .await
+            .expect_err("signal termination is failure");
+        assert!(error.contains("no exit code"), "{error}");
+        assert!(error.contains("signal"), "{error}");
+        assert!(!error.contains("exit code: -1"), "{error}");
+    }
+
+    #[test]
+    fn timeout_action_schema_explains_both_choices() {
+        let schema = serde_json::to_string(&parameters_schema::<Args>()).unwrap();
+        assert!(schema.contains("process tree"), "{schema}");
+        assert!(schema.contains("partial output"), "{schema}");
+        assert!(schema.contains("task ID"), "{schema}");
     }
 
     #[tokio::test]
@@ -562,6 +649,8 @@ mod live_tests {
             .await
             .expect("command should move to background");
         let id = background_task_id(&result);
+        assert!(result.contains("timed out after 0s"), "{result}");
+        assert!(result.contains("timeout_action=background"), "{result}");
         let snapshot = manager
             .snapshot_all()
             .into_iter()
@@ -612,6 +701,7 @@ mod live_tests {
             .expect("join")
             .expect("promotion is a successful tool result");
         assert_eq!(background_task_id(&result), id);
+        assert!(result.contains("the user pressed Ctrl+Z"), "{result}");
         assert_eq!(
             manager.snapshot(id).expect("same task").status,
             crate::tasks::TaskStatus::Running

@@ -51,6 +51,8 @@ const CLASSIFIER_MAX_RETRIES: u32 = 3;
 pub struct ClassifyOutcome {
     pub verdict: Verdict,
     pub logprobs_missing: bool,
+    /// Review infrastructure failed; this is not a policy denial.
+    pub failure: Option<String>,
 }
 
 /// Result of the fast single-token yes/no probe.
@@ -93,7 +95,7 @@ pub async fn classify_tool_call(
     arguments: &str,
     try_logprobs: bool,
 ) -> ClassifyOutcome {
-    if try_logprobs {
+    let logprobs_missing = if try_logprobs {
         match classify_fast(
             ctx.client,
             ctx.model,
@@ -104,68 +106,16 @@ pub async fn classify_tool_call(
         )
         .await
         {
-            Ok(FastResult::Approved) => {
-                return ClassifyOutcome {
-                    verdict: Verdict::Allow,
-                    logprobs_missing: false,
-                };
-            }
-            Ok(FastResult::Denied) => {
-                // Fast path voted "no" — re-evaluate with full context and
-                // reasoning so the model gets a chance to approve after seeing
-                // the bigger picture, reducing false positives.
-                return ClassifyOutcome {
-                    verdict: classify_reasoned(
-                        ctx.client,
-                        ctx.model,
-                        tool_name,
-                        arguments,
-                        ctx.full_context,
-                    )
-                    .await,
-                    logprobs_missing: false,
-                };
-            }
-            Ok(FastResult::Ambiguous) => {
-                return ClassifyOutcome {
-                    verdict: classify_reasoned(
-                        ctx.client,
-                        ctx.model,
-                        tool_name,
-                        arguments,
-                        ctx.full_context,
-                    )
-                    .await,
-                    logprobs_missing: false,
-                };
-            }
-            Ok(FastResult::NoLogprobs) => {
-                return ClassifyOutcome {
-                    verdict: classify_reasoned(
-                        ctx.client,
-                        ctx.model,
-                        tool_name,
-                        arguments,
-                        ctx.full_context,
-                    )
-                    .await,
-                    logprobs_missing: true,
-                };
-            }
-            Err(e) => {
-                return ClassifyOutcome {
-                    verdict: Verdict::Deny {
-                        reason: format!("classifier error: {e}"),
-                    },
-                    logprobs_missing: false,
-                };
-            }
+            Ok(FastResult::Approved) => return classification_outcome(Ok(Verdict::Allow), false),
+            Ok(FastResult::Denied | FastResult::Ambiguous) => false,
+            Ok(FastResult::NoLogprobs) => true,
+            Err(error) => return classification_outcome(Err(error.to_string()), false),
         }
-    }
-
-    // Known to lack logprobs: go straight to the merged path.
-    ClassifyOutcome {
-        verdict: classify_reasoned(
+    } else {
+        true
+    };
+    classification_outcome(
+        classify_reasoned(
             ctx.client,
             ctx.model,
             tool_name,
@@ -173,7 +123,28 @@ pub async fn classify_tool_call(
             ctx.full_context,
         )
         .await,
-        logprobs_missing: true,
+        logprobs_missing,
+    )
+}
+
+fn classification_outcome(
+    result: Result<Verdict, String>,
+    logprobs_missing: bool,
+) -> ClassifyOutcome {
+    match result {
+        Ok(verdict) => ClassifyOutcome {
+            verdict,
+            logprobs_missing,
+            failure: None,
+        },
+        Err(reason) => ClassifyOutcome {
+            // Legacy consumers still fail closed; the runner uses the typed failure.
+            verdict: Verdict::Deny {
+                reason: format!("classifier unavailable: {reason}"),
+            },
+            logprobs_missing,
+            failure: Some(reason),
+        },
     }
 }
 
@@ -337,7 +308,7 @@ async fn classify_reasoned(
     tool_name: &str,
     arguments: &str,
     context: &str,
-) -> Verdict {
+) -> Result<Verdict, String> {
     let prompt = format!(
         "{}\n\nDecide whether this tool call should be auto-approved. \
          Consider the instructions, the context, and any explicit user \
@@ -349,14 +320,9 @@ async fn classify_reasoned(
     let mut req = base_request(model, prompt);
     req.max_output_tokens = Some(CLASSIFIER_MAX_TOKENS);
 
-    let response = match create_with_retries(client, &req).await {
-        Ok(r) => r,
-        Err(e) => {
-            return Verdict::Deny {
-                reason: format!("classifier error: {e}"),
-            };
-        }
-    };
+    let response = create_with_retries(client, &req)
+        .await
+        .map_err(|error| error.to_string())?;
 
     let text = match first_text(&response) {
         Some(OutputMessageContent::OutputText(t)) => t.text.trim().to_string(),
@@ -366,27 +332,24 @@ async fn classify_reasoned(
 }
 
 /// Parse the merged path's reply into a verdict.
-fn parse_reasoned(text: &str) -> Verdict {
+fn parse_reasoned(text: &str) -> Result<Verdict, String> {
     let trimmed = text.trim();
-    let upper = trimmed.to_ascii_uppercase();
-    if upper.starts_with("APPROVE") {
-        return Verdict::Allow;
+    if trimmed.eq_ignore_ascii_case("APPROVE") {
+        return Ok(Verdict::Allow);
     }
-    // Everything else is treated as a denial; extract the reason after "DENY".
-    let reason = trimmed
-        .strip_prefix("DENY")
-        .or_else(|| trimmed.strip_prefix("deny"))
-        .map(|r| r.trim_start_matches([':', '-', ' ']).trim())
-        .filter(|r| !r.is_empty())
-        .map(|r| r.to_string())
-        .unwrap_or_else(|| {
-            if trimmed.is_empty() {
-                "classifier returned no decision".to_string()
-            } else {
-                trimmed.to_string()
-            }
+    if let Some((decision, reason)) = trimmed.split_once(':')
+        && decision.eq_ignore_ascii_case("DENY")
+        && !reason.trim().is_empty()
+    {
+        return Ok(Verdict::Deny {
+            reason: reason.trim().to_string(),
         });
-    Verdict::Deny { reason }
+    }
+    Err(if trimmed.is_empty() {
+        "classifier returned no decision".to_string()
+    } else {
+        format!("classifier returned an invalid decision: {trimmed}")
+    })
 }
 
 #[cfg(test)]
@@ -411,16 +374,29 @@ mod tests {
 
     #[test]
     fn parse_reasoned_verdicts() {
-        assert!(matches!(parse_reasoned("APPROVE"), Verdict::Allow));
+        assert!(matches!(parse_reasoned("APPROVE"), Ok(Verdict::Allow)));
         assert!(matches!(
             parse_reasoned("DENY: too risky"),
-            Verdict::Deny { .. }
+            Ok(Verdict::Deny { .. })
         ));
         let reason = match parse_reasoned("DENY: too risky") {
-            Verdict::Deny { reason } => reason,
+            Ok(Verdict::Deny { reason }) => reason,
             _ => panic!(),
         };
         assert_eq!(reason, "too risky");
+    }
+
+    #[test]
+    fn invalid_decisions_are_failures_not_policy_denials() {
+        for text in ["", "maybe", "APPROVE anything", "DENY", "DENY:"] {
+            let outcome = classification_outcome(parse_reasoned(text), false);
+            assert!(outcome.failure.is_some(), "{text:?}");
+            assert!(matches!(outcome.verdict, Verdict::Deny { .. }));
+        }
+        let outcome = classification_outcome(parse_reasoned("DENY: unsafe"), false);
+        assert!(outcome.failure.is_none());
+        let outcome = classification_outcome(Err("request timed out".into()), false);
+        assert_eq!(outcome.failure.as_deref(), Some("request timed out"));
     }
 
     #[test]

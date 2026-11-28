@@ -42,6 +42,7 @@ fn init(app: &mut App<'_>) -> CommandOutcome {
         commands::queue_pending_request(
             &mut app.agent_loop.pending_request,
             crate::app::scheduling::UserRequest {
+                queued_messages: Vec::new(),
                 text: prompt,
                 images: Vec::new(),
             },

@@ -825,7 +825,10 @@ impl HeadlessAgent {
         session.snapshot.headless_pending =
             pending.as_ref().map(serde_json::to_value).transpose()?;
         if pending.is_none() {
-            crate::runner::ensure_tool_output_pairing(&self.conversation);
+            crate::runner::ensure_tool_output_pairing(
+                &self.conversation,
+                &crate::tool_outcome::CallInterruption::ApplicationClosed,
+            );
         }
         let conversation = self.conversation.lock().unwrap();
         let items: Vec<_> = conversation.items().cloned().collect();
@@ -1009,12 +1012,16 @@ impl AgentSurface for CliSurface {
     async fn review(
         &self,
         call: &FunctionToolCall,
-        reason: &str,
+        _reason: &str,
         _position: (usize, usize),
     ) -> ReviewDecision {
         ReviewDecision::Deny {
-            output: crate::runner::classify::classifier_denied_output(call, reason),
+            output: crate::runner::classify::approval_unavailable_output(call, "headless"),
         }
+    }
+
+    fn approval_unavailable_context(&self) -> &'static str {
+        "headless"
     }
 
     fn plan_prompt(&self) -> Option<&str> {

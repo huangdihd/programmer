@@ -135,6 +135,7 @@ pub(crate) async fn send_message(app: &mut App<'_>) {
         InputRole::User,
         images,
         Some((draft, history_text)),
+        Vec::new(),
     )
     .await;
 }
@@ -144,13 +145,13 @@ pub(crate) async fn start_request_with_images(
     text: String,
     images: Vec<async_openai::types::responses::InputImageContent>,
 ) {
-    start_request_as_with_images(app, text, InputRole::User, images, None).await;
+    start_request_as_with_images(app, text, InputRole::User, images, None, Vec::new()).await;
 }
 
 /// Start a turn from a message with the given role. `User` is a normal user
 /// message; `Developer` carries a hidden instruction (like `/init`).
 pub(crate) async fn start_request_as(app: &mut App<'_>, text: String, role: InputRole) {
-    start_request_as_with_images(app, text, role, Vec::new(), None).await;
+    start_request_as_with_images(app, text, role, Vec::new(), None, Vec::new()).await;
 }
 
 async fn start_request_as_with_images(
@@ -162,6 +163,7 @@ async fn start_request_as_with_images(
         crate::ui::components::input_panel::input_panel::InputDraft,
         String,
     )>,
+    queued_messages: Vec<String>,
 ) {
     if !app.require_running_session() {
         return;
@@ -172,7 +174,11 @@ async fn start_request_as_with_images(
     if app.agent_loop.cancel.active_id.is_some() {
         queue_pending_request(
             &mut app.agent_loop.pending_request,
-            super::scheduling::UserRequest { text, images },
+            super::scheduling::UserRequest {
+                text,
+                images,
+                queued_messages,
+            },
         );
         return;
     }
@@ -187,7 +193,11 @@ async fn start_request_as_with_images(
     }) {
         queue_pending_request(
             &mut app.agent_loop.pending_request,
-            super::scheduling::UserRequest { text, images },
+            super::scheduling::UserRequest {
+                text,
+                images,
+                queued_messages,
+            },
         );
         app.agent_loop.auto_compact.mandatory_waiting = true;
         // A new request may retry a failed prefix. Keep the background dedup
@@ -217,7 +227,17 @@ async fn start_request_as_with_images(
         return;
     }
 
-    start_ready_request(app, vec![(text, role, images)], original_draft).await;
+    let request = super::scheduling::UserRequest {
+        text,
+        images,
+        queued_messages,
+    };
+    let mut inputs = Vec::new();
+    if let Some(context) = request.model_queue_context() {
+        inputs.push((context, InputRole::Developer, Vec::new()));
+    }
+    inputs.push((request.text, role, request.images));
+    start_ready_request(app, inputs, original_draft).await;
 }
 
 /// Start one turn containing any completed task/sub-agent updates and an
@@ -231,7 +251,15 @@ pub(crate) async fn start_runtime_update_request(
 ) {
     if task_events.is_empty() && agent_events.is_empty() {
         if let Some(request) = pending_user {
-            start_request_with_images(app, request.text, request.images).await;
+            start_request_as_with_images(
+                app,
+                request.text,
+                InputRole::User,
+                request.images,
+                None,
+                request.queued_messages,
+            )
+            .await;
         }
         return;
     }
@@ -248,6 +276,9 @@ pub(crate) async fn start_runtime_update_request(
     }
     let mut inputs = vec![(update, InputRole::Developer, Vec::new())];
     if let Some(request) = pending_user {
+        if let Some(context) = request.model_queue_context() {
+            inputs.push((context, InputRole::Developer, Vec::new()));
+        }
         inputs.push((request.text, InputRole::User, request.images));
     }
     start_ready_request(app, inputs, None).await;
@@ -440,7 +471,13 @@ async fn start_ready_request(
         .len();
     let title_source = (app.agent_loop.session.title.is_empty()
         && !app.agent_loop.session.title_generation_started)
-        .then(|| inputs.first().map(|(text, _, _)| text.clone()))
+        .then(|| {
+            inputs
+                .iter()
+                .find(|(_, role, _)| matches!(role, InputRole::User))
+                .or_else(|| inputs.first())
+                .map(|(text, _, _)| text.clone())
+        })
         .flatten();
     let user_prompt = inputs
         .iter()
@@ -647,10 +684,17 @@ pub(super) fn queue_pending_request(
     pending_request: &mut Option<super::scheduling::UserRequest>,
     mut request: super::scheduling::UserRequest,
 ) {
+    if request.queued_messages.is_empty() {
+        request.queued_messages.push(request.text.clone());
+    }
     let Some(pending) = pending_request.as_mut() else {
         *pending_request = Some(request);
         return;
     };
+    if pending.queued_messages.is_empty() {
+        pending.queued_messages.push(pending.text.clone());
+    }
+    pending.queued_messages.append(&mut request.queued_messages);
     pending.text.push('\n');
     pending.text.push_str(&request.text);
     pending.images.append(&mut request.images);
@@ -2130,6 +2174,7 @@ pub(crate) mod tests {
         let todos = app.agent_loop.session.todo_store.clone();
         let operation = app.agent_loop.cancel.begin(None);
         app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+            queued_messages: Vec::new(),
             text: "must not run".into(),
             images: Vec::new(),
         });
@@ -2145,6 +2190,7 @@ pub(crate) mod tests {
             Vec::new(),
             Vec::new(),
             Some(super::super::scheduling::UserRequest {
+                queued_messages: Vec::new(),
                 text: "notification".into(),
                 images: Vec::new(),
             }),
@@ -2599,6 +2645,7 @@ pub(crate) mod tests {
         queue_pending_request(
             &mut pending_request,
             super::super::scheduling::UserRequest {
+                queued_messages: Vec::new(),
                 text: expanded.text,
                 images: expanded.images,
             },
@@ -2623,6 +2670,7 @@ pub(crate) mod tests {
         queue_pending_request(
             &mut pending_request,
             super::super::scheduling::UserRequest {
+                queued_messages: Vec::new(),
                 text: "first".to_string(),
                 images: vec![image()],
             },
@@ -2630,6 +2678,7 @@ pub(crate) mod tests {
         queue_pending_request(
             &mut pending_request,
             super::super::scheduling::UserRequest {
+                queued_messages: Vec::new(),
                 text: "second".to_string(),
                 images: vec![image()],
             },
@@ -2637,7 +2686,13 @@ pub(crate) mod tests {
 
         let request = pending_request.expect("coalesced request");
         assert_eq!(request.text, "first\nsecond");
+        assert_eq!(request.queued_messages, vec!["first", "second"]);
+        assert!(request.model_queue_context().is_some());
         assert_eq!(request.images, vec![image(), image()]);
+
+        let mut requeued = None;
+        queue_pending_request(&mut requeued, request.clone());
+        assert_eq!(requeued, Some(request));
     }
 
     #[test]

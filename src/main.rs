@@ -52,6 +52,7 @@ mod tasks;
 mod terminal;
 mod thinking;
 mod todos;
+mod tool_outcome;
 mod tools;
 mod ui;
 mod upgrade;
