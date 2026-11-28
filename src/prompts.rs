@@ -145,7 +145,19 @@ Tool results that start with "Interrupted", "Not executed", "Not run" or "Blocke
 - When you finish a multi-step task, summarize what changed in a few lines:
   files touched, what was verified, anything left undone.
 - Report failures honestly, including partial completion. Never claim tests
-  pass if you didn't run them."#;
+  pass if you didn't run them.
+
+# Reporting back — track what the user knows
+
+When you report results, keep three things apart:
+- Decisions the user made or approved. Don't re-explain them at length.
+- Decisions you made yourself: judgment calls, trade-offs, compromises,
+  assumptions. Flag them explicitly as not yet confirmed so the user can
+  overrule them.
+- Things only you know: names, terms and concepts you invented, helper or
+  temporary files you created, refactoring details. Don't use them as if the
+  user already knew them; introduce them briefly or describe them in plain
+  words, and mention side effects the user would not expect."#;
 
 // ---------------------------------------------------------------------------
 // Classifier instructions (Auto mode)
@@ -259,16 +271,30 @@ conversation:
 
 1. INTENT — what the user is trying to accomplish, and any explicit \
    constraints or preferences they stated.
-2. STATE — what has been done so far: files created/edited (with paths), \
-   commands run and their relevant results, decisions made and why.
+2. STATE — what has been done so far: files created/edited (with paths) and \
+   commands run with their relevant results. Record decisions in sections 5–6, \
+   not here.
 3. IN FLIGHT — the task being worked on right now and its exact status.
 4. NEXT — concrete pending steps or open questions, if any.
+5. AGREED DECISIONS — decisions you explicitly reported to the user \
+   AND the user explicitly approved or implicitly accepted (saw it clearly \
+   stated, then continued without objecting). Note for each whether the \
+   agreement was explicit or implicit.
+6. UNCONFIRMED ASSUMPTIONS — judgments, trade-offs and compromises you \
+   made on your own while working. Prefix every item with \
+   `[UNCONFIRMED BY USER]`. When unsure whether the user agreed, put the item \
+   here, not in AGREED DECISIONS.
+7. PRIVATE ARTIFACTS — concepts, terms, names, temporary files, helper \
+   scripts and refactoring details you created that the user has not been \
+   introduced to. Prefix every item with `[NOT YET INTRODUCED TO USER]`.
 
-Use exactly these four headings, each on its own line: `## INTENT`, `## STATE`, \
-`## IN FLIGHT`, and `## NEXT`. This format is parsed into the session's \
-structured short-term memory; if parsing fails, the text is still retained as \
-a backward-compatible summary. Do not invent details. Do not call tools. \
-Output only the summary text.";
+Use exactly these seven headings, each on its own line: `## INTENT`, \
+`## STATE`, `## IN FLIGHT`, `## NEXT`, `## AGREED DECISIONS`, \
+`## UNCONFIRMED ASSUMPTIONS`, and `## PRIVATE ARTIFACTS`. Write \
+`None.` under a heading that has nothing to record. This format is parsed \
+into the session's structured short-term memory; if parsing fails, the text \
+is still retained as a backward-compatible summary. Do not invent details. \
+Do not call tools. Output only the summary text.";
 
 // ---------------------------------------------------------------------------
 // Post-edit reminders
