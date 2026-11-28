@@ -114,6 +114,7 @@ pub(crate) struct TurnRunner {
     /// consumes one step; `None` leaves the agent loop unbounded.
     pub max_steps: Option<usize>,
     pub tool_filter: ToolFilter,
+    pub step_tool_filter: Mutex<Option<ToolFilter>>,
     /// Team messages are drained only between completed steps, never mid-tool batch.
     /// `None` as the recipient identifies the parent agent.
     pub team_inbox: Option<(crate::agents::AgentManager, Option<u64>)>,
@@ -422,7 +423,41 @@ impl TurnRunner {
     }
 
     pub(crate) fn available_tools(&self) -> Vec<async_openai::types::responses::Tool> {
-        self.tool_filter.select(self.tools.tools())
+        if self.team_inbox.as_ref().is_none_or(|(manager, id)| {
+            id.is_none_or(|id| manager.current_tool_filter(id).is_none())
+        }) {
+            return self.tool_filter.select(self.tools.tools());
+        }
+        let filter = self
+            .step_tool_filter
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.tool_filter.clone());
+        self.tools
+            .tools()
+            .into_iter()
+            .filter(|tool| match tool {
+                async_openai::types::responses::Tool::Function(function) => {
+                    self.permits_step_tool(&filter, &function.name)
+                }
+                _ => filter.allowed.is_empty(),
+            })
+            .collect()
+    }
+
+    fn permits_step_tool(&self, filter: &ToolFilter, name: &str) -> bool {
+        if let Some((manager, Some(id))) = &self.team_inbox
+            && manager.current_tool_filter(*id).is_some()
+        {
+            if name == "team" {
+                return true;
+            }
+            if matches!(name, "agent" | "peer_session") {
+                return false;
+            }
+        }
+        filter.permits(name)
     }
 
     /// Run a full turn: stream a response, run any tool calls it requests, and
@@ -506,6 +541,9 @@ impl TurnRunner {
             programmer_md_edited = checkpoint.programmer_md_edited;
         }
         loop {
+            if let Some((manager, Some(id))) = &self.team_inbox {
+                *self.step_tool_filter.lock().unwrap() = manager.current_tool_filter(*id);
+            }
             if cancel.is_cancelled() {
                 ensure_tool_output_pairing(conversation, &CallInterruption::NotStartedCancelled);
                 return Err(RunnerError::Cancelled);
@@ -888,10 +926,16 @@ impl TurnRunner {
         let questions = surface.questions();
         let mut denied: Vec<crate::tools::ToolOutput> = Vec::new();
         let mut classifiable: Vec<FunctionToolCall> = Vec::new();
+        let filter = self
+            .step_tool_filter
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.tool_filter.clone());
         for call in calls {
             // Only an explicit per-run filter changes dispatch; unfiltered runs
             // keep the registry's own validation and wording.
-            if !self.tool_filter.permits(&call.name) {
+            if !self.permits_step_tool(&filter, &call.name) {
                 let reason = format!("tool not available in this run: {}", call.name);
                 denied.push(classify::invalid_tool_call_output(&call, &reason));
             } else if let Err(reason) = self.tools.validate(&call) {
@@ -933,7 +977,10 @@ impl TurnRunner {
                 let (light, full) = {
                     let conv = conversation.lock().unwrap();
                     let items: Vec<&MessageItem> = conv.items().collect();
-                    classify::build_classifier_context(&items, conv.delegated_task_index)
+                    classify::with_security_context(
+                        classify::build_classifier_context(&items, conv.delegated_task_index),
+                        &self.tools.security_context(),
+                    )
                 };
                 let ctx = crate::classifier::ClassifyContext {
                     client: &p.client,
@@ -2035,6 +2082,7 @@ mod tests {
             stream_retry_limit: crate::consts::MAX_STREAM_RETRIES,
             max_steps: None,
             tool_filter: Default::default(),
+            step_tool_filter: Default::default(),
             team_inbox: None,
             metrics: Default::default(),
         }
@@ -3008,6 +3056,7 @@ mod tests {
             stream_retry_limit: crate::consts::MAX_STREAM_RETRIES,
             max_steps: None,
             tool_filter: Default::default(),
+            step_tool_filter: Default::default(),
             team_inbox: None,
             metrics: Default::default(),
         }

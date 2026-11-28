@@ -39,7 +39,11 @@ pub(super) fn program_invocation(
     args: &[String],
     dir: Option<&str>,
 ) -> Result<Option<SandboxInvocation>, String> {
-    let config = security.sandbox_config();
+    let boundary = security.child_sandbox_boundary()?;
+    let config = boundary
+        .as_ref()
+        .map(|(config, _, _)| config)
+        .unwrap_or_else(|| security.sandbox_config());
     if !config.enabled {
         return Ok(None);
     }
@@ -56,7 +60,6 @@ pub(super) fn program_invocation(
     }
 
     let mut builder = Policy::builder()
-        .read_write(security.workspace())
         .allow_read_system(config.allow_system_read)
         .net(if config.network {
             NetPolicy::AllowAll
@@ -65,26 +68,39 @@ pub(super) fn program_invocation(
         })
         .fail_closed(config.fail_closed);
 
-    if config.allow_temp_write {
-        builder = builder.read_write(std::env::temp_dir());
-    }
-    for path in &config.readable_paths {
-        builder = builder.read(security.resolve_path(path)?);
-    }
-    for path in &config.denied_read_paths {
-        let path = security.resolve_path(path)?;
-        if !security.workspace().starts_with(&path) {
+    if let Some((_, readable, writable)) = &boundary {
+        for path in readable {
+            builder = builder.read(path);
+        }
+        for path in writable {
+            builder = builder.read_write(path);
+        }
+        for path in &config.denied_read_paths {
             builder = builder.deny_read(path);
         }
-    }
-    for path in &config.writable_paths {
-        builder = builder.read_write(security.resolve_path(path)?);
-    }
-    for path in security.session_granted_paths(super::policy::AccessKind::Read) {
-        builder = builder.read(path);
-    }
-    for path in security.session_read_write_paths() {
-        builder = builder.read_write(path);
+    } else {
+        builder = builder.read_write(security.workspace());
+        if config.allow_temp_write {
+            builder = builder.read_write(std::env::temp_dir());
+        }
+        for path in &config.readable_paths {
+            builder = builder.read(security.resolve_path(path)?);
+        }
+        for path in &config.denied_read_paths {
+            let path = security.resolve_path(path)?;
+            if !security.workspace().starts_with(&path) {
+                builder = builder.deny_read(path);
+            }
+        }
+        for path in &config.writable_paths {
+            builder = builder.read_write(security.resolve_path(path)?);
+        }
+        for path in security.session_granted_paths(super::policy::AccessKind::Read) {
+            builder = builder.read(path);
+        }
+        for path in security.session_read_write_paths() {
+            builder = builder.read_write(path);
+        }
     }
 
     let policy_json = serde_json::to_string(&builder.build())

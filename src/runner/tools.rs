@@ -63,7 +63,12 @@ async fn run_labeled_call(
             )),
         }
     };
-    let mut out = crate::tools::make_tool_output_for_call(&call, result);
+    let mut out = match registry.security() {
+        Some(security) => {
+            crate::tools::make_tool_output_for_call_with_security(&call, result, &security)
+        }
+        None => crate::tools::make_tool_output_for_call(&call, result),
+    };
     if out.approval_label.is_none() {
         out.approval_label = Some(label);
     }

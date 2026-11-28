@@ -2763,6 +2763,7 @@ pub(crate) mod tests {
     #[test]
     fn agent_update_question_tells_parent_how_to_unblock_child() {
         let prompt = format_agent_updates(&[crate::agents::AgentSnapshot {
+            settings: None,
             id: 7,
             name: "reviewer".into(),
             prompt: "review".into(),
@@ -2782,6 +2783,7 @@ pub(crate) mod tests {
     #[test]
     fn agent_update_prompt_carries_results_with_a_size_limit() {
         let prompt = format_agent_updates(&[crate::agents::AgentSnapshot {
+            settings: None,
             id: 3,
             name: "review".to_string(),
             prompt: "review the parser".to_string(),

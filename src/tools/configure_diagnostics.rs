@@ -26,7 +26,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::function_tool;
-use crate::diagnostics::{DiagnosticsProfile, PROFILE_PATH, run_checker};
+use crate::diagnostics::{
+    DiagnosticsProfile, PROFILE_PATH, run_checker, run_checker_with_security,
+};
 
 pub const NAME: &str = "configure_diagnostics";
 
@@ -80,6 +82,24 @@ pub async fn run(arguments: &str) -> Result<String, String> {
 /// The tool body, parameterized on the working directory so tests can target a
 /// temp dir instead of writing into the real project.
 async fn run_in(arguments: &str, cwd: &Path) -> Result<String, String> {
+    run_in_context(arguments, cwd, None).await
+}
+
+pub(crate) async fn run_with_security(
+    arguments: &str,
+    security: &crate::security::SecurityManager,
+) -> Result<String, String> {
+    run_in_context(arguments, &security.workspace_path(), Some(security)).await
+}
+
+async fn run_in_context(
+    arguments: &str,
+    cwd: &Path,
+    security: Option<&crate::security::SecurityManager>,
+) -> Result<String, String> {
+    if let Some(security) = security {
+        security.authorize_path(crate::security::AccessKind::Write, cwd.join(PROFILE_PATH))?;
+    }
     let args: Args = match serde_json::from_str(arguments) {
         Ok(args) => args,
         Err(error) => return Err(format!("error: invalid arguments: {error}")),
@@ -104,10 +124,13 @@ async fn run_in(arguments: &str, cwd: &Path) -> Result<String, String> {
     // the first real edit. A checker that runs but finds nothing is fine.
     let mut report_lines = Vec::new();
     for checker in &profile.checkers {
-        match tokio::time::timeout(
-            VERIFY_TIMEOUT,
-            run_checker(checker, cwd, &crate::cancel::CancellationToken::new()),
-        )
+        match tokio::time::timeout(VERIFY_TIMEOUT, async {
+            let cancel = crate::cancel::CancellationToken::new();
+            match security {
+                Some(security) => run_checker_with_security(checker, cwd, &cancel, security).await,
+                None => run_checker(checker, cwd, &cancel).await,
+            }
+        })
         .await
         {
             Ok(Ok(diags)) => {
@@ -142,7 +165,12 @@ async fn run_in(arguments: &str, cwd: &Path) -> Result<String, String> {
         Ok(t) => t,
         Err(e) => return Err(format!("error: could not serialize profile: {e}")),
     };
-    let path = cwd.join(PROFILE_PATH);
+    let path = match security {
+        Some(security) => {
+            security.authorize_path(crate::security::AccessKind::Write, cwd.join(PROFILE_PATH))?
+        }
+        None => cwd.join(PROFILE_PATH),
+    };
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
@@ -162,6 +190,36 @@ async fn run_in(arguments: &str, cwd: &Path) -> Result<String, String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn secure_configuration_uses_workspace_and_rejects_denied_profile() {
+        use crate::security::policy::{PermissionEffect, PermissionRule};
+        use crate::security::{AccessKind, SecurityConfig, SecurityManager};
+        let directory = temp_dir("secure-workspace");
+        let mut configuration = SecurityConfig {
+            protect_file_changes: false,
+            ..SecurityConfig::default()
+        };
+        configuration.sandbox.enabled = false;
+        let security = SecurityManager::new(configuration.clone(), directory.clone()).unwrap();
+        let arguments = json!({"profile_toml": "[[checkers]]\nname='workspace'\ncommand='echo checked > marker'\nparser='gnu'\n"}).to_string();
+        run_with_security(&arguments, &security).await.unwrap();
+        assert!(directory.join("marker").exists());
+        assert!(directory.join(PROFILE_PATH).exists());
+        std::fs::remove_file(directory.join("marker")).unwrap();
+        configuration.rules.push(PermissionRule {
+            operation: AccessKind::Write,
+            effect: PermissionEffect::Deny,
+            pattern: "**/diagnostics.toml".into(),
+        });
+        let security = SecurityManager::new(configuration, directory.clone()).unwrap();
+        assert!(run_with_security(&arguments, &security).await.is_err());
+        assert!(
+            !directory.join("marker").exists(),
+            "denied profile must fail before executing checkers"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     /// A unique scratch directory for one test; removed at the end.
     fn temp_dir(tag: &str) -> std::path::PathBuf {

@@ -446,9 +446,6 @@ pub(crate) fn build_classifier_context(
     };
     let build = |start: usize, limit: usize| {
         let mut context = Vec::new();
-        if let Ok(directory) = std::env::current_dir() {
-            context.push(format!("Working directory: {}", directory.display()));
-        }
         for (index, item) in items.iter().enumerate().skip(start) {
             if let Some(text) = render(index, item, limit) {
                 context.push(text);
@@ -459,6 +456,13 @@ pub(crate) fn build_classifier_context(
     (
         build(light_start, CLASSIFIER_LIGHT_MSG_CHARS),
         build(0, usize::MAX),
+    )
+}
+
+pub(crate) fn with_security_context(context: (String, String), security: &str) -> (String, String) {
+    (
+        format!("{security}\n\n{}", context.0),
+        format!("{security}\n\n{}", context.1),
     )
 }
 
@@ -943,6 +947,19 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         assert!(classify_sync(&MockClassifier, &[call("ask_me", "{}")], &cancel).is_none());
+    }
+
+    #[test]
+    fn classifier_receives_explicit_workspace_and_filesystem_scope() {
+        let context = "Working directory: /child/workspace\nFilesystem scope: {\"read\":[],\"write\":[\"output\"]}";
+        let (light, full) = with_security_context(build_classifier_context(&[], None), context);
+        assert!(light.starts_with(context));
+        assert!(full.starts_with(context));
+        assert!(
+            !build_classifier_context(&[], None)
+                .0
+                .contains("Working directory:")
+        );
     }
 
     #[test]

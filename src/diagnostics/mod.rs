@@ -31,6 +31,7 @@ pub use lsp::{shutdown_all as shutdown_lsp, status as lsp_status};
 pub use parse::{Parser, parse_output};
 pub use profile::{Checker, CheckerKind, DiagnosticsProfile, PROFILE_PATH};
 pub use runner::run_checker;
+pub(crate) use runner::run_checker_with_security;
 
 use serde::Serialize;
 use std::collections::HashSet;
@@ -230,6 +231,31 @@ pub struct Snapshot {
 /// one) — the caller then simply skips diagnostics. LSP checkers are recognized
 /// but skipped until that backend lands.
 pub async fn collect(cwd: &Path, cancel: &crate::cancel::CancellationToken) -> Option<Snapshot> {
+    collect_in(cwd, cancel, None).await
+}
+
+pub(crate) async fn collect_with_security(
+    cwd: &Path,
+    cancel: &crate::cancel::CancellationToken,
+    security: &crate::security::SecurityManager,
+) -> Option<Snapshot> {
+    collect_in(cwd, cancel, Some(security)).await
+}
+
+async fn collect_in(
+    cwd: &Path,
+    cancel: &crate::cancel::CancellationToken,
+    security: Option<&crate::security::SecurityManager>,
+) -> Option<Snapshot> {
+    if let Some(security) = security
+        && let Err(error) =
+            security.authorize_path(crate::security::AccessKind::Read, cwd.join(PROFILE_PATH))
+    {
+        return Some(Snapshot {
+            diagnostics: Vec::new(),
+            errors: vec![error],
+        });
+    }
     let profile = match DiagnosticsProfile::load(cwd)? {
         Ok(p) => p,
         Err(e) => {
@@ -248,7 +274,11 @@ pub async fn collect(cwd: &Path, cancel: &crate::cancel::CancellationToken) -> O
             break;
         }
         // `run_checker` dispatches to the command or LSP backend by kind.
-        match run_checker(checker, cwd, cancel).await {
+        let result = match security {
+            Some(security) => run_checker_with_security(checker, cwd, cancel, security).await,
+            None => run_checker(checker, cwd, cancel).await,
+        };
+        match result {
             Ok(mut ds) => diagnostics.append(&mut ds),
             Err(e) => errors.push(e),
         }

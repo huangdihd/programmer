@@ -144,6 +144,13 @@ pub(crate) struct ToolCtx<'a> {
 /// built-ins and once for the connected MCP servers; more can be added.
 #[async_trait::async_trait]
 pub(crate) trait ToolProvider: Send + Sync {
+    fn security_context(&self) -> Option<String> {
+        None
+    }
+    fn security(&self) -> Option<Arc<crate::security::SecurityManager>> {
+        None
+    }
+
     /// The tool definitions this provider advertises to the model.
     fn tools(&self) -> Vec<Tool>;
 
@@ -218,6 +225,11 @@ pub(crate) struct LocalToolProvider {
     todos: Arc<Mutex<crate::todos::TodoList>>,
     security: Arc<crate::security::SecurityHandle>,
     file_scope: u64,
+    subagent: Option<(
+        crate::agents::AgentManager,
+        u64,
+        Arc<crate::security::SecurityHandle>,
+    )>,
     checkpoint: Option<crate::checkpoint::CheckpointRecorder>,
     memory_enabled: bool,
     memory_model: Option<memory::MemoryModel>,
@@ -248,6 +260,7 @@ impl LocalToolProvider {
             todos,
             security,
             file_scope: 0,
+            subagent: None,
             diagnostics_state: Default::default(),
             checkpoint: None,
             memory_enabled: true,
@@ -267,6 +280,7 @@ impl LocalToolProvider {
             todos,
             security,
             file_scope,
+            subagent: None,
             diagnostics_state: Default::default(),
             checkpoint: None,
             memory_enabled: true,
@@ -274,6 +288,16 @@ impl LocalToolProvider {
             conversation_history: None,
             memory_context: None,
         }
+    }
+
+    pub(crate) fn with_subagent(
+        mut self,
+        manager: crate::agents::AgentManager,
+        id: u64,
+        parent_security: Arc<crate::security::SecurityHandle>,
+    ) -> Self {
+        self.subagent = Some((manager, id, parent_security));
+        self
     }
 
     pub(crate) fn with_checkpoint(
@@ -328,6 +352,18 @@ impl Default for LocalToolProvider {
 
 #[async_trait::async_trait]
 impl ToolProvider for LocalToolProvider {
+    fn security(&self) -> Option<Arc<crate::security::SecurityManager>> {
+        Some(self.security.snapshot())
+    }
+    fn security_context(&self) -> Option<String> {
+        let security = self.security.snapshot();
+        Some(format!(
+            "Working directory: {}\nFilesystem scope: {}",
+            security.workspace_path().display(),
+            security.filesystem_scope_description()
+        ))
+    }
+
     fn tools(&self) -> Vec<Tool> {
         let mut tools = vec![
             command::tool(),
@@ -363,7 +399,7 @@ impl ToolProvider for LocalToolProvider {
     }
 
     fn requires_interaction(&self, name: &str) -> bool {
-        matches!(name, ask_user::NAME | request_permission::NAME)
+        name == ask_user::NAME || name == request_permission::NAME && self.subagent.is_none()
     }
 
     fn approval(&self, name: &str, arguments: &str) -> ToolApproval {
@@ -393,6 +429,17 @@ impl ToolProvider for LocalToolProvider {
                 .await
                 .map(FunctionCallOutput::Text)
         } else if call.name == request_permission::NAME {
+            if let Some((manager, id, parent)) = &self.subagent {
+                return request_permission::run_for_subagent(
+                    &call.arguments,
+                    manager,
+                    *id,
+                    &self.security,
+                    parent,
+                )
+                .await
+                .map(FunctionCallOutput::Text);
+            }
             request_permission::run(
                 &call.arguments,
                 ctx.questions,
@@ -416,7 +463,23 @@ impl ToolProvider for LocalToolProvider {
             .await
             .map(FunctionCallOutput::Text)
         } else if call.name == diagnostics::NAME {
-            diagnostics::run_with_state(&self.diagnostics_state, ctx.cancel)
+            diagnostics::run_with_state_and_security(
+                &self.diagnostics_state,
+                ctx.cancel,
+                &self.security.snapshot(),
+            )
+            .await
+            .map(FunctionCallOutput::Text)
+        } else if call.name == grep::NAME {
+            grep::run_with_security(&call.arguments, self.security.snapshot())
+                .await
+                .map(FunctionCallOutput::Text)
+        } else if call.name == blob::NAME {
+            blob::run_with_security(&call.arguments, self.security.snapshot())
+                .await
+                .map(FunctionCallOutput::Text)
+        } else if call.name == configure_diagnostics::NAME {
+            configure_diagnostics::run_with_security(&call.arguments, &self.security.snapshot())
                 .await
                 .map(FunctionCallOutput::Text)
         } else if call.name == todo::NAME {
@@ -614,6 +677,20 @@ impl ToolRegistry {
     /// The combined advertised tool list, for the request builder.
     pub(crate) fn tools(&self) -> Vec<Tool> {
         self.advertised.clone()
+    }
+
+    pub(crate) fn security(&self) -> Option<Arc<crate::security::SecurityManager>> {
+        self.providers
+            .iter()
+            .find_map(|provider| provider.security())
+    }
+
+    pub(crate) fn security_context(&self) -> String {
+        self.providers
+            .iter()
+            .filter_map(|provider| provider.security_context())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn provider_for(&self, name: &str) -> Option<&Arc<dyn ToolProvider>> {

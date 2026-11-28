@@ -52,6 +52,7 @@ pub async fn run(_arguments: &str) -> Result<String, String> {
     .await
 }
 
+#[allow(dead_code)] // Compatibility entry point for callers without explicit security.
 pub(crate) async fn run_with_state(
     state: &std::sync::Arc<std::sync::Mutex<diagnostics::DiagnosticsState>>,
     cancel: &crate::cancel::CancellationToken,
@@ -60,13 +61,49 @@ pub(crate) async fn run_with_state(
     run_in(&cwd, state, cancel).await
 }
 
+pub(crate) async fn run_with_security(
+    _arguments: &str,
+    security: &crate::security::SecurityManager,
+) -> Result<String, String> {
+    run_with_state_and_security(
+        &Default::default(),
+        &crate::cancel::CancellationToken::new(),
+        security,
+    )
+    .await
+}
+
+pub(crate) async fn run_with_state_and_security(
+    state: &std::sync::Arc<std::sync::Mutex<diagnostics::DiagnosticsState>>,
+    cancel: &crate::cancel::CancellationToken,
+    security: &crate::security::SecurityManager,
+) -> Result<String, String> {
+    run_in_context(&security.workspace_path(), state, cancel, Some(security)).await
+}
+
 async fn run_in(
     cwd: &Path,
     state: &std::sync::Arc<std::sync::Mutex<diagnostics::DiagnosticsState>>,
     cancel: &crate::cancel::CancellationToken,
 ) -> Result<String, String> {
+    run_in_context(cwd, state, cancel, None).await
+}
+
+async fn run_in_context(
+    cwd: &Path,
+    state: &std::sync::Arc<std::sync::Mutex<diagnostics::DiagnosticsState>>,
+    cancel: &crate::cancel::CancellationToken,
+    security: Option<&crate::security::SecurityManager>,
+) -> Result<String, String> {
     let generation = state.lock().unwrap().begin_update();
-    let snapshot = cancel.wait_or(diagnostics::collect(cwd, cancel)).await;
+    let snapshot = cancel
+        .wait_or(async {
+            match security {
+                Some(security) => diagnostics::collect_with_security(cwd, cancel, security).await,
+                None => diagnostics::collect(cwd, cancel).await,
+            }
+        })
+        .await;
     if cancel.is_cancelled() {
         state.lock().unwrap().publish(generation, None);
         return Err("Diagnostics cancelled".to_string());
@@ -83,6 +120,45 @@ async fn run_in(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn secure_diagnostics_reads_only_callers_profile() {
+        use crate::security::policy::{PermissionEffect, PermissionRule};
+        use crate::security::{AccessKind, SecurityConfig, SecurityManager};
+        let directory =
+            std::env::temp_dir().join(format!("secure-diagnostics-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(directory.join(".programmer")).unwrap();
+        std::fs::write(
+            directory.join(diagnostics::PROFILE_PATH),
+            "[[checkers]]\nname='local'\ncommand='echo checked > marker'\nparser='gnu'\n",
+        )
+        .unwrap();
+        let mut configuration = SecurityConfig {
+            protect_file_changes: false,
+            ..SecurityConfig::default()
+        };
+        configuration.sandbox.enabled = false;
+        let security = SecurityManager::new(configuration.clone(), directory.clone()).unwrap();
+        assert!(
+            run_with_security("{}", &security)
+                .await
+                .unwrap()
+                .contains("project is clean")
+        );
+        assert!(directory.join("marker").exists());
+        std::fs::remove_file(directory.join("marker")).unwrap();
+        configuration.rules.push(PermissionRule {
+            operation: AccessKind::Read,
+            effect: PermissionEffect::Deny,
+            pattern: "**/diagnostics.toml".into(),
+        });
+        let security = SecurityManager::new(configuration, directory.clone()).unwrap();
+        let output = run_with_security("{}", &security).await.unwrap();
+        assert!(output.contains("denied"), "{output}");
+        assert!(!output.contains("project is clean"));
+        assert!(!directory.join("marker").exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[tokio::test]
     async fn missing_failed_and_cancelled_diagnostics_never_report_clean() {

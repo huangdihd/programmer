@@ -547,6 +547,20 @@ impl TaskManager {
         if lifecycle.closed {
             return Err("error: task manager is shut down".to_string());
         }
+        let resolved_directory = security
+            .map(|security| {
+                security.authorize_path(
+                    crate::security::AccessKind::Read,
+                    dir.map(std::path::Path::new)
+                        .unwrap_or(&security.workspace_path()),
+                )
+            })
+            .transpose()?;
+        let dir = resolved_directory
+            .as_deref()
+            .map(|path| path.to_str().ok_or("task directory is not valid UTF-8"))
+            .transpose()?
+            .or(dir);
         let sandbox = security
             .map(|security| security.sandbox_invocation(command, dir))
             .transpose()?
@@ -1011,6 +1025,20 @@ impl TaskManager {
 
         // Run the command through the host shell, matching the `command`/`task`
         // tools so shell syntax works.
+        let resolved_directory = security
+            .map(|security| {
+                security.authorize_path(
+                    crate::security::AccessKind::Read,
+                    dir.map(std::path::Path::new)
+                        .unwrap_or(&security.workspace_path()),
+                )
+            })
+            .transpose()?;
+        let dir = resolved_directory
+            .as_deref()
+            .map(|path| path.to_str().ok_or("task directory is not valid UTF-8"))
+            .transpose()?
+            .or(dir);
         let sandbox = security
             .map(|security| security.sandbox_invocation(command, dir))
             .transpose()?
@@ -2240,5 +2268,34 @@ impl TaskManager {
     #[cfg(test)]
     pub fn promote_command_for_call(&self, call_id: &str) -> Result<u64, String> {
         tests::promote_command_for_call(self, call_id)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod secure_workspace_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn secure_task_defaults_and_relative_directories_use_security_workspace() {
+        use crate::security::{SecurityConfig, SecurityManager};
+        let directory = std::env::temp_dir().join(format!("secure-task-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(directory.join("nested")).unwrap();
+        let mut configuration = SecurityConfig {
+            protect_file_changes: false,
+            ..SecurityConfig::default()
+        };
+        configuration.sandbox.enabled = false;
+        let security = SecurityManager::new(configuration, directory.clone()).unwrap();
+        let manager = TaskManager::default();
+        for (working_directory, marker) in [(None, "marker"), (Some("nested"), "nested/marker")] {
+            let id = manager
+                .spawn_command_secure("echo checked > marker", working_directory, None, &security)
+                .unwrap();
+            let (snapshot, timed_out) = manager.wait(id, Duration::from_secs(5)).await.unwrap();
+            assert!(!timed_out);
+            assert_eq!(snapshot.status, TaskStatus::Completed);
+            assert!(directory.join(marker).exists());
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

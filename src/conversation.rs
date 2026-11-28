@@ -35,10 +35,17 @@ use async_openai::types::responses::{
     InputMessage, InputParam, InputRole, InputTextContent, Item, OutputItem, OutputStatus,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// The conversation history and turn-usage counter, free of any UI state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Conversation {
+    /// Workspace advertised by the stable system prefix until compaction.
+    system_prompt_workspace: PathBuf,
+    /// Workspace used by the current run, which may change on continuation.
+    actual_workspace: PathBuf,
+    /// Snapshot locale and workspace instead of consulting process state per request.
+    system_environment_info: String,
     /// Every message in the conversation, in order. Rendered by the panel and
     /// mapped to API input items by [`Conversation::to_input_param`].
     pub(crate) items: Vec<MessageItem>,
@@ -81,7 +88,42 @@ impl UsageSummary {
     }
 }
 
+impl Default for Conversation {
+    fn default() -> Self {
+        let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("unknown"));
+        Self {
+            system_environment_info: crate::tools::environment_info_for_workspace(&workspace),
+            system_prompt_workspace: workspace.clone(),
+            actual_workspace: workspace,
+            items: Vec::new(),
+            delegated_task_index: None,
+            accumulated_usage: (0, 0, 0),
+            unavailable_usage: (0, 0),
+            recalled_memories: None,
+            last_request_input_tokens: None,
+            mutation_version: 0,
+        }
+    }
+}
+
 impl Conversation {
+    /// Initialize a newly spawned conversation before its first request.
+    pub fn initialize_workspace(&mut self, workspace: PathBuf) {
+        self.actual_workspace = workspace;
+        self.refresh_system_workspace();
+    }
+
+    /// Continue in a new workspace without invalidating the cached system prefix.
+    pub fn set_workspace(&mut self, workspace: PathBuf) {
+        self.actual_workspace = workspace;
+    }
+
+    fn refresh_system_workspace(&mut self) {
+        self.system_prompt_workspace = self.actual_workspace.clone();
+        self.system_environment_info =
+            crate::tools::environment_info_for_workspace(&self.system_prompt_workspace);
+    }
+
     pub fn new() -> Self {
         Conversation::default()
     }
@@ -457,6 +499,7 @@ impl Conversation {
     /// History before it stays visible in the UI but stops being sent to the
     /// API (see [`Conversation::to_input_param`]).
     pub fn apply_compaction(&mut self, summary: String) {
+        self.refresh_system_workspace();
         self.items.push(MessageItem::Compacted { summary });
     }
 
@@ -563,6 +606,9 @@ impl Conversation {
         vision_enabled: bool,
     ) -> InputParam {
         let prefix = Conversation {
+            system_prompt_workspace: self.system_prompt_workspace.clone(),
+            actual_workspace: self.actual_workspace.clone(),
+            system_environment_info: self.system_environment_info.clone(),
             items: self.items[..cutoff.min(self.items.len())].to_vec(),
             delegated_task_index: self.delegated_task_index.filter(|index| *index < cutoff),
             accumulated_usage: (0, 0, 0),
@@ -580,6 +626,7 @@ impl Conversation {
         if cutoff > self.items.len() {
             return false;
         }
+        self.refresh_system_workspace();
         if let Some(index) = &mut self.delegated_task_index
             && *index >= cutoff
         {
@@ -755,7 +802,7 @@ impl Conversation {
         let soul = soul.map(str::trim).unwrap_or(DEFAULT_SOUL);
         let mut system_prompt = format!(
             "{soul}\n\n{SYSTEM_PROMPT}\n\nYou are running as model: {current_model}\n\n{}",
-            crate::tools::environment_info()
+            self.system_environment_info
         );
         if let Some(coauthor) = coauthor.map(str::trim).filter(|c| !c.is_empty()) {
             system_prompt.push_str(&format!(
@@ -1001,6 +1048,90 @@ mod tests {
     use async_openai::types::responses::{
         AssistantRole, FunctionToolCall, OutputMessage, OutputMessageContent, OutputTextContent,
     };
+
+    fn system_text(input: InputParam) -> String {
+        let InputParam::Items(items) = input else {
+            panic!("expected input items");
+        };
+        let InputItem::Item(Item::Message(ApiMessageItem::Input(message))) = &items[0] else {
+            panic!("expected system message");
+        };
+        let InputContent::InputText(content) = &message.content[0] else {
+            panic!("expected system text");
+        };
+        content.text.clone()
+    }
+
+    #[test]
+    fn workspace_continuation_preserves_system_prefix_verbatim() {
+        let mut conversation = Conversation::new();
+        conversation.initialize_workspace(PathBuf::from("/workspace/original"));
+        let before = system_text(conversation.to_input_param("model", None, None, None));
+        conversation.set_workspace(PathBuf::from("/workspace/continued"));
+        conversation.add_input_message(user_message("continued task"));
+        assert_eq!(
+            system_text(conversation.to_input_param("model", None, None, None)),
+            before
+        );
+        assert_eq!(
+            system_text(conversation.input_param_for_prefix(1, "model", None, true)),
+            before
+        );
+        assert!(before.contains("- Working directory: /workspace/original\n"));
+        assert!(!before.contains("/workspace/continued"));
+    }
+
+    #[test]
+    fn workspace_compaction_refreshes_system_prefix_only_when_applied() {
+        for historical in [false, true] {
+            let mut conversation = Conversation::new();
+            conversation.initialize_workspace(PathBuf::from("/workspace/original"));
+            conversation.add_input_message(user_message("task"));
+            let before = system_text(conversation.to_input_param("model", None, None, None));
+            conversation.set_workspace(PathBuf::from("/workspace/continued"));
+            assert!(!conversation.apply_compaction_at(2, "invalid".into()));
+            assert_eq!(
+                system_text(conversation.to_input_param("model", None, None, None)),
+                before
+            );
+            if historical {
+                assert!(conversation.apply_compaction_at(1, "summary".into()));
+            } else {
+                conversation.apply_compaction("summary".into());
+            }
+            assert_eq!(
+                system_text(conversation.to_input_param("model", None, None, None)),
+                before.replace("/workspace/original", "/workspace/continued")
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_main_system_text_matches_original_format() {
+        let conversation = Conversation::new();
+        assert_eq!(
+            system_text(conversation.to_input_param("model", None, None, None)),
+            format!(
+                "{DEFAULT_SOUL}\n\n{SYSTEM_PROMPT}\n\nYou are running as model: model\n\n{}",
+                crate::tools::environment_info()
+            )
+        );
+        let workspace = std::env::current_dir().unwrap();
+        let locale = std::env::var("LANG")
+            .or_else(|_| std::env::var("LC_ALL"))
+            .unwrap_or_else(|_| "unknown".into());
+        assert_eq!(
+            conversation.system_environment_info,
+            format!(
+                "# Environment info\n- Operating system: {} ({})\n- Shell for the `command` tool: {}\n- Working directory: {}\n- System language / locale: {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                crate::tools::shell().0,
+                workspace.display(),
+                locale,
+            )
+        );
+    }
 
     #[test]
     fn delegated_continuation_preserves_provenance_after_persistence() {

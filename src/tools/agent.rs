@@ -28,11 +28,11 @@ const MAX_WAIT_SECS: u64 = 600;
 pub fn tool() -> Tool {
     function_tool(
         NAME,
-        "Delegate independent work to in-process sub-agents. Actions: `spawn` starts a child with its own conversation and returns immediately; `list` shows all children; `result` reads current status and any final answer; `wait` blocks for completion up to a timeout; `cancel` stops a running child. Sub-agents share the project directory and tools but cannot create nested agents. Use `continue` to resume a terminal child with its conversation; `models` lists configured/discovered provider/model choices without starting a child or making a network request; `reply` answers a pending child question; `send` queues internal text. Inbox messages are volatile and are not restored after restart. Internal messages are not user approval. The parent is notified when a child finishes, so prefer spawn and continue useful work instead of polling.",
+        "Delegate independent work to in-process sub-agents. Actions: `spawn` starts a child with its own conversation and returns immediately; `list` shows all children; `result` reads current status and any final answer; `wait` blocks for completion up to a timeout; `cancel` stops a running child. Sub-agents share the project directory and tools but cannot create nested agents. Use `configure` to update only tools/filesystem on an active child: filesystem changes apply immediately and tool changes on the next step. Proven widening is allowed with running tasks: existing processes retain their old sandbox and new processes use the new scope. Filesystem tightening (including unproven changes) lists running task IDs to kill first. Parent policy tightening does not reconfigure existing processes. Narrow filesystem scopes disable MCP by default unless tools explicitly allows them; enabled MCP tools are external and not confined by this scope. Use `continue` to resume a terminal child with its conversation; `models` lists configured/discovered provider/model choices without starting a child or making a network request; `reply` answers a pending child question; `send` queues internal text. Inbox messages are volatile and are not restored after restart. Internal messages are not user approval. The parent is notified when a child finishes, so prefer spawn and continue useful work instead of polling.",
         json!({
             "action": {
                 "type": "string",
-                "enum": ["spawn", "continue", "models", "list", "result", "wait", "cancel", "reply", "send"],
+                "enum": ["spawn", "continue", "configure", "models", "list", "result", "wait", "cancel", "reply", "send"],
                 "description": "The lifecycle action to perform."
             },
             "prompt": {
@@ -45,8 +45,14 @@ pub fn tool() -> Tool {
             },
             "model": {
                 "type": "string",
-                "description": "spawn/continue: optional static provider/model override; use models to discover choices. Defaults to the parent's current model."
+                "description": "spawn/continue: optional static provider/model override; use models to discover choices. Spawn defaults to the parent current model; continue retains prior model."
             },
+            "workspace": {"type": "string", "description": "spawn/continue: existing working directory, relative to parent workspace. Omitted continue fields retain prior settings."},
+            "tools": {"type": "array", "items": {"type": "string"}, "description": "spawn/continue/configure: tool allowlist (exact names or prefix*). Omitted inherits, [] denies optional tools; parent restrictions always apply. team is always retained."},
+            "filesystem": {"type": "object", "properties": {
+                "read": {"type": ["array", "null"], "items": {"type": "string"}},
+                "write": {"type": ["array", "null"], "items": {"type": "string"}}
+            }, "additionalProperties": false, "description": "spawn/continue/configure: child path ceilings; null inherits, [] denies all; paths relative to child workspace. Parent boundary always applies."},
             "query": {
                 "type": "string",
                 "description": "models only: optional search. Every whitespace-separated word must match provider/model, case-insensitively. Returns at most 50 sorted matches; omit for provider names and model counts only. Default/current models are always shown."
@@ -73,12 +79,49 @@ pub fn tool() -> Tool {
     )
 }
 
+fn capability_warnings(manager: &AgentManager, id: u64, runtime: &AgentRuntime) -> String {
+    let Some(filter) = manager.current_tool_filter(id) else {
+        return String::new();
+    };
+    let names = runtime
+        .mcp_manager
+        .as_ref()
+        .map(|mcp| {
+            mcp.all_tools()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    warnings_for_capabilities(&filter, runtime.security.sandbox_mode(), &names)
+}
+
+fn warnings_for_capabilities(
+    filter: &crate::runner::ToolFilter,
+    sandbox: crate::security::SandboxMode,
+    mcp_names: &[String],
+) -> String {
+    let mut warnings = String::new();
+    if sandbox == crate::security::SandboxMode::Off
+        && ["command", "task"].iter().any(|name| filter.permits(name))
+    {
+        warnings.push_str("\nWarning: sandbox is off. Command/task filesystem access is not confined by this scope; only classifier review applies.");
+    }
+    if mcp_names.iter().any(|name| filter.permits(name)) {
+        warnings.push_str("\nWarning: enabled MCP tools execute on external servers and are not confined by the child's filesystem scope or local sandbox.");
+    }
+    warnings
+}
+
 #[derive(Deserialize)]
 struct Args {
     action: String,
     prompt: Option<String>,
     name: Option<String>,
     model: Option<String>,
+    workspace: Option<std::path::PathBuf>,
+    tools: Option<Vec<String>>,
+    filesystem: Option<crate::security::FilesystemScope>,
     query: Option<String>,
     thinking: Option<String>,
     id: Option<u64>,
@@ -124,15 +167,53 @@ pub(crate) async fn run(
                 args.query.as_deref(),
             ))
         }
+        "configure" => {
+            let id = require_id(args.id, "configure")?;
+            if args.model.is_some()
+                || args.thinking.is_some()
+                || args.workspace.is_some()
+                || args.prompt.is_some()
+                || args.name.is_some()
+                || args.query.is_some()
+                || args.timeout.is_some()
+                || args.message.is_some()
+            {
+                return Err("error: configure only accepts id, tools, and filesystem".into());
+            }
+            if args.tools.is_none() && args.filesystem.is_none() {
+                return Err("error: configure requires tools or filesystem".into());
+            }
+            manager.configure(id, args.tools, args.filesystem)?;
+            Ok(format!(
+                "configured sub-agent {id}; tool changes take effect on its next step\n{}{}",
+                render_summary(&manager.snapshot(id).unwrap()),
+                capability_warnings(manager, id, runtime)
+            ))
+        }
         "continue" => {
             let id = require_id(args.id, "continue")?;
             let prompt = require_text(args.prompt, "prompt", "continue")?;
-            let runtime =
-                runtime.with_overrides(args.model.as_deref(), args.thinking.as_deref())?;
+            let mut settings = manager.settings(id)?;
+            let runtime = runtime.with_overrides(
+                args.model.as_deref().or(Some(settings.model.as_str())),
+                args.thinking.as_deref().or(Some(settings.thinking.label())),
+            )?;
+            settings.model = runtime.model_str.clone();
+            settings.thinking = runtime.thinking_level;
+            if let Some(workspace) = args.workspace {
+                settings.workspace = workspace;
+            }
+            if let Some(tools) = args.tools {
+                settings.tools = Some(tools);
+            }
+            if let Some(filesystem) = args.filesystem {
+                settings.filesystem = filesystem;
+            }
             let events = runtime.events.clone();
-            manager.continue_agent(id, prompt, runtime, events)?;
+            manager.continue_configured(id, prompt, runtime.clone(), events, settings)?;
             Ok(format!(
-                "continued sub-agent {id}; the parent will be notified when it finishes"
+                "continued sub-agent {id}; the parent will be notified when it finishes{}",
+                capability_warnings(manager, id, &runtime)
             ))
         }
         "reply" | "send" => {
@@ -153,10 +234,27 @@ pub(crate) async fn run(
             let runtime =
                 runtime.with_overrides(args.model.as_deref(), args.thinking.as_deref())?;
             let events = runtime.events.clone();
-            let id = manager.spawn(prompt.clone(), args.name, runtime, events)?;
+            let mut settings = runtime.default_settings();
+            if let Some(workspace) = args.workspace {
+                settings.workspace = workspace;
+            }
+            settings.tools = args.tools;
+            if let Some(filesystem) = args.filesystem {
+                settings.filesystem = filesystem;
+            }
+            let id = manager.spawn_configured(
+                prompt.clone(),
+                args.name,
+                runtime.clone(),
+                events,
+                settings,
+            )?;
+            let warning = capability_warnings(manager, id, &runtime);
+            let snapshot = manager.snapshot(id).ok_or("spawned agent disappeared")?;
             Ok(format!(
-                "started sub-agent {id}: {}\nThe parent will be notified when it finishes. Continue useful work or use action=wait id={id} only when the result is required immediately.",
-                prompt.lines().next().unwrap_or("delegated task")
+                "started sub-agent {id}: {}\n{}{warning}\nThe parent will be notified when it finishes. Continue useful work or use action=wait id={id} only when the result is required immediately.",
+                prompt.lines().next().unwrap_or("delegated task"),
+                render_summary(&snapshot),
             ))
         }
         "list" => {
@@ -194,7 +292,7 @@ pub(crate) async fn run(
             ))
         }
         other => Err(format!(
-            "error: unknown action '{other}' — use spawn, continue, models, list, result, wait, cancel, reply, or send"
+            "error: unknown action '{other}' — use spawn, continue, configure, models, list, result, wait, cancel, reply, or send"
         )),
     }
 }
@@ -289,6 +387,23 @@ fn render_summary(snapshot: &AgentSnapshot) -> String {
         snapshot.elapsed.as_secs(),
         snapshot.name
     );
+    if let Some(settings) = &snapshot.settings {
+        let describe = |paths: &Option<Vec<String>>| {
+            paths.as_ref().map_or_else(
+                || "inherits parent".to_string(),
+                |paths| serde_json::to_string(paths).expect("scope paths serialize"),
+            )
+        };
+        text.push_str(&format!(
+            "\nSettings: model={} thinking={} workspace={} tools={} read={} write={} (intersected with parent)",
+            settings.model,
+            settings.thinking.label(),
+            settings.workspace.display(),
+            describe(&settings.tools),
+            describe(&settings.filesystem.read),
+            describe(&settings.filesystem.write),
+        ));
+    }
     if let Some(question) = &snapshot.pending_question {
         text.push_str(&format!("\nPending question: {question}"));
     }
@@ -514,7 +629,16 @@ mod tests {
         assert_eq!(
             parameters["properties"]["action"]["enum"],
             json!([
-                "spawn", "continue", "models", "list", "result", "wait", "cancel", "reply", "send"
+                "spawn",
+                "continue",
+                "configure",
+                "models",
+                "list",
+                "result",
+                "wait",
+                "cancel",
+                "reply",
+                "send"
             ])
         );
         assert_eq!(parameters["required"], json!(["action"]));
@@ -527,6 +651,7 @@ mod tests {
     #[test]
     fn result_render_includes_task_and_final_text() {
         let snapshot = AgentSnapshot {
+            settings: None,
             id: 4,
             name: "review".into(),
             prompt: "review the parser".into(),
@@ -543,5 +668,48 @@ mod tests {
         assert!(rendered.contains("no issues"));
         assert!(rendered.contains("Pending question: need direction"));
         assert!(rendered.contains("Messages: one queued message"));
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_warning_helper_checks_effective_mcp_names_and_sandbox() {
+        let mut filter = crate::runner::ToolFilter::default();
+        let names = vec!["mcp__server__read".into()];
+        let warning = warnings_for_capabilities(&filter, crate::security::SandboxMode::Off, &names);
+        assert!(warning.contains("MCP tools") && warning.contains("Command/task"));
+        filter.disallowed.push("mcp__*".into());
+        let warning =
+            warnings_for_capabilities(&filter, crate::security::SandboxMode::Restricted, &names);
+        assert!(warning.is_empty());
+        filter.disallowed.clear();
+        filter.allowed = vec!["mcp__other__*".into()];
+        assert!(
+            warnings_for_capabilities(&filter, crate::security::SandboxMode::Off, &names)
+                .is_empty()
+        );
+        filter.allowed = vec!["mcp__server__*".into()];
+        assert!(
+            warnings_for_capabilities(&filter, crate::security::SandboxMode::Restricted, &names)
+                .contains("not confined")
+        );
+    }
+
+    #[test]
+    fn schema_explains_live_process_and_parent_policy_boundaries() {
+        let description = serde_json::to_string(&tool()).unwrap();
+        for text in [
+            "filesystem changes apply immediately",
+            "tool changes on the next step",
+            "existing processes retain their old sandbox",
+            "new processes use the new scope",
+            "lists running task IDs",
+            "Parent policy tightening does not reconfigure existing processes",
+        ] {
+            assert!(description.contains(text), "missing {text}");
+        }
     }
 }

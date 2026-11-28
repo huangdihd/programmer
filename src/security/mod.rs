@@ -13,6 +13,10 @@
 
 pub(crate) mod policy;
 pub(crate) mod sandbox;
+mod scope;
+#[cfg(test)]
+mod scope_tests;
+pub use scope::FilesystemScope;
 
 pub use policy::SecurityConfig;
 pub(crate) use policy::{AccessKind, SandboxMode, SecurityManager};
@@ -42,6 +46,9 @@ impl SecurityHandle {
 
     pub(crate) fn replace(&self, security: Arc<SecurityManager>) -> Result<(), String> {
         let mut current = self.current.write().expect("security handle lock poisoned");
+        if current.is_child_view() || security.is_child_view() {
+            return Err("child security cannot replace its boundary; ask the parent to update the filesystem scope or call request_permission".to_string());
+        }
         security.inherit_session_grants(current.as_ref())?;
         *current = security.clone();
         install_active(security);
@@ -67,6 +74,12 @@ impl SecurityHandle {
         relaxation_only: bool,
     ) -> Result<SandboxMode, String> {
         let mut current = self.current.write().expect("security handle lock poisoned");
+        if current.is_child_view() {
+            return Err(
+                "child security cannot relax isolation; ask the parent to call request_permission"
+                    .to_string(),
+            );
+        }
         let current_mode = current.sandbox_mode();
         if current_mode == mode || relaxation_only && !current_mode.can_request(mode) {
             return Ok(current_mode);
@@ -75,6 +88,9 @@ impl SecurityHandle {
         let mut config = current.security_config();
         mode.apply(&mut config.sandbox);
         let security = Arc::new(SecurityManager::new(config, current.workspace_path())?);
+        if current.is_child_view() || security.is_child_view() {
+            return Err("child security cannot replace its boundary; ask the parent to update the filesystem scope or call request_permission".to_string());
+        }
         security.inherit_session_grants(current.as_ref())?;
         *current = security.clone();
         install_active(security);

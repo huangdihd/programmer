@@ -1306,6 +1306,7 @@ mod tests {
             &mut targets,
             80,
             &[AgentSnapshot {
+                settings: None,
                 id: 2,
                 name: "reviewer".into(),
                 prompt: "review".into(),
@@ -1335,6 +1336,7 @@ mod tests {
         let area = Rect::new(0, 0, 60, 20);
         let mut buf = Buffer::empty(area);
         let agents = vec![crate::agents::AgentSnapshot {
+            settings: None,
             id: 2,
             name: "Review diagnostics".to_string(),
             prompt: "review diagnostics".to_string(),

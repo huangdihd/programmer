@@ -115,6 +115,7 @@ impl AgentSpec {
             stream_retry_limit: crate::consts::MAX_STREAM_RETRIES,
             max_steps: self.max_steps,
             tool_filter: Default::default(),
+            step_tool_filter: Default::default(),
             team_inbox: None,
             metrics: Default::default(),
         }

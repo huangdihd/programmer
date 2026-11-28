@@ -237,9 +237,13 @@ pub struct LspServer {
 
 impl LspServer {
     /// Spawn the server and complete the `initialize` handshake.
-    async fn start(checker: &Checker, cwd: &Path) -> Result<LspServer, String> {
+    async fn start(
+        checker: &Checker,
+        cwd: &Path,
+        security: Option<&crate::security::SecurityManager>,
+    ) -> Result<LspServer, String> {
         let (program, flag) = crate::tools::shell();
-        let sandbox = crate::security::active()
+        let sandbox = security
             .map(|security| {
                 security.sandbox_program_invocation(
                     program,
@@ -353,7 +357,11 @@ impl LspServer {
 
     /// Sync changed files, wait for the server to settle, and return the current
     /// diagnostics across all tracked files.
-    async fn snapshot(&self, checker: &Checker) -> Result<Vec<Diagnostic>, String> {
+    async fn snapshot(
+        &self,
+        checker: &Checker,
+        security: Option<&crate::security::SecurityManager>,
+    ) -> Result<Vec<Diagnostic>, String> {
         let _guard = self.op_lock.lock().await;
         let _checking = CheckGuard::new();
         let starting_generation = self.state.lock().await.generation;
@@ -362,7 +370,14 @@ impl LspServer {
         let mut sent_change = false;
         {
             let mut opened = self.opened.lock().await;
-            for path in workspace_files(checker, &self.cwd) {
+            for path in workspace_files_in(checker, &self.cwd, security) {
+                if let Some(security) = security
+                    && security
+                        .authorize_path(crate::security::AccessKind::Read, &path)
+                        .is_err()
+                {
+                    continue;
+                }
                 let mtime = std::fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -577,14 +592,14 @@ impl LspManager {
             match servers.get(&key) {
                 Some(s) if s.is_alive().await => s.clone(),
                 _ => {
-                    let s = Arc::new(LspServer::start(checker, cwd).await?);
+                    let s = Arc::new(LspServer::start(checker, cwd, None).await?);
                     servers.insert(key, s.clone());
                     s
                 }
             }
         };
         SERVER_COUNT.store(self.servers.lock().await.len(), Ordering::Relaxed);
-        server.snapshot(checker).await
+        server.snapshot(checker, None).await
     }
 }
 
@@ -594,6 +609,28 @@ pub async fn collect_lsp(checker: &Checker, cwd: &Path) -> Result<Vec<Diagnostic
     let result = LspManager::global().snapshot(checker, cwd).await;
     FAILED.store(result.is_err(), Ordering::Relaxed);
     result
+}
+
+/// Secure callers never reuse a process launched under another caller's policy.
+pub(crate) async fn collect_lsp_with_security(
+    checker: &Checker,
+    cwd: &Path,
+    security: &crate::security::SecurityManager,
+) -> Result<Vec<Diagnostic>, String> {
+    let server = LspServer::start(checker, cwd, Some(security)).await?;
+    let result = server.snapshot(checker, Some(security)).await;
+    server.shutdown().await;
+    result.map(|mut diagnostics| {
+        diagnostics.retain(|diagnostic| {
+            security
+                .authorize_path(
+                    crate::security::AccessKind::Read,
+                    cwd.join(&diagnostic.file),
+                )
+                .is_ok()
+        });
+        diagnostics
+    })
 }
 
 /// Tear down every running server. Called when the app exits.
@@ -629,8 +666,25 @@ fn language_id(path: &Path) -> &'static str {
 
 /// Enumerate workspace files matching the checker's `run_on` globs, skipping
 /// build/vcs directories and capping the count.
-fn workspace_files(checker: &Checker, cwd: &Path) -> Vec<PathBuf> {
-    fn walk(dir: &Path, cwd: &Path, checker: &Checker, out: &mut Vec<PathBuf>) {
+fn workspace_files_in(
+    checker: &Checker,
+    cwd: &Path,
+    security: Option<&crate::security::SecurityManager>,
+) -> Vec<PathBuf> {
+    fn walk(
+        dir: &Path,
+        cwd: &Path,
+        checker: &Checker,
+        out: &mut Vec<PathBuf>,
+        security: Option<&crate::security::SecurityManager>,
+    ) {
+        if let Some(security) = security
+            && security
+                .authorize_path(crate::security::AccessKind::Read, dir)
+                .is_err()
+        {
+            return;
+        }
         if out.len() >= MAX_OPEN_FILES {
             return;
         }
@@ -642,6 +696,19 @@ fn workspace_files(checker: &Checker, cwd: &Path) -> Vec<PathBuf> {
                 return;
             }
             let path = entry.path();
+            if let Some(security) = security
+                && security
+                    .authorize_path(crate::security::AccessKind::Read, &path)
+                    .is_err()
+            {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if path.is_dir() {
@@ -652,7 +719,7 @@ fn workspace_files(checker: &Checker, cwd: &Path) -> Vec<PathBuf> {
                 {
                     continue;
                 }
-                walk(&path, cwd, checker, out);
+                walk(&path, cwd, checker, out, security);
             } else {
                 let rel = path.strip_prefix(cwd).unwrap_or(&path);
                 if checker.applies_to(&rel.to_string_lossy()) {
@@ -662,7 +729,7 @@ fn workspace_files(checker: &Checker, cwd: &Path) -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
-    walk(cwd, cwd, checker, &mut out);
+    walk(cwd, cwd, checker, &mut out, security);
     out
 }
 
@@ -778,10 +845,10 @@ mod tests {
         std::fs::write(&file, "int main() { return undefined_symbol; }\n").unwrap();
 
         let checker = c_checker();
-        let server = LspServer::start(&checker, &dir).await.unwrap();
+        let server = LspServer::start(&checker, &dir, None).await.unwrap();
 
         // First snapshot: the error is present.
-        let first = server.snapshot(&checker).await.unwrap();
+        let first = server.snapshot(&checker, None).await.unwrap();
         assert!(
             first.iter().any(|d| d.severity == Severity::Error),
             "expected an error first, got: {first:?}"
@@ -792,7 +859,7 @@ mod tests {
         std::fs::write(&file, "int main() { return 0; }\n").unwrap();
         // mtime granularity: ensure the change is observable.
         let _ = std::fs::File::open(&file);
-        let second = server.snapshot(&checker).await.unwrap();
+        let second = server.snapshot(&checker, None).await.unwrap();
         assert!(
             !second.iter().any(|d| d.severity == Severity::Error),
             "expected clean after fix, got: {second:?}"

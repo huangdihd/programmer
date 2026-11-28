@@ -1536,6 +1536,7 @@ mod tests {
             output: String::new(),
         });
         snapshot.agents.push(crate::agents::PersistedAgent {
+            settings: None,
             id: 23,
             name: "helper".into(),
             prompt: "private prompt".into(),

@@ -23,7 +23,7 @@
 use crate::cancel::CancellationToken;
 use crate::conversation::Conversation;
 use crate::runner::{AgentSurface, ReviewDecision, RunnerEvent, RunnerPhase, TurnRunner};
-use crate::ui::event::{AppEvent, Event, ReplyTx};
+use crate::ui::event::{AppEvent, Event};
 use async_openai::Client;
 use async_openai::config::OpenAIConfig;
 use async_openai::types::responses::{
@@ -70,8 +70,28 @@ impl AgentStatus {
     }
 }
 
+/// Requested child configuration; effective capabilities also obey the parent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct AgentSettings {
+    pub(crate) model: String,
+    pub(crate) thinking: crate::thinking::ThinkingLevel,
+    pub(crate) workspace: std::path::PathBuf,
+    pub(crate) tools: Option<Vec<String>>,
+    pub(crate) filesystem: crate::security::FilesystemScope,
+}
+
+struct AgentBinding {
+    tasks: crate::tasks::TaskManager,
+    settings: AgentSettings,
+    parent_filter: crate::runner::ToolFilter,
+    parent_security: Arc<crate::security::SecurityHandle>,
+    security: Arc<crate::security::SecurityHandle>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PersistedAgent {
+    #[serde(default)]
+    pub(crate) settings: Option<AgentSettings>,
     pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) prompt: String,
@@ -82,6 +102,7 @@ pub(crate) struct PersistedAgent {
 
 #[derive(Debug, Clone)]
 pub(crate) struct AgentSnapshot {
+    pub(crate) settings: Option<AgentSettings>,
     pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) prompt: String,
@@ -95,6 +116,8 @@ pub(crate) struct AgentSnapshot {
 }
 
 struct AgentEntry {
+    settings: Option<AgentSettings>,
+    binding: Option<AgentBinding>,
     id: u64,
     name: String,
     prompt: String,
@@ -116,6 +139,7 @@ struct AgentEntry {
 impl AgentEntry {
     fn snapshot(&self) -> AgentSnapshot {
         AgentSnapshot {
+            settings: self.settings.clone(),
             id: self.id,
             name: self.name.clone(),
             prompt: self.prompt.clone(),
@@ -176,6 +200,144 @@ struct AgentStart {
 }
 
 impl AgentManager {
+    pub(crate) fn settings(&self, id: u64) -> Result<AgentSettings, String> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .get(&id)
+            .and_then(|entry| entry.settings.clone())
+            .ok_or_else(|| format!("error: no saved settings for sub-agent {id}"))
+    }
+
+    pub(crate) fn current_tool_filter(&self, id: u64) -> Option<crate::runner::ToolFilter> {
+        let state = self.state.lock().unwrap();
+        let binding = state.entries.get(&id)?.binding.as_ref()?;
+        let child = match &binding.settings.tools {
+            None => crate::runner::ToolFilter::default(),
+            Some(tools) if tools.is_empty() => crate::runner::ToolFilter {
+                allowed: Vec::new(),
+                disallowed: vec!["*".into()],
+            },
+            Some(tools) => crate::runner::ToolFilter {
+                allowed: tools.clone(),
+                disallowed: Vec::new(),
+            },
+        };
+        let mut filter = binding.parent_filter.intersect(&child);
+        let narrowed = binding.settings.filesystem.read.is_some()
+            || binding.settings.filesystem.write.is_some()
+            || binding.settings.workspace != binding.parent_security.snapshot().workspace_path();
+        if narrowed && binding.settings.tools.is_none() {
+            filter.disallowed.push("mcp__*".into());
+        }
+        if narrowed
+            && binding.security.snapshot().sandbox_mode() == crate::security::SandboxMode::Off
+        {
+            for name in ["command", "task"] {
+                if !binding
+                    .settings
+                    .tools
+                    .as_ref()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool == name))
+                {
+                    filter.disallowed.push(name.into());
+                }
+            }
+        }
+        Some(filter)
+    }
+
+    pub(crate) fn parent_security(&self, id: u64) -> Option<Arc<crate::security::SecurityHandle>> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .get(&id)?
+            .binding
+            .as_ref()
+            .map(|binding| binding.parent_security.clone())
+    }
+
+    pub(crate) fn child_tasks(&self, id: u64) -> Option<crate::tasks::TaskManager> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .get(&id)?
+            .binding
+            .as_ref()
+            .map(|binding| binding.tasks.clone())
+    }
+
+    fn child_security(&self, id: u64) -> Option<Arc<crate::security::SecurityHandle>> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .get(&id)?
+            .binding
+            .as_ref()
+            .map(|binding| binding.security.clone())
+    }
+
+    pub(crate) fn configure(
+        &self,
+        id: u64,
+        tools: Option<Vec<String>>,
+        filesystem: Option<crate::security::FilesystemScope>,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let entry = state
+            .entries
+            .get_mut(&id)
+            .ok_or_else(|| format!("error: no sub-agent with id {id}"))?;
+        if entry.status.is_terminal() {
+            return Err(
+                "error: configure requires an active child; use continue for a terminal child"
+                    .into(),
+            );
+        }
+        let binding = entry
+            .binding
+            .as_mut()
+            .ok_or_else(|| "error: child has no runtime settings".to_string())?;
+        let running_tasks: Vec<_> = binding
+            .tasks
+            .snapshot_all()
+            .into_iter()
+            .filter(|task| task.status == crate::tasks::TaskStatus::Running)
+            .map(|task| task.id.to_string())
+            .collect();
+        let filesystem_broadens = match &filesystem {
+            None => true,
+            Some(next) => binding
+                .security
+                .snapshot()
+                .scope_change_only_broadens(next.clone())?,
+        };
+        if !(running_tasks.is_empty() || filesystem_broadens) {
+            return Err(format!(
+                "error: cannot prove this capability change only broadens access; kill this child's running task ids [{}] with task action=kill before tightening capabilities. Existing processes retain their original sandbox",
+                running_tasks.join(", ")
+            ));
+        }
+        // Validate and apply the fallible boundary before changing any settings.
+        if let Some(filesystem) = filesystem {
+            binding
+                .security
+                .snapshot()
+                .update_filesystem_scope(filesystem.clone())?;
+            binding.settings.filesystem = filesystem;
+        }
+        if let Some(tools) = tools {
+            binding.settings.tools = Some(tools);
+        }
+        entry.settings = Some(binding.settings.clone());
+        self.notify_state(&state, id);
+        Ok(())
+    }
+    #[cfg(test)]
     pub(crate) fn spawn(
         &self,
         prompt: String,
@@ -183,40 +345,70 @@ impl AgentManager {
         runtime: AgentRuntime,
         events: mpsc::UnboundedSender<Event>,
     ) -> Result<u64, String> {
-        self.state.lock().unwrap().events = Some(events.clone());
-        let manager = self.clone();
-        self.spawn_run(prompt.clone(), name, move |start| async move {
-            let id = start.id;
-            seed_conversation(&start.conversation, prompt);
-            let surface = SubagentSurface {
-                id,
-                generation: manager.generation,
-                tx: events.clone(),
-                skill_prompt: runtime.skill_prompt.clone(),
-                approval_label: runtime.approval_label.clone(),
-                cancel: start.cancel.clone(),
-            };
-            let result = runtime
-                .build_runner(
-                    start.file_scope,
-                    start.conversation.clone(),
-                    manager.clone(),
-                    id,
-                )
-                .run_turn(&start.conversation, &start.cancel, &surface)
-                .await;
-            runtime
-                .security
-                .snapshot()
-                .clear_file_scope(start.file_scope);
-            manager.finish(id, result);
-            let _ = events.send(Event::App(AppEvent::AgentStateChanged {
-                generation: manager.generation,
-                id,
-            }));
-        })
+        let settings = runtime.default_settings();
+        self.spawn_configured(prompt, name, runtime, events, settings)
     }
 
+    pub(crate) fn spawn_configured(
+        &self,
+        prompt: String,
+        name: Option<String>,
+        runtime: AgentRuntime,
+        events: mpsc::UnboundedSender<Event>,
+        settings: AgentSettings,
+    ) -> Result<u64, String> {
+        let binding = runtime.bind(settings)?;
+        self.state.lock().unwrap().events = Some(events.clone());
+        let manager = self.clone();
+        self.spawn_run_bound(
+            prompt.clone(),
+            name,
+            Some(binding),
+            move |start| async move {
+                let id = start.id;
+                start.conversation.lock().unwrap().initialize_workspace(
+                    manager
+                        .settings(id)
+                        .expect("bound child settings")
+                        .workspace,
+                );
+                seed_conversation(&start.conversation, prompt);
+                let surface = SubagentSurface {
+                    manager: manager.clone(),
+                    id,
+                    generation: manager.generation,
+                    tx: events.clone(),
+                    skill_prompt: runtime.skill_prompt.clone(),
+                    approval_label: runtime.approval_label.clone(),
+                    cancel: start.cancel.clone(),
+                };
+                let result = runtime
+                    .build_runner(
+                        start.file_scope,
+                        start.conversation.clone(),
+                        manager.clone(),
+                        id,
+                    )
+                    .run_turn(&start.conversation, &start.cancel, &surface)
+                    .await;
+                manager
+                    .child_security(id)
+                    .unwrap_or_else(|| runtime.security.clone())
+                    .snapshot()
+                    .clear_file_scope(start.file_scope);
+                if let Some(tasks) = manager.child_tasks(id) {
+                    tasks.kill_all();
+                }
+                manager.finish(id, result);
+                let _ = events.send(Event::App(AppEvent::AgentStateChanged {
+                    generation: manager.generation,
+                    id,
+                }));
+            },
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn continue_agent(
         &self,
         id: u64,
@@ -224,12 +416,41 @@ impl AgentManager {
         runtime: AgentRuntime,
         events: mpsc::UnboundedSender<Event>,
     ) -> Result<(), String> {
+        let settings = self
+            .settings(id)
+            .unwrap_or_else(|_| runtime.default_settings());
+        let runtime =
+            runtime.with_overrides(Some(&settings.model), Some(settings.thinking.label()))?;
+        self.continue_configured(id, prompt, runtime, events, settings)
+    }
+
+    pub(crate) fn continue_configured(
+        &self,
+        id: u64,
+        prompt: String,
+        runtime: AgentRuntime,
+        events: mpsc::UnboundedSender<Event>,
+        settings: AgentSettings,
+    ) -> Result<(), String> {
+        let mut binding = runtime.bind(settings)?;
         let mut state = self.state.lock().unwrap();
-        let start = Self::continue_locked(&mut state, id, prompt)?;
+        let start = Self::continue_locked_in_workspace(
+            &mut state,
+            id,
+            prompt,
+            Some(binding.settings.workspace.clone()),
+        )?;
+        let entry = state.entries.get_mut(&id).unwrap();
+        if let Some(previous) = &entry.binding {
+            binding.tasks = previous.tasks.clone();
+        }
+        entry.settings = Some(binding.settings.clone());
+        entry.binding = Some(binding);
         state.events = Some(events.clone());
         let manager = self.clone();
         let completion = tokio::spawn(async move {
             let surface = SubagentSurface {
+                manager: manager.clone(),
                 id,
                 generation: manager.generation,
                 tx: events.clone(),
@@ -246,10 +467,14 @@ impl AgentManager {
                 )
                 .run_turn(&start.conversation, &start.cancel, &surface)
                 .await;
-            runtime
-                .security
+            manager
+                .child_security(id)
+                .unwrap_or_else(|| runtime.security.clone())
                 .snapshot()
                 .clear_file_scope(start.file_scope);
+            if let Some(tasks) = manager.child_tasks(id) {
+                tasks.kill_all();
+            }
             manager.finish(id, result);
             let _ = events.send(Event::App(AppEvent::AgentStateChanged {
                 generation: manager.generation,
@@ -263,10 +488,20 @@ impl AgentManager {
         Ok(())
     }
 
+    #[cfg(test)]
     fn continue_locked(
         state: &mut AgentState,
         id: u64,
         prompt: String,
+    ) -> Result<AgentStart, String> {
+        Self::continue_locked_in_workspace(state, id, prompt, None)
+    }
+
+    fn continue_locked_in_workspace(
+        state: &mut AgentState,
+        id: u64,
+        prompt: String,
+        workspace: Option<std::path::PathBuf>,
     ) -> Result<AgentStart, String> {
         if state.closing {
             return Err("error: sub-agent manager is shutting down".into());
@@ -295,6 +530,20 @@ impl AgentManager {
             ));
         }
         let entry = state.entries.get_mut(&id).unwrap();
+        if let Some(workspace) = workspace {
+            let changed = entry
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.workspace != workspace);
+            let mut conversation = entry.conversation.lock().unwrap();
+            conversation.set_workspace(workspace.clone());
+            if changed {
+                conversation.add_input_message(input_message(
+                    format!("[Runtime note, not written by the user]\nThe effective workspace is now {}. The system message's Working directory is outdated until the next context compaction; this note takes precedence. All relative tool paths resolve against this new workspace.", workspace.display()),
+                    InputRole::Developer,
+                ));
+            }
+        }
         entry
             .conversation
             .lock()
@@ -492,6 +741,7 @@ impl AgentManager {
         self.state.lock().unwrap().parent_finished = false;
     }
 
+    #[cfg(test)]
     fn spawn_run<F>(
         &self,
         prompt: String,
@@ -501,10 +751,26 @@ impl AgentManager {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        self.spawn_run_bound(prompt, name, None, run)
+    }
+
+    fn spawn_run_bound<F>(
+        &self,
+        prompt: String,
+        name: Option<String>,
+        binding: Option<AgentBinding>,
+        run: impl FnOnce(AgentStart) -> F,
+    ) -> Result<u64, String>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         // Admission and join registration are atomic with respect to shutdown.
         let mut state = self.state.lock().unwrap();
         let start = Self::reserve_locked(&mut state, prompt, name)?;
         let id = start.id;
+        let entry = state.entries.get_mut(&id).unwrap();
+        entry.settings = binding.as_ref().map(|binding| binding.settings.clone());
+        entry.binding = binding;
         let completion = tokio::spawn(run(start))
             .map(|result| result.map_err(Arc::new))
             .boxed()
@@ -544,6 +810,8 @@ impl AgentManager {
         state.entries.insert(
             id,
             AgentEntry {
+                settings: None,
+                binding: None,
                 id,
                 name: name.unwrap_or_else(|| default_name(&prompt)),
                 prompt,
@@ -689,6 +957,7 @@ impl AgentManager {
         self.snapshot_all()
             .into_iter()
             .map(|agent| PersistedAgent {
+                settings: agent.settings,
                 id: agent.id,
                 name: agent.name,
                 prompt: agent.prompt,
@@ -718,6 +987,8 @@ impl AgentManager {
             state.entries.insert(
                 agent.id,
                 AgentEntry {
+                    settings: agent.settings.clone(),
+                    binding: None,
                     id: agent.id,
                     name: agent.name.clone(),
                     prompt: agent.prompt.clone(),
@@ -839,6 +1110,19 @@ impl AgentManager {
                 failure.get_or_insert_with(|| format!("error: sub-agent task failed: {error}"));
             }
         }
+        let tasks: Vec<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .filter_map(|entry| entry.binding.as_ref().map(|binding| binding.tasks.clone()))
+            .collect();
+        for tasks in tasks {
+            if let Err(error) = tasks.shutdown(Duration::from_secs(5)).await {
+                failure.get_or_insert(error);
+            }
+        }
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -898,13 +1182,46 @@ pub(crate) struct AgentRuntime {
 }
 
 impl AgentRuntime {
+    pub(crate) fn default_settings(&self) -> AgentSettings {
+        AgentSettings {
+            model: self.model_str.clone(),
+            thinking: self.thinking_level,
+            workspace: self.security.snapshot().workspace_path(),
+            tools: None,
+            filesystem: crate::security::FilesystemScope::default(),
+        }
+    }
+
+    fn bind(&self, mut settings: AgentSettings) -> Result<AgentBinding, String> {
+        let workspace = if settings.workspace.is_absolute() {
+            settings.workspace.clone()
+        } else {
+            self.security
+                .snapshot()
+                .workspace_path()
+                .join(&settings.workspace)
+        };
+        let security = crate::security::SecurityManager::child_view(
+            self.security.clone(),
+            workspace,
+            settings.filesystem.clone(),
+        )?;
+        settings.workspace = security.workspace_path();
+        Ok(AgentBinding {
+            tasks: crate::tasks::TaskManager::default(),
+            settings,
+            parent_filter: self.tool_filter.clone(),
+            parent_security: self.security.clone(),
+            security: Arc::new(crate::security::SecurityHandle::new(Arc::new(security))),
+        })
+    }
     pub(crate) fn with_overrides(
         &self,
         model: Option<&str>,
         thinking: Option<&str>,
     ) -> Result<Self, String> {
         let mut runtime = self.clone();
-        if let Some(model) = model {
+        if let Some(model) = model.filter(|model| *model != self.model_str) {
             let (client, model_name) = self
                 .provider_manager
                 .resolve(model)
@@ -934,6 +1251,12 @@ impl AgentRuntime {
     ) -> TurnRunner {
         use crate::runner::assembly::{AgentSpec, resolve_memory_model};
         use crate::tools::provider::LocalToolProvider;
+        if let Ok(settings) = manager.settings(id) {
+            conversation.lock().unwrap().add_input_message(input_message(
+                format!("[Runtime note, not written by the user]\nThis child's effective working directory is {}. Resolve all relative tool paths against this effective root, not against any process-wide environment directory. Background tasks are private to this child and stopped when its turn ends. Capabilities remain intersected with the parent.", settings.workspace.display()),
+                InputRole::Developer,
+            ));
+        }
         let memory_model = resolve_memory_model(
             &self.provider_manager,
             self.memory_config.enabled,
@@ -942,14 +1265,24 @@ impl AgentRuntime {
         );
         let diagnostics_state =
             Arc::new(Mutex::new(crate::diagnostics::DiagnosticsState::default()));
-        let local =
-            LocalToolProvider::new_scoped(self.todos.clone(), self.security.clone(), file_scope)
-                .with_diagnostics_state(diagnostics_state.clone())
-                .with_tasks(self.tasks.clone())
-                .with_checkpoint(self.checkpoint.clone())
-                .with_memory_enabled(self.memory_config.enabled)
-                .with_memory_context(Some(conversation))
-                .with_conversation_history(self.conversation_history.clone());
+        let security = manager
+            .child_security(id)
+            .unwrap_or_else(|| self.security.clone());
+        let parent_security = manager
+            .parent_security(id)
+            .unwrap_or_else(|| self.security.clone());
+        let local = LocalToolProvider::new_scoped(self.todos.clone(), security.clone(), file_scope)
+            .with_diagnostics_state(diagnostics_state.clone())
+            .with_tasks(
+                manager
+                    .child_tasks(id)
+                    .unwrap_or_else(|| self.tasks.clone()),
+            )
+            .with_checkpoint(self.checkpoint.clone())
+            .with_memory_enabled(self.memory_config.enabled)
+            .with_memory_context(Some(conversation))
+            .with_conversation_history(self.conversation_history.clone())
+            .with_subagent(manager.clone(), id, parent_security);
         let mut runner = AgentSpec {
             client: self.client.clone(),
             model_name: self.model_name.clone(),
@@ -967,18 +1300,22 @@ impl AgentRuntime {
             vision_enabled: self.vision_enabled,
             thinking_level: self.thinking_level,
             memory_model,
-            hooks: crate::runner::hooks::standard_hooks(diagnostics_state),
+            hooks: crate::runner::hooks::standard_hooks_with_security(diagnostics_state, security),
             stream_retrying: Arc::new(AtomicBool::new(false)),
             max_steps: Some(DEFAULT_MAX_STEPS),
         }
         .build();
+        let filter = manager
+            .current_tool_filter(id)
+            .unwrap_or_else(|| self.tool_filter.clone());
         runner.team_inbox = Some((manager, Some(id)));
-        runner.set_tool_filter(self.tool_filter.clone());
+        runner.set_tool_filter(filter);
         runner
     }
 }
 
 struct SubagentSurface {
+    manager: AgentManager,
     id: u64,
     generation: u64,
     tx: mpsc::UnboundedSender<Event>,
@@ -1008,26 +1345,22 @@ impl AgentSurface for SubagentSurface {
         &self,
         call: &FunctionToolCall,
         reason: &str,
-        position: (usize, usize),
+        _position: (usize, usize),
     ) -> ReviewDecision {
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        let _ = self.tx.send(Event::App(AppEvent::ReviewRequest {
-            call: call.clone(),
-            reason: format!("Sub-agent #{}: {reason}", self.id),
-            position,
-            reply: ReplyTx(reply_tx),
-            operation_id: crate::cancel::OperationId::UNTAGGED,
-            agent_id: Some(self.id),
-            agent_generation: Some(self.generation),
-        }));
-        match self.cancel.wait_or(reply_rx).await {
-            Some(Ok(decision)) => decision,
-            None => ReviewDecision::Deny {
+        if self.cancel.is_cancelled() {
+            return ReviewDecision::Deny {
                 output: crate::runner::classify::subagent_review_cancelled_output(call),
-            },
-            Some(Err(_)) => crate::runner::surface::interrupted_review(
+            };
+        }
+        let message = format!(
+            "Sub-agent #{} cannot run {}: {reason}. Children cannot request user approval directly. Review the blocker and perform any required privileged operation in the parent; text replies do not authorize execution.",
+            self.id, call.name
+        );
+        let _ = self.manager.send(Some(self.id), None, message.clone());
+        ReviewDecision::Deny {
+            output: crate::tools::make_tool_output_for_call(
                 call,
-                crate::tool_outcome::CallInterruption::ApplicationClosed,
+                Err(format!("Not run: {message}")),
             ),
         }
     }
@@ -1848,6 +2181,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         let surface = SubagentSurface {
+            manager: AgentManager::default(),
             id: 7,
             generation: 1,
             tx: sender,
@@ -1861,15 +2195,12 @@ mod tests {
             "name": "command", "arguments": "{}"
         }))
         .unwrap();
-        let review = surface.review(&call, "classifier review reason", (1, 1));
-        tokio::pin!(review);
-        assert!(futures::poll!(&mut review).is_pending());
-        let request = receiver.try_recv().unwrap();
-        assert!(matches!(
-            request,
-            Event::App(AppEvent::ReviewRequest { .. })
-        ));
         cancel.cancel();
+        let review = surface.review(&call, "classifier review reason", (1, 1));
+        assert!(
+            receiver.try_recv().is_err(),
+            "children never prompt the user"
+        );
         let ReviewDecision::Deny { output } = review.await else {
             panic!("cancelled approval must not run")
         };
@@ -1935,6 +2266,249 @@ mod tests {
         assert!(manager.snapshot_all().is_empty());
         assert!(manager.state.lock().unwrap().closing);
         assert_eq!(runtime.model_str, "openai/memory-model");
+    }
+
+    struct DefaultChildWorkspace(std::path::PathBuf);
+
+    impl DefaultChildWorkspace {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("programmer-default-child-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+
+        fn runtime(&self, sandbox: bool) -> AgentRuntime {
+            let mut runtime = memory_runtime(false);
+            let mut configuration = crate::security::SecurityConfig::default();
+            configuration.sandbox.enabled = sandbox;
+            let security =
+                crate::security::SecurityManager::new(configuration, self.0.clone()).unwrap();
+            runtime.security = Arc::new(crate::security::SecurityHandle::new(Arc::new(security)));
+            runtime
+        }
+    }
+
+    impl Drop for DefaultChildWorkspace {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    async fn default_child_call(
+        runner: &TurnRunner,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<String, String> {
+        use crate::tools::provider::ToolCtx;
+        let questions = crate::tools::ask_user::QuestionHandler::default();
+        let cancel = CancellationToken::new();
+        let context = ToolCtx {
+            questions: &questions,
+            cancel: &cancel,
+            operation_id: crate::cancel::OperationId::UNTAGGED,
+        };
+        let call = FunctionToolCall {
+            arguments: arguments.to_string(),
+            call_id: format!("default-child-{name}"),
+            namespace: None,
+            name: name.into(),
+            id: None,
+            status: None,
+        };
+        match runner.tools.call(&call, &context).await? {
+            async_openai::types::responses::FunctionCallOutput::Text(text) => Ok(text),
+            _ => panic!("expected text output"),
+        }
+    }
+
+    #[tokio::test]
+    async fn default_child_preserves_workspace_files_and_isolates_read_scope() {
+        let workspace = DefaultChildWorkspace::new();
+        let runtime = workspace.runtime(false);
+        let child = runtime.with_overrides(None, None).unwrap();
+        assert!(Arc::ptr_eq(&runtime.security, &child.security));
+        let runner = child.build_runner(
+            401,
+            Arc::new(Mutex::new(Conversation::new())),
+            AgentManager::default(),
+            1,
+        );
+        let path = workspace.0.join("existing.txt");
+        std::fs::write(&path, "original").unwrap();
+        runtime.security.snapshot().record_read(&path, b"original");
+        let write = serde_json::json!({"path": "existing.txt", "content": "changed"});
+        let error = default_child_call(&runner, "write_file", write.clone())
+            .await
+            .unwrap_err();
+        assert!(error.contains("has not been read"), "{error}");
+        assert_eq!(
+            default_child_call(
+                &runner,
+                "read_file",
+                serde_json::json!({"path": "./existing.txt"})
+            )
+            .await
+            .unwrap(),
+            "original"
+        );
+        default_child_call(&runner, "write_file", write)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed");
+        default_child_call(
+            &runner,
+            "write_file",
+            serde_json::json!({"path": "nested/new.txt", "content": "new"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace.0.join("nested/new.txt")).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            default_child_call(&runner, "read_file", serde_json::json!({"path": path}))
+                .await
+                .unwrap(),
+            "changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_child_grep_and_unsandboxed_task_preserve_current_workspace() {
+        // The ordinary runtime workspace equals process cwd. Do not encode the
+        // legacy mismatch when a security workspace is injected elsewhere.
+        let runtime = memory_runtime(false);
+        let runner = runtime.with_overrides(None, None).unwrap().build_runner(
+            402,
+            Arc::new(Mutex::new(Conversation::new())),
+            AgentManager::default(),
+            1,
+        );
+        let current = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(runtime.security.snapshot().workspace_path(), current);
+        let default = default_child_call(
+            &runner,
+            "grep",
+            serde_json::json!({"pattern": "^name", "include": "Cargo.toml"}),
+        )
+        .await
+        .unwrap();
+        let explicit = default_child_call(
+            &runner,
+            "grep",
+            serde_json::json!({"pattern": "^name", "include": "Cargo.toml", "path": current}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(default, explicit);
+        let command = if cfg!(windows) { "cd" } else { "pwd -P" };
+        default_child_call(
+            &runner,
+            "task",
+            serde_json::json!({"action": "create", "command": command}),
+        )
+        .await
+        .unwrap();
+        let id = runtime.tasks.snapshot_all()[0].id;
+        runtime.tasks.wait_until_finished(id).await.unwrap();
+        let output = default_child_call(
+            &runner,
+            "task",
+            serde_json::json!({"action": "output", "id": id}),
+        )
+        .await
+        .unwrap();
+        assert!(output.contains(current.to_str().unwrap()), "{output}");
+        runtime
+            .tasks
+            .shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn default_child_inherits_tools_filter_and_sandbox_command_configuration() {
+        let workspace = DefaultChildWorkspace::new();
+        let mut runtime = workspace.runtime(true);
+        let child = runtime.with_overrides(None, None).unwrap();
+        let runner = child.build_runner(
+            403,
+            Arc::new(Mutex::new(Conversation::new())),
+            AgentManager::default(),
+            1,
+        );
+        let names: Vec<_> = runner
+            .available_tools()
+            .into_iter()
+            .filter_map(|tool| match tool {
+                async_openai::types::responses::Tool::Function(function) => Some(function.name),
+                _ => None,
+            })
+            .collect();
+        for name in [
+            "read_file",
+            "write_file",
+            "edit_file",
+            "grep",
+            "task",
+            "command",
+            "team",
+        ] {
+            assert!(
+                names.iter().any(|candidate| candidate == name),
+                "missing {name}"
+            );
+        }
+        for name in ["agent", "peer_session", "memory"] {
+            assert!(
+                !names.iter().any(|candidate| candidate == name),
+                "unexpected {name}"
+            );
+        }
+        let security = child.security.snapshot();
+        let invocation = security
+            .sandbox_invocation("echo child", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(invocation.cwd, workspace.0);
+        let (shell, flag) = crate::tools::shell();
+        assert_eq!(
+            invocation.args,
+            ["--sandbox-worker", "--", shell, flag, "echo child"]
+        );
+        let mut command = tokio::process::Command::new(&invocation.program);
+        crate::security::sandbox::configure_tokio_command(&mut command, invocation);
+        assert_eq!(
+            command.as_std().get_current_dir(),
+            Some(workspace.0.as_path())
+        );
+        assert!(
+            command.as_std().get_envs().any(|(name, value)| name
+                == crate::security::sandbox::POLICY_ENV
+                && value.is_some())
+        );
+        runtime.tool_filter = crate::runner::ToolFilter {
+            allowed: vec!["read_*".into(), "team".into()],
+            disallowed: vec!["read_image".into()],
+        };
+        let filtered = runtime.with_overrides(None, None).unwrap().build_runner(
+            404,
+            Arc::new(Mutex::new(Conversation::new())),
+            AgentManager::default(),
+            1,
+        );
+        assert_eq!(filtered.tool_filter, runtime.tool_filter);
+        let names: Vec<_> = filtered
+            .available_tools()
+            .into_iter()
+            .filter_map(|tool| match tool {
+                async_openai::types::responses::Tool::Function(function) => Some(function.name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["read_file", "team"]);
     }
 
     #[test]
@@ -2170,6 +2744,7 @@ mod tests {
     fn the_sub_agent_surface_forwards_phases_tagged_with_its_own_id() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let surface = SubagentSurface {
+            manager: AgentManager::default(),
             id: 7,
             generation: 3,
             tx,
@@ -2223,10 +2798,526 @@ mod tests {
         assert!(manager.reserve("four".into(), None).is_ok());
     }
 
+    fn configured_entry(runtime: &AgentRuntime, settings: AgentSettings) -> (AgentManager, u64) {
+        let manager = AgentManager::default();
+        let start = manager.reserve("configured task".into(), None).unwrap();
+        let binding = runtime.bind(settings).unwrap();
+        {
+            let mut state = manager.state.lock().unwrap();
+            let entry = state.entries.get_mut(&start.id).unwrap();
+            entry.settings = Some(binding.settings.clone());
+            entry.binding = Some(binding);
+        }
+        (manager, start.id)
+    }
+
+    #[tokio::test]
+    async fn real_continue_switches_tool_workspace_without_changing_system_until_compaction() {
+        use async_openai::types::responses::{InputItem, InputParam, Item};
+        let system = |conversation: &Conversation| {
+            let InputParam::Items(items) = conversation.to_input_param("model", None, None, None)
+            else {
+                panic!("items")
+            };
+            let InputItem::Item(Item::Message(ApiMessageItem::Input(message))) = &items[0] else {
+                panic!("system")
+            };
+            let InputContent::InputText(text) = &message.content[0] else {
+                panic!("text")
+            };
+            text.text.clone()
+        };
+        let workspace = DefaultChildWorkspace::new();
+        let next = workspace.0.join("next");
+        std::fs::create_dir(&next).unwrap();
+        std::fs::write(workspace.0.join("value.txt"), "old").unwrap();
+        std::fs::write(next.join("value.txt"), "new").unwrap();
+        let runtime = workspace.runtime(false);
+        let (manager, id) = configured_entry(&runtime, runtime.default_settings());
+        let conversation = manager.conversation(id).unwrap();
+        conversation
+            .lock()
+            .unwrap()
+            .initialize_workspace(workspace.0.clone());
+        let before = system(&conversation.lock().unwrap());
+        manager.finish(
+            id,
+            Ok(crate::runner::TurnResult {
+                steps: 0,
+                tool_calls: 0,
+                final_text: "done".into(),
+                usage: (0, 0, 0),
+            }),
+        );
+        crate::tools::agent::run(&serde_json::json!({"action":"continue", "id":id, "prompt":"continued unique task", "workspace": next, "tools":["read_file", "command", "task"]}).to_string(), &manager, &runtime).await.unwrap();
+        assert_eq!(system(&conversation.lock().unwrap()), before);
+        let runner = runtime.build_runner(999, conversation.clone(), manager.clone(), id);
+        assert_eq!(
+            default_child_call(
+                &runner,
+                "read_file",
+                serde_json::json!({"path":"value.txt"})
+            )
+            .await
+            .unwrap(),
+            "new"
+        );
+        manager.wait(id, Duration::from_secs(5)).await.unwrap();
+        default_child_call(
+            &runner,
+            "task",
+            serde_json::json!({"action":"create", "command":"pwd"}),
+        )
+        .await
+        .unwrap();
+        let tasks = manager.child_tasks(id).unwrap();
+        let task_id = tasks.snapshot_all()[0].id;
+        tasks.wait_until_finished(task_id).await.unwrap();
+        let task_output = default_child_call(
+            &runner,
+            "task",
+            serde_json::json!({"action":"output", "id":task_id}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            task_output.contains(&next.to_string_lossy().to_string()),
+            "{task_output}"
+        );
+        let output = default_child_call(&runner, "command", serde_json::json!({"command":"pwd"}))
+            .await
+            .unwrap();
+        assert!(
+            output.contains(&next.to_string_lossy().to_string()),
+            "{output}"
+        );
+        {
+            let mut conversation = conversation.lock().unwrap();
+            assert_eq!(system(&conversation), before);
+            let items = format!("{:?}", conversation.items().collect::<Vec<_>>());
+            assert!(
+                items.find("is outdated until").unwrap()
+                    < items.find("continued unique task").unwrap()
+            );
+            assert!(items.contains(&format!("effective workspace is now {}", next.display())));
+            assert!(items.contains("All relative tool paths resolve against this new workspace"));
+            conversation.apply_compaction("summary".into());
+            assert_eq!(
+                system(&conversation),
+                before.replace(
+                    &workspace.0.to_string_lossy().to_string(),
+                    &next.to_string_lossy()
+                )
+            );
+        }
+        manager.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn narrowed_scope_requires_explicit_mcp_tools() {
+        let runtime = memory_runtime(false);
+        let mut settings = runtime.default_settings();
+        settings.filesystem.write = Some(Vec::new());
+        let (manager, id) = configured_entry(&runtime, settings);
+        assert!(
+            !manager
+                .current_tool_filter(id)
+                .unwrap()
+                .permits("mcp__server__read")
+        );
+        manager
+            .configure(id, Some(vec!["mcp__server__*".into()]), None)
+            .unwrap();
+        let filter = manager.current_tool_filter(id).unwrap();
+        assert!(filter.permits("mcp__server__read"));
+        assert!(!filter.permits("mcp__other__read"));
+        manager.configure(id, Some(vec!["*".into()]), None).unwrap();
+        assert!(
+            manager
+                .current_tool_filter(id)
+                .unwrap()
+                .permits("mcp__other__read")
+        );
+    }
+
+    #[tokio::test]
+    async fn running_tasks_allow_proven_widening_but_reject_tightening_atomically() {
+        let workspace = DefaultChildWorkspace::new();
+        std::fs::create_dir(workspace.0.join("sub")).unwrap();
+        let runtime = workspace.runtime(false);
+        let mut settings = runtime.default_settings();
+        settings.tools = Some(vec!["read_file".into()]);
+        settings.filesystem = crate::security::FilesystemScope {
+            read: Some(vec!["sub".into()]),
+            write: Some(vec!["sub".into()]),
+        };
+        let (manager, id) = configured_entry(&runtime, settings);
+        let tasks = manager.child_tasks(id).unwrap();
+        let task = tasks.spawn("sleep 30", None, None).unwrap();
+        manager
+            .configure(
+                id,
+                Some(vec!["*".into()]),
+                Some(crate::security::FilesystemScope {
+                    read: Some(vec![".".into()]),
+                    write: Some(vec![".".into()]),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            tasks.snapshot(task).unwrap().status,
+            crate::tasks::TaskStatus::Running
+        );
+        let before = serde_json::to_value(manager.settings(id).unwrap()).unwrap();
+        let error = manager
+            .configure(
+                id,
+                Some(vec![]),
+                Some(crate::security::FilesystemScope {
+                    read: Some(vec![]),
+                    write: Some(vec![]),
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            error.contains(&task.to_string()) && error.contains("kill"),
+            "{error}"
+        );
+        assert_eq!(
+            serde_json::to_value(manager.settings(id).unwrap()).unwrap(),
+            before
+        );
+        tasks.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_children_cannot_observe_parent_tasks_and_shutdown_joins_private_tasks() {
+        let runtime = memory_runtime(false);
+        let parent_id = runtime
+            .tasks
+            .spawn("sleep 30", None, Some("parent-only"))
+            .unwrap();
+        let (manager, id) = configured_entry(&runtime, runtime.default_settings());
+        let tasks = manager.child_tasks(id).unwrap();
+        assert!(tasks.snapshot(parent_id).is_none());
+        let child_id = tasks.spawn("sleep 30", None, Some("child-only")).unwrap();
+        let before = serde_json::to_value(manager.settings(id).unwrap()).unwrap();
+        assert!(
+            manager
+                .configure(
+                    id,
+                    Some(Vec::new()),
+                    Some(crate::security::FilesystemScope {
+                        read: Some(vec![]),
+                        write: Some(vec![])
+                    })
+                )
+                .unwrap_err()
+                .contains("running task ids")
+        );
+        assert_eq!(
+            serde_json::to_value(manager.settings(id).unwrap()).unwrap(),
+            before
+        );
+        manager.shutdown().await.unwrap();
+        assert_ne!(
+            tasks.snapshot(child_id).unwrap().status,
+            crate::tasks::TaskStatus::Running
+        );
+        assert_eq!(
+            runtime.tasks.snapshot(parent_id).unwrap().status,
+            crate::tasks::TaskStatus::Running
+        );
+        runtime
+            .tasks
+            .shutdown(Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_request_requires_parent_grant_and_child_reconfiguration() {
+        use crate::security::AccessKind;
+        let workspace = DefaultChildWorkspace::new();
+        let outside = DefaultChildWorkspace::new();
+        let runtime = workspace.runtime(false);
+        let mut settings = runtime.default_settings();
+        settings.filesystem.write = Some(Vec::new());
+        let (manager, id) = configured_entry(&runtime, settings);
+        let child = manager.child_security(id).unwrap();
+        let parent = manager.parent_security(id).unwrap();
+        let target = outside.0.join("allowed.txt");
+        let scope = crate::security::FilesystemScope {
+            read: None,
+            write: Some(vec![target.to_string_lossy().into_owned()]),
+        };
+        let request = serde_json::json!({"kind":"filesystem", "operation":"write", "path":target, "reason":"complete delegated work"}).to_string();
+        let run_request = || {
+            let manager = manager.clone();
+            let child = child.clone();
+            let parent = parent.clone();
+            let request = request.clone();
+            tokio::spawn(async move {
+                crate::tools::request_permission::run_for_subagent(
+                    &request, &manager, id, &child, &parent,
+                )
+                .await
+                .unwrap()
+            })
+        };
+        // Text from the parent is not an approval or a scope update.
+        let pending = run_request();
+        await_status(&manager, id, AgentStatus::WaitingForParent).await;
+        manager.reply(id, "approved, go ahead".into()).unwrap();
+        assert!(pending.await.unwrap().contains("Permission not granted"));
+        assert!(
+            child
+                .snapshot()
+                .authorize_path(AccessKind::Write, &target)
+                .is_err()
+        );
+        // A denial also leaves both boundaries untouched.
+        let pending = run_request();
+        await_status(&manager, id, AgentStatus::WaitingForParent).await;
+        manager.reply(id, "denied".into()).unwrap();
+        assert!(pending.await.unwrap().contains("Permission not granted"));
+        // Parent lacks the capability: updating the child must fail atomically.
+        let pending = run_request();
+        await_status(&manager, id, AgentStatus::WaitingForParent).await;
+        assert!(manager.configure(id, None, Some(scope.clone())).is_err());
+        parent
+            .snapshot()
+            .grant_path(AccessKind::Read, &outside.0, true)
+            .unwrap();
+        parent
+            .snapshot()
+            .grant_path(AccessKind::Write, &outside.0, true)
+            .unwrap();
+        assert!(
+            child
+                .snapshot()
+                .authorize_path(AccessKind::Write, &target)
+                .is_err()
+        );
+        manager.configure(id, None, Some(scope)).unwrap();
+        manager
+            .reply(
+                id,
+                "parent permission acquired and child scope updated".into(),
+            )
+            .unwrap();
+        assert!(pending.await.unwrap().contains("Permission granted"));
+        child
+            .snapshot()
+            .authorize_path(AccessKind::Write, &target)
+            .unwrap();
+    }
+
+    #[test]
+    fn child_settings_persist_and_empty_tools_never_broaden_parent() {
+        let mut runtime = memory_runtime(false);
+        runtime.tool_filter = crate::runner::ToolFilter {
+            allowed: vec!["read_*".into()],
+            disallowed: vec!["read_image".into()],
+        };
+        let mut settings = runtime.default_settings();
+        settings.tools = Some(vec!["*".into()]);
+        let (manager, id) = configured_entry(&runtime, settings);
+        let filter = manager.current_tool_filter(id).unwrap();
+        assert!(filter.permits("read_file"));
+        assert!(!filter.permits("read_image"));
+        assert!(!filter.permits("write_file"));
+        manager.configure(id, Some(Vec::new()), None).unwrap();
+        assert!(
+            !manager
+                .current_tool_filter(id)
+                .unwrap()
+                .permits("read_file")
+        );
+        let serialized = serde_json::to_string(&manager.persist_all()).unwrap();
+        let saved: Vec<PersistedAgent> = serde_json::from_str(&serialized).unwrap();
+        let restored = AgentManager::default();
+        restored.restore(&saved);
+        let settings = restored.settings(id).unwrap();
+        assert_eq!(settings.tools, Some(Vec::new()));
+        assert_eq!(settings.model, runtime.model_str);
+        assert_eq!(settings.thinking, runtime.thinking_level);
+        assert!(restored.current_tool_filter(id).is_none());
+    }
+
+    #[test]
+    fn configure_failure_is_atomic_and_terminal_children_reject_it() {
+        let runtime = memory_runtime(false);
+        let (manager, id) = configured_entry(&runtime, runtime.default_settings());
+        let before = serde_json::to_value(manager.settings(id).unwrap()).unwrap();
+        let invalid = crate::security::FilesystemScope {
+            read: Some(vec![String::new()]),
+            write: None,
+        };
+        assert!(
+            manager
+                .configure(id, Some(Vec::new()), Some(invalid))
+                .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(manager.settings(id).unwrap()).unwrap(),
+            before
+        );
+        assert!(
+            manager
+                .current_tool_filter(id)
+                .unwrap()
+                .permits("read_file")
+        );
+        manager.finish(
+            id,
+            Ok(crate::runner::TurnResult {
+                steps: 1,
+                tool_calls: 0,
+                final_text: "done".into(),
+                usage: (0, 0, 0),
+            }),
+        );
+        assert!(manager.configure(id, Some(Vec::new()), None).is_err());
+    }
+
+    #[test]
+    fn narrowed_unsandboxed_child_requires_literal_process_tool_opt_in() {
+        let workspace = DefaultChildWorkspace::new();
+        let runtime = workspace.runtime(false);
+        let mut settings = runtime.default_settings();
+        settings.filesystem.write = Some(Vec::new());
+        settings.tools = Some(vec!["*".into()]);
+        let (manager, id) = configured_entry(&runtime, settings);
+        let filter = manager.current_tool_filter(id).unwrap();
+        assert!(!filter.permits("command"));
+        assert!(!filter.permits("task"));
+        manager
+            .configure(id, Some(vec!["command".into()]), None)
+            .unwrap();
+        let filter = manager.current_tool_filter(id).unwrap();
+        assert!(filter.permits("command"));
+        assert!(!filter.permits("task"));
+    }
+
+    #[tokio::test]
+    async fn omitted_continuation_fields_retain_every_setting() {
+        let (runtime, mut requests, server) = mock_runtime(vec![mock_text("done")]).await;
+        let manager = AgentManager::default();
+        let mut settings = runtime.default_settings();
+        settings.thinking = crate::thinking::ThinkingLevel::High;
+        settings.tools = Some(Vec::new());
+        settings.filesystem.write = Some(Vec::new());
+        let runtime = runtime.with_overrides(None, Some("high")).unwrap();
+        let id = manager
+            .spawn_configured(
+                "first".into(),
+                None,
+                runtime.clone(),
+                runtime.events.clone(),
+                settings,
+            )
+            .unwrap();
+        await_status(&manager, id, AgentStatus::Completed).await;
+        requests.recv().await.unwrap();
+        let before = serde_json::to_value(manager.settings(id).unwrap()).unwrap();
+        let arguments = serde_json::json!({"action":"continue", "id":id, "prompt":"next"});
+        crate::tools::agent::run(&arguments.to_string(), &manager, &runtime)
+            .await
+            .unwrap();
+        await_status(&manager, id, AgentStatus::Completed).await;
+        let request = requests.recv().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(manager.settings(id).unwrap()).unwrap(),
+            before
+        );
+        assert_eq!(request["reasoning"]["effort"], "high");
+        assert!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["name"] == "team")
+        );
+        manager.shutdown().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn child_classifier_review_notifies_parent_without_prompting_user() {
+        let manager = AgentManager::default();
+        let start = manager.reserve("review".into(), None).unwrap();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let surface = SubagentSurface {
+            manager: manager.clone(),
+            id: start.id,
+            generation: manager.generation(),
+            tx: sender,
+            skill_prompt: None,
+            approval_label: "normal".into(),
+            cancel: CancellationToken::new(),
+        };
+        let call = serde_json::from_value(serde_json::json!({
+            "type":"function_call", "call_id":"blocked", "name":"command", "arguments":"{}"
+        }))
+        .unwrap();
+        assert!(matches!(
+            surface.review(&call, "requires approval", (1, 1)).await,
+            ReviewDecision::Deny { .. }
+        ));
+        assert!(receiver.try_recv().is_err());
+        let messages = manager.drain_inbox(None);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("text replies do not authorize"));
+    }
+
+    #[tokio::test]
+    async fn tool_continuation_keeps_settings_and_invalid_updates_do_not_mutate_conversation() {
+        let runtime = memory_runtime(false);
+        let mut settings = runtime.default_settings();
+        settings.thinking = crate::thinking::ThinkingLevel::High;
+        settings.tools = Some(Vec::new());
+        let (manager, id) = configured_entry(&runtime, settings);
+        manager.finish(
+            id,
+            Ok(crate::runner::TurnResult {
+                steps: 1,
+                tool_calls: 0,
+                final_text: "done".into(),
+                usage: (0, 0, 0),
+            }),
+        );
+        let conversation = manager.conversation(id).unwrap();
+        let before = format!(
+            "{:?}",
+            conversation.lock().unwrap().items().collect::<Vec<_>>()
+        );
+        let arguments = serde_json::json!({"action":"continue", "id":id, "prompt":"next", "workspace":"/nonexistent-programmer-child-directory"});
+        assert!(
+            crate::tools::agent::run(&arguments.to_string(), &manager, &runtime)
+                .await
+                .is_err()
+        );
+        assert_eq!(manager.snapshot(id).unwrap().status, AgentStatus::Completed);
+        assert_eq!(
+            manager.settings(id).unwrap().thinking,
+            crate::thinking::ThinkingLevel::High
+        );
+        assert_eq!(manager.settings(id).unwrap().tools, Some(Vec::new()));
+        assert_eq!(
+            format!(
+                "{:?}",
+                conversation.lock().unwrap().items().collect::<Vec<_>>()
+            ),
+            before
+        );
+    }
+
     #[test]
     fn restored_running_agent_is_not_resumed() {
         let manager = AgentManager::default();
         manager.restore(&[PersistedAgent {
+            settings: None,
             id: 1,
             name: "review".into(),
             prompt: "review".into(),

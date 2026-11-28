@@ -34,7 +34,20 @@ use std::sync::{Arc, Mutex};
 
 /// Hooks shared by the TUI and headless agent surfaces.
 pub(crate) fn standard_hooks(state: Arc<Mutex<DiagnosticsState>>) -> Vec<Arc<dyn TurnHook>> {
-    vec![Arc::new(DiagnosticsHook { state })]
+    vec![Arc::new(DiagnosticsHook {
+        state,
+        security: None,
+    })]
+}
+
+pub(crate) fn standard_hooks_with_security(
+    state: Arc<Mutex<DiagnosticsState>>,
+    security: Arc<crate::security::SecurityHandle>,
+) -> Vec<Arc<dyn TurnHook>> {
+    vec![Arc::new(DiagnosticsHook {
+        state,
+        security: Some(security),
+    })]
 }
 
 /// A summary of the tool batch a hook is reacting to.
@@ -104,6 +117,7 @@ pub(crate) trait TurnHook: Send + Sync {
 /// and it survives across the per-turn runners).
 pub(crate) struct DiagnosticsHook {
     pub state: Arc<Mutex<DiagnosticsState>>,
+    pub security: Option<Arc<crate::security::SecurityHandle>>,
 }
 
 #[async_trait::async_trait]
@@ -116,18 +130,28 @@ impl TurnHook for DiagnosticsHook {
         if !ctx.batch.edited {
             return None;
         }
-        if !std::path::Path::new(crate::diagnostics::PROFILE_PATH).exists() {
-            return Some("Diagnostics not run: no diagnostics profile is configured. The file write succeeded, but build/test success has not been verified.".into());
-        }
+        let security = self.security.as_ref().map(|security| security.snapshot());
+        let cwd = match &security {
+            Some(security) => security.workspace_path().to_path_buf(),
+            None => match std::env::current_dir() {
+                Ok(cwd) => cwd,
+                Err(error) => return Some(format!("Diagnostics not run: {error}")),
+            },
+        };
         ctx.surface
             .on_event(RunnerEvent::Phase(RunnerPhase::Checking));
-        let cwd =
-            std::env::current_dir().unwrap_or_else(|_| std::path::Path::new(".").to_path_buf());
         // No state lock held across this await — see the run_turn comment.
         let generation = self.state.lock().unwrap().begin_update();
         let snapshot = ctx
             .cancel
-            .wait_or(crate::diagnostics::collect(&cwd, ctx.cancel))
+            .wait_or(async {
+                match security.as_deref() {
+                    Some(security) => {
+                        crate::diagnostics::collect_with_security(&cwd, ctx.cancel, security).await
+                    }
+                    None => crate::diagnostics::collect(&cwd, ctx.cancel).await,
+                }
+            })
             .await
             .flatten();
         Some(finish_diagnostics(

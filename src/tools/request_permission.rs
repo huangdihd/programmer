@@ -105,6 +105,77 @@ pub async fn run(
     }
 }
 
+/// A child asks its parent, never the user. A reply is only text: authorization
+/// is rechecked after the wait against the live parent and child policies.
+pub(crate) async fn run_for_subagent(
+    arguments: &str,
+    manager: &crate::agents::AgentManager,
+    id: u64,
+    security: &SecurityHandle,
+    parent: &SecurityHandle,
+) -> Result<String, String> {
+    let arguments: Args = serde_json::from_str(arguments)
+        .map_err(|error| format!("error: invalid arguments: {error}"))?;
+    let (request, target) = match arguments {
+        Args::Filesystem {
+            operation,
+            path,
+            reason,
+        } => {
+            if !matches!(operation, AccessKind::Read | AccessKind::Write) {
+                return Err(
+                    "error: filesystem permission supports only read or write access".into(),
+                );
+            }
+            let reason = required_reason(&reason)?;
+            if path.trim().is_empty() {
+                return Err("error: filesystem permission requires a non-empty path".into());
+            }
+            let path = security.snapshot().resolve_path(path.trim())?;
+            let parent_allowed = parent.snapshot().authorize_path(operation, &path).is_ok();
+            let request = format!(
+                "Sub-agent #{id} requests {} access to {}. Reason: {reason}. Parent currently has this permission: {parent_allowed}. If needed, obtain permission yourself, then use agent configure to update my filesystem scope and agent reply. A text reply alone grants nothing.",
+                operation.label(),
+                path.display()
+            );
+            (request, Ok((operation, path)))
+        }
+        Args::Sandbox { mode, reason } => {
+            let mode = SandboxMode::parse(&mode)
+                .ok_or_else(|| format!("error: unknown sandbox mode '{mode}'"))?;
+            let reason = required_reason(&reason)?;
+            let current = parent.sandbox_mode();
+            let allowed = current == mode || !current.can_request(mode);
+            (
+                format!(
+                    "Sub-agent #{id} requests sandbox mode {}. Reason: {reason}. Parent currently permits this mode: {allowed} (current: {}). Use your own request_permission if needed, then agent reply. This request cannot change security settings itself.",
+                    mode.label(),
+                    current.label()
+                ),
+                Err(mode),
+            )
+        }
+    };
+    let reply = manager.ask_parent(id, request).await?;
+    let (allowed, description) = match target {
+        Ok((operation, path)) => (
+            security.snapshot().authorize_path(operation, &path).is_ok(),
+            format!("{} access to {}", operation.label(), path.display()),
+        ),
+        Err(mode) => {
+            let current = security.sandbox_mode();
+            (
+                current == mode || !current.can_request(mode),
+                format!("sandbox mode {}", mode.label()),
+            )
+        }
+    };
+    Ok(format!(
+        "Parent reply (not user approval): {reply}\nPermission {}: {description}. Checked the current effective policy after the reply; reply text does not grant permissions.",
+        if allowed { "granted" } else { "not granted" }
+    ))
+}
+
 async fn request_sandbox(
     mode: &str,
     reason: &str,

@@ -161,6 +161,7 @@ mod tests {
     #[test]
     fn list_excludes_self_and_private_content() {
         let mut snapshot = AgentSnapshot {
+            settings: None,
             id: 1,
             name: "reviewer".into(),
             status: AgentStatus::Completed,
