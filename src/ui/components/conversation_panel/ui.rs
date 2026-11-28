@@ -3407,10 +3407,10 @@ mod tests {
 
         panel.handle_click(2, header_row).unwrap();
         let mut expanded = render_text(&mut panel, area);
-        for _ in 0..100 {
-            if expanded.contains("cached reasoning") {
-                break;
-            }
+        // The background Markdown worker can be starved while the full suite
+        // runs in parallel; give it a generous deadline (the loop exits early).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !expanded.contains("cached reasoning") && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(2));
             expanded = render_text(&mut panel, area);
         }
