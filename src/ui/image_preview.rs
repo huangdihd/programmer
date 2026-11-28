@@ -42,7 +42,8 @@ const MARKER_START: u32 = 0xE000;
 const MARKER_END: u32 = 0xF8FF;
 const MAX_CACHED_IMAGE_SOURCES: usize = 256;
 const MAX_CACHED_IMAGE_BYTES: usize = 256 * 1024 * 1024;
-const MAX_RENDERED_IMAGES: usize = 256;
+// Identity metadata stays stable until clear(); markers provide the natural limit.
+// 64 MiB holds many native previews without tying capacity to font-pixel RGBA scratch space.
 const MAX_RENDERED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_LIMIT_MESSAGE: &str = "      [Image preview unavailable: cache limit reached]";
 const PREVIEW_UNAVAILABLE_MESSAGE: &str = "      [Image preview unavailable]";
@@ -76,7 +77,6 @@ impl std::fmt::Debug for ImagePreviewStore {
     }
 }
 
-#[derive(Default)]
 struct ImageRegistry {
     next_marker: u32,
     sources: HashMap<blake3::Hash, Arc<DynamicImage>>,
@@ -85,26 +85,141 @@ struct ImageRegistry {
     by_key: HashMap<(blake3::Hash, u16, u16), usize>,
     markers: HashMap<char, (usize, u16)>,
     images: Vec<StoredImage>,
+    encoded_lru: VecDeque<usize>,
+    rendered_budget: usize,
 }
 
 struct StoredImage {
     source: Arc<DynamicImage>,
-    protocol: RenderedImage,
+    protocol: Option<InlineEncoding>,
     size: Size,
     markers: Vec<char>,
 }
 
-fn rendered_image_bytes(size: Size) -> Option<usize> {
-    let font = picker().font_size();
-    let pixel_count = usize::from(size.width)
-        .checked_mul(usize::from(font.width.max(1)))?
-        .checked_mul(usize::from(size.height))?
-        .checked_mul(usize::from(font.height.max(1)))?;
-    // Native terminal protocols retain encoded strings derived from the target
-    // pixel grid. This intentionally over-reserves compared with RGBA/base64
-    // so protocol-specific framing and allocator overhead remain inside the
-    // aggregate budget.
-    pixel_count.checked_mul(64)
+impl Default for ImageRegistry {
+    fn default() -> Self {
+        Self {
+            next_marker: 0,
+            sources: HashMap::new(),
+            decoded_bytes: 0,
+            rendered_bytes: 0,
+            by_key: HashMap::new(),
+            markers: HashMap::new(),
+            images: Vec::new(),
+            encoded_lru: VecDeque::new(),
+            rendered_budget: MAX_RENDERED_IMAGE_BYTES,
+        }
+    }
+}
+
+struct InlineEncoding {
+    image: RenderedImage,
+    bytes: usize,
+    kitty: Option<(u32, bool)>,
+    placed: bool,
+}
+
+impl InlineEncoding {
+    fn new(source: &DynamicImage, size: Size, picker: &Picker) -> Option<Self> {
+        let mut kitty = None;
+        let image = if picker.protocol_type() == ProtocolType::Kitty {
+            // Own the ID: the dependency neither exposes it nor deletes uploads on drop.
+            let image_id = kitty_image_id();
+            let resized = Resize::Fit(None).resize(source, picker.font_size(), size, None);
+            let is_tmux = running_in_tmux();
+            kitty = Some((image_id, is_tmux));
+            RenderedImage::Native(SlicedProtocol::Kitty(
+                ratatui_image::protocol::kitty::Kitty::new(resized, size, image_id, is_tmux)
+                    .ok()?,
+            ))
+        } else {
+            RenderedImage::new(picker, source, size, Resize::Fit(None))?
+        };
+        let bytes = match &image {
+            // Actual retained cell allocation, independent of terminal font size.
+            RenderedImage::Halfblocks(image) => image.cells.capacity() * size_of::<HalfblockCell>(),
+            // iTerm2 stores PNG/base64 plus framing per row; count actual string allocations.
+            RenderedImage::Native(SlicedProtocol::Sliced(rows)) => rows
+                .iter()
+                .map(|row| match row {
+                    Protocol::ITerm2(image) => image.data.capacity(),
+                    _ => unreachable!("inline slices use iTerm2"),
+                })
+                .sum(),
+            // Sixel exposes its encoded string. Band references add no encoded payload.
+            RenderedImage::Native(SlicedProtocol::Sixel(image)) => {
+                image.borrow_owner().data.capacity()
+            }
+            // Kitty hides its string: RGBA base64 (4/3), reserving complete
+            // 4096-character chunks even for the last partial chunk. Allow 128
+            // bytes per chunk for IDs/framing/tmux passthrough.
+            RenderedImage::Native(SlicedProtocol::Kitty(_)) => {
+                let font = picker.font_size();
+                let raw = usize::from(size.width)
+                    * usize::from(size.height)
+                    * usize::from(font.width)
+                    * usize::from(font.height)
+                    * 4;
+                raw.div_ceil(3072) * (4096 + 128)
+            }
+            _ => unreachable!("inline encoding never uses viewer protocols"),
+        };
+        Some(Self {
+            image,
+            bytes,
+            kitty,
+            placed: false,
+        })
+    }
+}
+
+impl Drop for InlineEncoding {
+    fn drop(&mut self) {
+        if self.placed
+            && let Some((image_id, is_tmux)) = self.kitty
+        {
+            // Share the viewer's deferred cleanup so an active chunked upload is not interrupted.
+            kitty_terminal_state()
+                .lock()
+                .unwrap()
+                .cleanup
+                .push(kitty_delete_image(image_id, is_tmux));
+        }
+    }
+}
+
+impl ImageRegistry {
+    fn ensure_encoded(
+        &mut self,
+        image_id: usize,
+        protected: &HashSet<usize>,
+    ) -> Result<(), &'static str> {
+        if self.images[image_id].protocol.is_none() {
+            let stored = &self.images[image_id];
+            let encoding = InlineEncoding::new(&stored.source, stored.size, picker())
+                .ok_or(PREVIEW_UNAVAILABLE_MESSAGE)?;
+            if encoding.bytes > self.rendered_budget {
+                return Err(CACHE_LIMIT_MESSAGE);
+            }
+            while self.rendered_bytes > self.rendered_budget - encoding.bytes {
+                let Some(index) = self
+                    .encoded_lru
+                    .iter()
+                    .position(|id| !protected.contains(id))
+                else {
+                    return Err(CACHE_LIMIT_MESSAGE);
+                };
+                let victim = self.encoded_lru.remove(index).unwrap();
+                let removed = self.images[victim].protocol.take().unwrap();
+                self.rendered_bytes -= removed.bytes;
+            }
+            self.rendered_bytes += encoding.bytes;
+            self.images[image_id].protocol = Some(encoding);
+        }
+        self.encoded_lru.retain(|id| *id != image_id);
+        self.encoded_lru.push_back(image_id);
+        Ok(())
+    }
 }
 
 /// Encoded terminal image. Halfblocks use a local encoder so they can resize
@@ -1667,22 +1782,9 @@ impl ImagePreviewStore {
             *image_id
         } else {
             let marker_end = MARKER_START + registry.next_marker + u32::from(size.height);
-            let Some(rendered_bytes) = rendered_image_bytes(size) else {
-                return preview_message(CACHE_LIMIT_MESSAGE);
-            };
-            if registry.images.len() >= MAX_RENDERED_IMAGES
-                || marker_end > MARKER_END + 1
-                || registry
-                    .rendered_bytes
-                    .checked_add(rendered_bytes)
-                    .is_none_or(|total| total > MAX_RENDERED_IMAGE_BYTES)
-            {
+            if marker_end > MARKER_END + 1 {
                 return preview_message(CACHE_LIMIT_MESSAGE);
             }
-            let Some(protocol) = RenderedImage::new(picker(), &source, size, Resize::Fit(None))
-            else {
-                return preview_message(PREVIEW_UNAVAILABLE_MESSAGE);
-            };
             let image_id = registry.images.len();
             let markers = (0..size.height)
                 .map(|row| {
@@ -1694,14 +1796,15 @@ impl ImagePreviewStore {
                 })
                 .collect();
             registry.next_marker += u32::from(size.height);
-            registry.rendered_bytes += rendered_bytes;
             registry.images.push(StoredImage {
                 source,
-                protocol,
+                protocol: None,
                 size,
                 markers,
             });
             registry.by_key.insert(key, image_id);
+            // Admission failure must not poison cached paragraphs: retain markers and retry when visible.
+            let _ = registry.ensure_encoded(image_id, &HashSet::new());
             image_id
         };
         let markers = &registry.images[image_id].markers;
@@ -1724,7 +1827,7 @@ impl ImagePreviewStore {
         area: Rect,
         buf: &mut Buffer,
     ) -> Vec<ImagePlacement> {
-        let registry = self.registry.lock().unwrap();
+        let mut registry = self.registry.lock().unwrap();
         // Key by visible occurrence, not only by image id: identical image bytes
         // can appear more than once in the transcript.
         let mut placements: HashSet<(usize, u16, i32)> = HashSet::new();
@@ -1743,13 +1846,17 @@ impl ImagePreviewStore {
                 }
             }
         }
+        // Protect the entire visible set before rebuilding any image, including later placements.
+        let protected = placements.iter().map(|(id, _, _)| *id).collect();
+        let mut placements = placements.into_iter().collect::<Vec<_>>();
+        placements.sort_unstable_by_key(|&(id, x, y)| (y, x, id));
         let mut hits = Vec::with_capacity(placements.len());
         for (image_id, x, origin_y) in placements {
-            let stored = &registry.images[image_id];
+            let result = registry.ensure_encoded(image_id, &protected);
+            let stored = &mut registry.images[image_id];
             let relative_top = origin_y - i32::from(area.y);
             let relative_top = relative_top.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
             let position = SignedPosition::from((x.saturating_sub(area.x) as i16, relative_top));
-            stored.protocol.render(area, position, buf);
 
             let full_top = origin_y;
             let visible_top = full_top.max(i32::from(area.y));
@@ -1757,6 +1864,21 @@ impl ImagePreviewStore {
                 (full_top + i32::from(stored.size.height)).min(i32::from(area.bottom()));
             let visible_right = x.saturating_add(stored.size.width).min(area.right());
             if visible_top < visible_bottom && x < visible_right {
+                if let Err(message) = result {
+                    let fallback = Rect::new(
+                        x,
+                        visible_top as u16,
+                        visible_right - x,
+                        (visible_bottom - visible_top) as u16,
+                    );
+                    Clear.render(fallback, buf);
+                    // The indent is already represented by x.
+                    Paragraph::new(message.trim_start()).render(fallback, buf);
+                    continue;
+                }
+                let encoding = stored.protocol.as_mut().unwrap();
+                encoding.image.render(area, position, buf);
+                encoding.placed = true;
                 hits.push(ImagePlacement {
                     image_id,
                     area: Rect::new(
@@ -1845,6 +1967,195 @@ mod tests {
                 )),
             }),
         ])
+    }
+
+    #[test]
+    fn preview_identity_markers_viewer_and_placement_are_stable() {
+        let store = ImagePreviewStore::default();
+        let source = Arc::new(DynamicImage::new_rgb8(640, 360));
+        let key = blake3::hash(b"identity");
+        let lines = store.render_image_lines(key, source.clone(), 80);
+        assert_eq!(lines, store.render_image_lines(key, source.clone(), 80));
+        let smaller = store.render_image_lines(key, source.clone(), 30);
+        assert_ne!(lines, smaller);
+        {
+            let registry = store.registry.lock().unwrap();
+            assert_eq!(registry.images.len(), 2);
+            assert_eq!(registry.markers[&registry.images[0].markers[0]], (0, 0));
+            assert_eq!(registry.markers[&registry.images[1].markers[0]], (1, 0));
+        }
+        assert!(Arc::ptr_eq(&store.viewer(0).unwrap().source, &source));
+        assert!(Arc::ptr_eq(&store.viewer(1).unwrap().source, &source));
+        let other = Arc::new(DynamicImage::new_rgb8(20, 20));
+        store.render_image_lines(blake3::hash(b"other"), other.clone(), 80);
+        assert!(Arc::ptr_eq(&store.viewer(2).unwrap().source, &other));
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(lines).render(area, &mut buffer);
+        let placements = store.render_protocol_images(area, &mut buffer);
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].image_id, 0);
+        assert_eq!(placements[0].area, Rect::new(6, 0, 64, 18));
+        store.clear();
+        let registry = store.registry.lock().unwrap();
+        assert!(registry.images.is_empty());
+        assert!(registry.markers.is_empty());
+        assert!(registry.by_key.is_empty());
+        assert!(registry.sources.is_empty());
+        assert_eq!(registry.next_marker, 0);
+        assert_eq!(registry.rendered_bytes, 0);
+        assert_eq!(registry.decoded_bytes, 0);
+    }
+
+    fn assert_encoded_budget(store: &ImagePreviewStore) {
+        let registry = store.registry.lock().unwrap();
+        let total: usize = registry
+            .images
+            .iter()
+            .filter_map(|stored| stored.protocol.as_ref())
+            .map(|encoding| encoding.bytes)
+            .sum();
+        assert_eq!(registry.rendered_bytes, total);
+        assert!(total <= registry.rendered_budget);
+        assert_eq!(
+            registry.encoded_lru.len(),
+            registry
+                .images
+                .iter()
+                .filter(|stored| stored.protocol.is_some())
+                .count()
+        );
+    }
+
+    fn place_lines(store: &ImagePreviewStore, lines: Vec<Line<'static>>) -> Vec<ImagePlacement> {
+        let area = Rect::new(0, 0, 80, lines.len() as u16);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(lines).render(area, &mut buffer);
+        let placements = store.render_protocol_images(area, &mut buffer);
+        assert!(!buffer.content.iter().any(|cell| {
+            cell.symbol()
+                .chars()
+                .any(|character| (MARKER_START..=MARKER_END).contains(&(character as u32)))
+        }));
+        assert_encoded_budget(store);
+        placements
+    }
+
+    #[test]
+    fn encoded_lru_scrolls_past_budget_and_rebuilds_stable_identities() {
+        let store = ImagePreviewStore::default();
+        let source = Arc::new(DynamicImage::new_rgb8(640, 360));
+        // Two full previews exercise admission without 64 MiB of halfblocks,
+        // which would exhaust the marker space before reaching the byte budget.
+        store.registry.lock().unwrap().rendered_budget = 64 * 18 * size_of::<HalfblockCell>() * 2;
+        let first =
+            store.render_image_lines(blake3::hash(&0_usize.to_le_bytes()), source.clone(), 80);
+        for index in 0_usize..40 {
+            let lines =
+                store.render_image_lines(blake3::hash(&index.to_le_bytes()), source.clone(), 80);
+            assert_eq!(lines.len(), 18);
+            assert_encoded_budget(&store);
+            let placements = place_lines(&store, lines);
+            assert_eq!(placements.len(), 1);
+            assert_eq!(placements[0].image_id, index);
+            assert_eq!(placements[0].area, Rect::new(6, 0, 64, 18));
+        }
+        assert!(store.registry.lock().unwrap().images[0].protocol.is_none());
+        assert_eq!(
+            first,
+            store.render_image_lines(blake3::hash(&0_usize.to_le_bytes()), source.clone(), 80)
+        );
+        assert_eq!(place_lines(&store, first)[0].image_id, 0);
+        assert!(Arc::ptr_eq(&store.viewer(0).unwrap().source, &source));
+        assert!(store.registry.lock().unwrap().images[0].protocol.is_some());
+    }
+
+    #[test]
+    fn visible_set_is_protected_before_rebuilding_and_excess_has_no_placement() {
+        let store = ImagePreviewStore::default();
+        let source = Arc::new(DynamicImage::new_rgb8(640, 360));
+        store.registry.lock().unwrap().rendered_budget = 64 * 18 * size_of::<HalfblockCell>() * 2;
+        let lines = (0_usize..3)
+            .map(|index| {
+                store.render_image_lines(blake3::hash(&index.to_le_bytes()), source.clone(), 80)
+            })
+            .collect::<Vec<_>>();
+        // 0 was evicted; 1 is oldest but is visible later in this same frame.
+        let mut visible = lines[0].clone();
+        visible.extend(lines[1].clone());
+        let placements = place_lines(&store, visible.clone());
+        assert_eq!(
+            placements
+                .iter()
+                .map(|placement| placement.image_id)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        {
+            let registry = store.registry.lock().unwrap();
+            assert!(registry.images[0].protocol.is_some());
+            assert!(registry.images[1].protocol.is_some());
+            assert!(registry.images[2].protocol.is_none());
+        }
+        visible.extend(lines[2].clone());
+        let area = Rect::new(0, 0, 80, 54);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(visible).render(area, &mut buffer);
+        let placements = store.render_protocol_images(area, &mut buffer);
+        assert_eq!(placements.len(), 2);
+        let fallback = (6..70)
+            .map(|x| buffer[(x, 36)].symbol())
+            .collect::<String>();
+        assert!(fallback.starts_with(CACHE_LIMIT_MESSAGE.trim_start()));
+        assert_encoded_budget(&store);
+    }
+
+    #[test]
+    fn placement_not_paragraph_lookup_refreshes_lru() {
+        let store = ImagePreviewStore::default();
+        let source = Arc::new(DynamicImage::new_rgb8(640, 360));
+        store.registry.lock().unwrap().rendered_budget = 64 * 18 * size_of::<HalfblockCell>() * 2;
+        let first = store.render_image_lines(blake3::hash(b"first"), source.clone(), 80);
+        store.render_image_lines(blake3::hash(b"second"), source.clone(), 80);
+        place_lines(&store, first);
+        store.render_image_lines(blake3::hash(b"second"), source.clone(), 80);
+        store.render_image_lines(blake3::hash(b"third"), source, 80);
+        assert_encoded_budget(&store);
+        let registry = store.registry.lock().unwrap();
+        assert!(registry.images[0].protocol.is_some());
+        assert!(registry.images[1].protocol.is_none());
+        assert!(registry.images[2].protocol.is_some());
+    }
+
+    #[test]
+    fn identities_can_exceed_the_old_256_limit() {
+        let store = ImagePreviewStore::default();
+        let source = Arc::new(DynamicImage::new_rgb8(1, 1));
+        for index in 0_usize..300 {
+            let lines =
+                store.render_image_lines(blake3::hash(&index.to_le_bytes()), source.clone(), 80);
+            assert_eq!(place_lines(&store, lines)[0].image_id, index);
+        }
+        assert_eq!(store.registry.lock().unwrap().images.len(), 300);
+    }
+
+    #[test]
+    fn inline_kitty_drop_cleans_only_uploaded_owned_ids() {
+        let _guard = isolated_kitty_terminal_state();
+        let source = DynamicImage::new_rgb8(10, 20);
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        let unplaced = InlineEncoding::new(&source, Size::new(1, 1), &picker).unwrap();
+        drop(unplaced);
+        assert!(kitty_terminal_state().lock().unwrap().cleanup.is_empty());
+        let mut placed = InlineEncoding::new(&source, Size::new(1, 1), &picker).unwrap();
+        let (image_id, is_tmux) = placed.kitty.unwrap();
+        let other = InlineEncoding::new(&source, Size::new(1, 1), &picker).unwrap();
+        assert_ne!(other.kitty.unwrap().0, image_id);
+        placed.placed = true;
+        drop(placed);
+        let state = kitty_terminal_state().lock().unwrap();
+        assert_eq!(state.cleanup, vec![kitty_delete_image(image_id, is_tmux)]);
     }
 
     #[test]
@@ -1974,37 +2285,12 @@ mod tests {
     }
 
     #[test]
-    fn rendered_image_and_marker_limits_report_an_explicit_placeholder() {
+    fn marker_limit_reports_an_explicit_placeholder() {
         let source = Arc::new(DynamicImage::ImageRgb8(ImageBuffer::from_pixel(
             1,
             1,
             Rgb([0, 0, 0]),
         )));
-        let render_limited = ImagePreviewStore::default();
-        for index in 0..MAX_RENDERED_IMAGES {
-            let lines = render_limited.render_image_lines(
-                blake3::hash(&index.to_le_bytes()),
-                source.clone(),
-                80,
-            );
-            assert_ne!(lines[0].spans[0].content, CACHE_LIMIT_MESSAGE);
-        }
-        let lines = render_limited.render_image_lines(
-            blake3::hash(&MAX_RENDERED_IMAGES.to_le_bytes()),
-            source.clone(),
-            80,
-        );
-        assert_eq!(lines[0].spans[0].content, CACHE_LIMIT_MESSAGE);
-
-        let byte_limited = ImagePreviewStore::default();
-        byte_limited.registry.lock().unwrap().rendered_bytes = MAX_RENDERED_IMAGE_BYTES;
-        let lines = byte_limited.render_image_lines(
-            blake3::hash(b"rendered-byte-limit"),
-            source.clone(),
-            80,
-        );
-        assert_eq!(lines[0].spans[0].content, CACHE_LIMIT_MESSAGE);
-
         let marker_limited = ImagePreviewStore::default();
         marker_limited.registry.lock().unwrap().next_marker = MARKER_END - MARKER_START + 1;
         let lines = marker_limited.render_image_lines(blake3::hash(b"marker-limit"), source, 80);
