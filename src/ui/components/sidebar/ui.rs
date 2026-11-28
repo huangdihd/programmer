@@ -293,7 +293,12 @@ impl Sidebar {
                 let running = data
                     .agents
                     .iter()
-                    .filter(|agent| agent.status == AgentStatus::Running)
+                    .filter(|agent| {
+                        matches!(
+                            agent.status,
+                            AgentStatus::Running | AgentStatus::WaitingForParent
+                        )
+                    })
                     .count();
                 format!("Agents ({running} running, {} total)", data.agents.len())
             }

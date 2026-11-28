@@ -39,10 +39,27 @@ const HANDSHAKE_TIMEOUT_SECS: u64 = 30;
 const TOOL_CALL_TIMEOUT_SECS: u64 = 120;
 
 /// Dropping a transport future ends the local wait, not necessarily remote work.
+/// Only `tools/call` can have side effects worth warning about; handshake and
+/// listing timeouts just mean the server did not answer.
 fn call_timeout_message(method: &str, timeout_secs: u64) -> String {
+    if method != "tools/call" {
+        return format!("MCP call to '{method}' timed out after {timeout_secs}s.");
+    }
     format!(
         "MCP call to '{method}' timed out after {timeout_secs}s. Only the local wait stopped; remote execution may still be running or may have completed. Remote cancellation was not confirmed. Verify the remote state before retrying."
     )
+}
+
+#[cfg(test)]
+#[test]
+fn only_tool_call_timeouts_warn_about_remote_execution() {
+    assert_eq!(
+        call_timeout_message("initialize", 30),
+        "MCP call to 'initialize' timed out after 30s."
+    );
+    assert!(
+        call_timeout_message("tools/call", 120).contains("remote execution may still be running")
+    );
 }
 
 fn server_cancelled_message() -> String {
