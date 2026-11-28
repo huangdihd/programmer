@@ -165,6 +165,10 @@ pub(crate) async fn run_with_security_scope(
 
 // Validate the entire batch on an in-memory buffer before the caller writes anything.
 fn apply_edits(contents: &str, path: &str, edits: &[Edit]) -> Result<String, String> {
+    // Match on LF-normalized text, but give a consistently CRLF file its line
+    // endings back instead of silently rewriting the whole file to LF. Files
+    // with mixed endings keep the previous (LF) normalization.
+    let crlf = contents.contains("\r\n") && !contents.replace("\r\n", "").contains('\n');
     let mut updated = contents.replace("\r\n", "\n");
     for (index, edit) in edits.iter().enumerate() {
         updated = apply_edit(&updated, path, edit).map_err(|error| {
@@ -174,6 +178,9 @@ fn apply_edits(contents: &str, path: &str, edits: &[Edit]) -> Result<String, Str
                 error
             }
         })?;
+    }
+    if crlf {
+        updated = updated.replace("\r\n", "\n").replace('\n', "\r\n");
     }
     Ok(updated)
 }
@@ -277,7 +284,16 @@ mod tests {
                 json!({"old_string":"a\r\n", "new_string":"c\n"})
             )
             .unwrap(),
+            "c\r\nb\r\n"
+        );
+        // Mixed endings keep the LF normalization; LF files stay LF.
+        assert_eq!(
+            apply("a\r\nb\n", json!({"old_string":"a", "new_string":"c"})).unwrap(),
             "c\nb\n"
+        );
+        assert_eq!(
+            apply("a\nb\n", json!({"old_string":"a", "new_string":"c\r\nd"})).unwrap(),
+            "c\r\nd\nb\n"
         );
         assert!(
             apply("a a", json!({"old_string":"a", "new_string":"b"}))
@@ -412,12 +428,18 @@ mod tests {
         run_with_security_scope(&arguments.to_string(), &security, 7)
             .await
             .unwrap();
-        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "c\nc\n");
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "c\r\nc\r\n"
+        );
         let follow_up = json!({"path":path,"old_string":"c", "new_string":"d", "replace_all":true});
         run_with_security_scope(&follow_up.to_string(), &security, 7)
             .await
             .unwrap();
-        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "d\nd\n");
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "d\r\nd\r\n"
+        );
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
