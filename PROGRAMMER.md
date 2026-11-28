@@ -27,6 +27,12 @@
 - Foreground `command` futures must finish their own process-tree cleanup on cancellation (including suspendable headless execution); do not race them with a dropping outer cancellation future. Background tasks and child agents survive parent-turn Esc.
 - TUI cancellation metadata is appended as a persisted, explicitly runtime-authored `Meta` only after `TurnFinished`, after tool outputs and before queued user input. Restoring the original draft does not append this note or start another request.
 
+## Model-visible runtime feedback
+
+- `Conversation` sends `Meta` with runtime authorship and its label, except `/init` instructions explicitly attributed to the user's command; existing runtime prefixes are not duplicated. Compaction retains archived items for `conversation_history` but tells the model to re-read files before editing.
+- Successful edit batches report replacement counts; failed in-memory batches leave the file unchanged. Post-edit diagnostics always report their outcome for an edited batch, including unavailable, cancelled, or superseded checks, and attach to the last successful edit rather than a failed call.
+- Rewind, restored workers, peer delegation status, and stopped headless runs use persisted runtime notes. Peer status notes contain status and identifiers, never the peer's free-form body.
+
 ## Overview
 
 **programmer** is a terminal-based AI coding agent TUI written in Rust. It

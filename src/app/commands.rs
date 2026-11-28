@@ -628,11 +628,21 @@ fn format_task_updates(events: &[crate::tasks::TaskLifecycleEvent]) -> String {
             new = event.new_status.label(),
             name = event.name,
             command = event.command,
-            exit = event
-                .exit_code
-                .map_or_else(|| "unknown".to_string(), |code| code.to_string()),
+            exit = event.exit_code.map_or_else(
+                || "unavailable (no numeric exit status recorded)".to_string(),
+                |code| code.to_string()
+            ),
             elapsed = event.elapsed.as_secs_f64(),
         );
+        if let Some(reason) = &event.termination_reason {
+            let _ = writeln!(text, "Reason: {reason}");
+        }
+        if event.stdout_tail.is_empty()
+            && event.stderr_tail.is_empty()
+            && event.transcript_tail.is_empty()
+        {
+            let _ = writeln!(text, "No output captured.");
+        }
         if event.origin == TaskOrigin::BangCommand && !event.transcript_tail.is_empty() {
             let _ = writeln!(
                 text,
@@ -2727,6 +2737,7 @@ pub(crate) mod tests {
             name: "build".to_string(),
             command: "cargo build".to_string(),
             exit_code: Some(101),
+            termination_reason: None,
             elapsed: Duration::from_millis(1250),
             stdout_tail: "building".to_string(),
             stderr_tail: "compiler error".to_string(),

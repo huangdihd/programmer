@@ -144,7 +144,9 @@ pub(crate) async fn run(
         "cancel" => {
             let id = require_id(args.id, "cancel")?;
             manager.cancel(id)?;
-            Ok(format!("cancellation requested for sub-agent {id}"))
+            Ok(format!(
+                "Cancellation requested for sub-agent {id}; it stops asynchronously. Files it already changed are NOT rolled back, and you will not get a completion notification. Check with action=result id={id}."
+            ))
         }
         other => Err(format!(
             "error: unknown action '{other}' — use spawn, list, result, wait, or cancel"
@@ -171,9 +173,17 @@ fn render_full(snapshot: &AgentSnapshot) -> String {
     text.push_str(&format!("\nTask: {}", snapshot.prompt));
     if let Some(result) = &snapshot.result {
         text.push_str("\n--- result ---\n");
-        text.push_str(result);
+        if result.is_empty() {
+            text.push_str("(no final answer text was produced)");
+        } else {
+            text.push_str(result);
+        }
     } else {
-        text.push_str("\n(no result yet)");
+        text.push_str(if snapshot.status == AgentStatus::Running {
+            "\n(no result yet; sub-agent is still running)"
+        } else {
+            "\n(no final result was recorded)"
+        });
     }
     text
 }

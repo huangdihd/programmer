@@ -66,28 +66,36 @@ pub(crate) async fn run_with_security_scope(
 ) -> Result<String, String> {
     let args: Args = match serde_json::from_str(arguments) {
         Ok(args) => args,
-        Err(error) => return Err(format!("error: invalid arguments: {error}")),
+        Err(error) => {
+            return Err(format!(
+                "error: invalid arguments: {error}. No file contents were written."
+            ));
+        }
     };
 
-    let path = security.authorize_path(crate::security::policy::AccessKind::Write, &args.path)?;
+    let path = security
+        .authorize_path(crate::security::policy::AccessKind::Write, &args.path)
+        .map_err(|error| format!("{error}. No file contents were written."))?;
     let current = match tokio::fs::read(&path).await {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(format!(
-                "error: could not inspect {}: {error}",
+                "error: could not inspect {}: {error}. No file contents were written.",
                 path.display()
             ));
         }
     };
-    security.validate_write_scoped(scope, &path, current.as_deref())?;
+    security
+        .validate_write_scoped(scope, &path, current.as_deref())
+        .map_err(|error| format!("{error}. No file contents were written."))?;
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && let Err(error) = tokio::fs::create_dir_all(parent).await
     {
         return Err(format!(
-            "error: could not create {}: {error}",
+            "error: could not create {}: {error}. No file contents were written; some parent directories may have been created.",
             parent.display()
         ));
     }
@@ -96,13 +104,13 @@ pub(crate) async fn run_with_security_scope(
         Ok(()) => {
             security.record_read_scoped(scope, &path, args.content.as_bytes());
             Ok(format!(
-                "wrote {} bytes to {}",
+                "wrote {} bytes to {} successfully. This confirms the file write only, not build or test success.",
                 args.content.len(),
                 args.path
             ))
         }
         Err(error) => Err(format!(
-            "error: could not write {}: {error}",
+            "error: could not write {}: {error}. The write was attempted; file contents may be partially changed and parent directories may have been created. Read the file before retrying.",
             path.display()
         )),
     }
@@ -111,6 +119,32 @@ pub(crate) async fn run_with_security_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn write_results_distinguish_validation_and_success() {
+        let root =
+            std::env::temp_dir().join(format!("programmer-write-result-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let security =
+            crate::security::SecurityManager::new(Default::default(), root.clone()).unwrap();
+        assert!(
+            run_with_security("{}", &security)
+                .await
+                .unwrap_err()
+                .contains("No file contents were written")
+        );
+        let path = root.join("nested/file.txt");
+        let result = run_with_security(
+            &json!({"path":path,"content":"hello"}).to_string(),
+            &security,
+        )
+        .await
+        .unwrap();
+        assert!(result.contains("wrote 5 bytes"));
+        assert!(result.contains("not build or test success"));
+        assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "hello");
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
 
     #[tokio::test]
     async fn refuses_unread_and_stale_existing_files() {

@@ -117,7 +117,7 @@ impl TurnHook for DiagnosticsHook {
             return None;
         }
         if !std::path::Path::new(crate::diagnostics::PROFILE_PATH).exists() {
-            return None;
+            return Some("Diagnostics not run: no diagnostics profile is configured. The file write succeeded, but build/test success has not been verified.".into());
         }
         ctx.surface
             .on_event(RunnerEvent::Phase(RunnerPhase::Checking));
@@ -130,49 +130,156 @@ impl TurnHook for DiagnosticsHook {
             .wait_or(crate::diagnostics::collect(&cwd, ctx.cancel))
             .await
             .flatten();
-        if ctx.cancel.is_cancelled() {
-            self.state.lock().unwrap().publish(generation, None);
-            return None;
-        }
-        let Some(snapshot) = snapshot else {
-            self.state.lock().unwrap().publish(generation, None);
-            return None;
-        };
+        Some(finish_diagnostics(
+            &mut self.state.lock().unwrap(),
+            generation,
+            snapshot.as_ref(),
+            ctx.cancel.is_cancelled(),
+        ))
+    }
+}
 
-        let mut parts: Vec<String> = Vec::new();
-        let mut st = self.state.lock().unwrap();
-        if !st.is_current(generation) {
-            return None;
-        }
-        match &st.baseline {
-            Some(old) if snapshot.errors.is_empty() => {
-                if let Some(summary) =
-                    crate::diagnostics::diff(old, &snapshot.diagnostics).summary()
-                {
-                    parts.push(summary);
-                }
+fn finish_diagnostics(
+    state: &mut DiagnosticsState,
+    generation: u64,
+    snapshot: Option<&crate::diagnostics::Snapshot>,
+    cancelled: bool,
+) -> String {
+    if cancelled {
+        state.publish(generation, None);
+        return "Diagnostics cancelled: checks did not complete; the file write remains applied. Build/test success has not been verified.".into();
+    }
+    if !state.is_current(generation) {
+        return "Diagnostics result superseded by a newer update; this run was not published. The file write remains applied; this is not build/test verification.".into();
+    }
+    let Some(snapshot) = snapshot else {
+        state.publish(generation, None);
+        return "Diagnostics not run: the diagnostics profile became unavailable. The file write remains applied; build/test success has not been verified.".into();
+    };
+    let feedback = snapshot_feedback(state.baseline.as_deref(), snapshot);
+    state.publish(generation, Some(snapshot));
+    feedback
+}
+
+fn snapshot_feedback(
+    baseline: Option<&[crate::diagnostics::Diagnostic]>,
+    snapshot: &crate::diagnostics::Snapshot,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match baseline {
+        Some(old) if snapshot.errors.is_empty() => {
+            if let Some(summary) = crate::diagnostics::diff(old, &snapshot.diagnostics).summary() {
+                parts.push(summary);
             }
-            _ => {
-                if snapshot.errors.is_empty() && !snapshot.diagnostics.is_empty() {
-                    parts.push(format!(
-                        "Diagnostics baseline established: {} problem(s) currently \
+        }
+        _ => {
+            if snapshot.errors.is_empty() && !snapshot.diagnostics.is_empty() {
+                parts.push(format!(
+                    "Diagnostics baseline established: {} problem(s) currently \
                          in the project. Future edits will report changes relative \
                          to this.",
-                        snapshot.diagnostics.len()
-                    ));
-                }
+                    snapshot.diagnostics.len()
+                ));
             }
         }
-        for e in &snapshot.errors {
-            parts.push(format!("Diagnostics checker error: {e}"));
-        }
-        st.publish(generation, Some(&snapshot));
-        drop(st);
-
-        if parts.is_empty() {
-            None
+    }
+    for e in &snapshot.errors {
+        parts.push(format!("Diagnostics checker error: {e}"));
+    }
+    if !snapshot.errors.is_empty() {
+        parts.push("Diagnostics incomplete: checker failure prevents verification; the previous baseline was preserved.".into());
+    } else if parts.is_empty() {
+        parts.push(if snapshot.diagnostics.is_empty() {
+            "Diagnostics completed: no findings from the configured checkers.".into()
         } else {
-            Some(parts.join("\n\n"))
+            format!(
+                "Diagnostics completed: no changes; {} existing finding(s) remain.",
+                snapshot.diagnostics.len()
+            )
+        });
+    }
+    parts.push("The file write remains applied. Diagnostics cover only the configured checkers; they do not independently confirm build or test success.".into());
+    parts.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::{Diagnostic, Severity, Snapshot};
+
+    fn finding() -> Diagnostic {
+        Diagnostic {
+            file: "file.rs".into(),
+            line: 1,
+            col: None,
+            severity: Severity::Error,
+            code: None,
+            message: "broken".into(),
         }
+    }
+
+    #[test]
+    fn diagnostics_explain_clean_unchanged_baseline_delta_and_failure() {
+        let clean = Snapshot::default();
+        for baseline in [None, Some([].as_slice())] {
+            let text = snapshot_feedback(baseline, &clean);
+            assert!(text.contains("no findings"));
+            assert!(text.contains("do not independently confirm build or test success"));
+        }
+        let snapshot = Snapshot {
+            diagnostics: vec![finding()],
+            errors: vec![],
+        };
+        assert!(snapshot_feedback(None, &snapshot).contains("baseline established: 1"));
+        assert!(
+            snapshot_feedback(Some(&snapshot.diagnostics), &snapshot)
+                .contains("no changes; 1 existing")
+        );
+        assert!(snapshot_feedback(Some(&[]), &snapshot).contains("+1 new, -0 resolved"));
+        assert!(
+            snapshot_feedback(Some(&snapshot.diagnostics), &clean).contains("+0 new, -1 resolved")
+        );
+        let failed = Snapshot {
+            errors: vec!["checker unavailable".into()],
+            ..snapshot
+        };
+        let text = snapshot_feedback(Some(&[]), &failed);
+        assert!(text.contains("checker unavailable"));
+        assert!(text.contains("Diagnostics incomplete"));
+        assert!(!text.contains("resolved"));
+        assert!(!text.contains("no findings"));
+    }
+
+    #[test]
+    fn incomplete_and_superseded_diagnostics_preserve_baseline() {
+        let mut state = DiagnosticsState::default();
+        state.baseline = Some(vec![finding()]);
+        for (snapshot, cancelled, expected) in [
+            (None, false, "profile became unavailable"),
+            (Some(Snapshot::default()), true, "cancelled"),
+            (
+                Some(Snapshot {
+                    errors: vec!["failed".into()],
+                    ..Default::default()
+                }),
+                false,
+                "incomplete",
+            ),
+        ] {
+            let generation = state.begin_update();
+            let text = finish_diagnostics(&mut state, generation, snapshot.as_ref(), cancelled);
+            assert!(text.contains(expected), "{text}");
+            assert!(text.contains("file write remains applied"));
+            assert_eq!(state.baseline, Some(vec![finding()]));
+        }
+        let stale = state.begin_update();
+        let latest = state.begin_update();
+        assert!(
+            finish_diagnostics(&mut state, stale, Some(&Snapshot::default()), false)
+                .contains("superseded")
+        );
+        assert_eq!(state.baseline, Some(vec![finding()]));
+        finish_diagnostics(&mut state, latest, Some(&Snapshot::default()), false);
+        assert_eq!(state.baseline, Some(vec![]));
     }
 }

@@ -215,7 +215,7 @@ impl McpClient {
                 let mut c = self.cancelled_id.lock().unwrap();
                 if *c == Some(id) {
                     *c = None;
-                    return Err("MCP call cancelled by server".to_string());
+                    return Err(super::server_cancelled_message());
                 }
             }
 
@@ -388,7 +388,7 @@ impl McpClient {
     ) -> Result<serde_json::Value, String> {
         tokio::time::timeout(Duration::from_secs(timeout_secs), self.call(method, params))
             .await
-            .map_err(|_| format!("MCP call to '{method}' timed out after {timeout_secs}s"))?
+            .map_err(|_| super::call_timeout_message(method, timeout_secs))?
     }
 }
 
@@ -418,6 +418,43 @@ fn response_message(id: serde_json::Value, result: serde_json::Value) -> serde_j
 #[cfg(test)]
 mod tests {
     use super::{response_message, server_request};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_timeout_does_not_claim_remote_work_stopped() {
+        let client = super::McpClient::spawn(
+            "sh",
+            &[
+                "-c".into(),
+                "IFS= read -r request; IFS= read -r next".into(),
+            ],
+            &std::collections::HashMap::new(),
+            ".",
+        )
+        .unwrap();
+        let error = client
+            .call_with_timeout("tools/call", None, 0)
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"));
+        assert!(error.contains("remote execution may still be running"));
+        assert!(error.contains("cancellation was not confirmed"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_server_cancellation_reports_unknown_side_effects() {
+        let client = super::McpClient::spawn(
+            "sh", &["-c".into(), r#"IFS= read -r request; printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}'; IFS= read -r next"#.into()],
+            &std::collections::HashMap::new(), ".",
+        ).unwrap();
+        let error = client
+            .call_with_timeout("tools/call", None, 5)
+            .await
+            .unwrap_err();
+        assert!(error.contains("cancelled by server"));
+        assert!(error.contains("side effects are unknown"));
+    }
 
     #[test]
     fn recognizes_codegraph_string_id_server_request() {

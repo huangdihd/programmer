@@ -140,52 +140,70 @@ pub(crate) async fn run_with_security_scope(
     security: &crate::security::SecurityManager,
     scope: u64,
 ) -> Result<String, String> {
-    let (display_path, edits) = parse_arguments(arguments)?;
-    let path =
-        security.authorize_path(crate::security::policy::AccessKind::Write, &display_path)?;
+    let (display_path, edits) =
+        parse_arguments(arguments).map_err(|error| format!("{error}. No changes were written."))?;
+    let path = security
+        .authorize_path(crate::security::policy::AccessKind::Write, &display_path)
+        .map_err(|error| format!("{error}. No changes were written."))?;
     let bytes = match tokio::fs::read(&path).await {
         Ok(contents) => contents,
-        Err(error) => return Err(format!("error: could not read {display_path}: {error}")),
+        Err(error) => {
+            return Err(format!(
+                "error: could not read {display_path}: {error}. No changes were written."
+            ));
+        }
     };
-    security.validate_write_scoped(scope, &path, Some(&bytes))?;
-    let contents = String::from_utf8(bytes)
-        .map_err(|error| format!("error: could not read {}: {error}", path.display()))?;
-    let updated = apply_edits(&contents, &display_path, &edits)?;
+    security
+        .validate_write_scoped(scope, &path, Some(&bytes))
+        .map_err(|error| format!("{error}. No changes were written."))?;
+    let contents = String::from_utf8(bytes).map_err(|error| {
+        format!(
+            "error: could not read {}: {error}. No changes were written.",
+            path.display()
+        )
+    })?;
+    let (updated, replacements) = apply_edits(&contents, &display_path, &edits)?;
     match tokio::fs::write(&path, &updated).await {
         Ok(()) => {
             security.record_read_scoped(scope, &path, updated.as_bytes());
-            Ok(format!("edited {display_path}"))
+            Ok(format!(
+                "edited {display_path} ({replacements} replacement(s))"
+            ))
         }
         Err(error) => Err(format!(
-            "error: could not write {}: {error}",
+            "error: could not write {}: {error}. The write was attempted; file contents may be partially changed. Read the file before retrying.",
             path.display()
         )),
     }
 }
 
 // Validate the entire batch on an in-memory buffer before the caller writes anything.
-fn apply_edits(contents: &str, path: &str, edits: &[Edit]) -> Result<String, String> {
+fn apply_edits(contents: &str, path: &str, edits: &[Edit]) -> Result<(String, usize), String> {
     // Match on LF-normalized text, but give a consistently CRLF file its line
     // endings back instead of silently rewriting the whole file to LF. Files
     // with mixed endings keep the previous (LF) normalization.
     let crlf = contents.contains("\r\n") && !contents.replace("\r\n", "").contains('\n');
     let mut updated = contents.replace("\r\n", "\n");
+    let mut replacements = 0;
     for (index, edit) in edits.iter().enumerate() {
-        updated = apply_edit(&updated, path, edit).map_err(|error| {
-            if edits.len() > 1 {
-                format!("error: edit {} failed: {error}", index + 1)
-            } else {
-                error
-            }
+        let (next, count) = apply_edit(&updated, path, edit).map_err(|error| {
+            format!(
+                "error: edit {} of {} failed: {}. No edits were applied; the file is unchanged.",
+                index + 1,
+                edits.len(),
+                error.strip_prefix("error: ").unwrap_or(&error)
+            )
         })?;
+        updated = next;
+        replacements += count;
     }
     if crlf {
         updated = updated.replace("\r\n", "\n").replace('\n', "\r\n");
     }
-    Ok(updated)
+    Ok((updated, replacements))
 }
 
-fn apply_edit(contents: &str, path: &str, args: &Edit) -> Result<String, String> {
+fn apply_edit(contents: &str, path: &str, args: &Edit) -> Result<(String, usize), String> {
     // Normalize CRLF → LF so old_string matching works across platforms.
     let old_normalized = args.old_string.replace("\r\n", "\n");
     let region = if let Some(offset) = args.offset {
@@ -228,12 +246,15 @@ fn apply_edit(contents: &str, path: &str, args: &Edit) -> Result<String, String>
         return Err(if let Some(offset) = args.offset {
             let limit = args.limit.unwrap_or(1);
             format!(
-                "error: old_string not found in {} lines {offset}-{}",
+                "error: old_string not found in {} lines {offset}-{}. The file may have changed; re-read it before retrying",
                 path,
                 offset.saturating_add(limit.saturating_sub(1))
             )
         } else {
-            format!("error: old_string not found in {}", path)
+            format!(
+                "error: old_string not found in {}. The file may have changed; re-read it before retrying",
+                path
+            )
         });
     }
     if matches_count > 1 && !args.replace_all {
@@ -263,7 +284,7 @@ fn apply_edit(contents: &str, path: &str, args: &Edit) -> Result<String, String>
     } else {
         contents.replacen(&old_normalized, &args.new_string, count)
     };
-    Ok(updated)
+    Ok((updated, count))
 }
 
 #[cfg(test)]
@@ -273,7 +294,7 @@ mod tests {
     fn apply(contents: &str, mut arguments: serde_json::Value) -> Result<String, String> {
         arguments["path"] = json!("file.txt");
         let (path, edits) = parse_arguments(&arguments.to_string())?;
-        apply_edits(contents, &path, &edits)
+        apply_edits(contents, &path, &edits).map(|(updated, _)| updated)
     }
 
     #[test]
@@ -374,7 +395,7 @@ mod tests {
                 ]})
             )
             .unwrap_err()
-            .contains("edit 2 failed")
+            .contains("edit 2 of 2 failed")
         );
     }
 
@@ -422,12 +443,14 @@ mod tests {
         let error = run_with_security_scope(&arguments.to_string(), &security, 7)
             .await
             .unwrap_err();
-        assert!(error.contains("edit 2 failed"));
+        assert!(error.contains("edit 2 of 2 failed"));
+        assert!(error.contains("No edits were applied; the file is unchanged."));
         assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), original);
         arguments["edits"][1] = json!({"old_string":"b", "new_string":"c", "replace_all":true});
-        run_with_security_scope(&arguments.to_string(), &security, 7)
+        let result = run_with_security_scope(&arguments.to_string(), &security, 7)
             .await
             .unwrap();
+        assert!(result.contains("(4 replacement(s))"));
         assert_eq!(
             tokio::fs::read_to_string(&path).await.unwrap(),
             "c\r\nc\r\n"
@@ -440,6 +463,36 @@ mod tests {
             tokio::fs::read_to_string(&path).await.unwrap(),
             "d\r\nd\r\n"
         );
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_batch_preserves_bytes_for_each_validation_failure() {
+        let root =
+            std::env::temp_dir().join(format!("programmer-edit-atomic-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let path = root.join("file.txt");
+        let original = b"a\r\na\r\n";
+        tokio::fs::write(&path, original).await.unwrap();
+        let security =
+            crate::security::SecurityManager::new(Default::default(), root.clone()).unwrap();
+        crate::tools::read_file::run_with_security(&json!({"path":path}).to_string(), &security)
+            .await
+            .unwrap();
+        for failing_edit in [
+            json!({"old_string":"missing", "new_string":"c"}),
+            json!({"old_string":"b", "new_string":"c"}),
+            json!({"old_string":"b", "new_string":"c", "offset":99}),
+        ] {
+            let arguments = json!({"path":path, "edits":[
+                {"old_string":"a", "new_string":"b", "replace_all":true}, failing_edit
+            ]});
+            let error = run_with_security(&arguments.to_string(), &security)
+                .await
+                .unwrap_err();
+            assert!(error.contains("edit 2 of 2 failed"), "{error}");
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), original);
+        }
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 

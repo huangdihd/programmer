@@ -384,6 +384,17 @@ async fn execute(
     let mut result = run_with_timeout(operation, timeout, &cancel).await;
     if let Some(agent) = &agent {
         pending_output = agent.pending.lock().unwrap().clone();
+        let outcome = match &result {
+            Ok(outcome) => *outcome,
+            Err(error) => HeadlessOutcome::from_error(error),
+        };
+        if let Some(note) = interrupted_run_note(outcome) {
+            agent
+                .conversation
+                .lock()
+                .unwrap()
+                .add_meta("▸ System", note);
+        }
         if let Err(error) = agent.save_session() {
             eprintln!("cannot save session: {error}");
             result = Err(error);
@@ -472,6 +483,18 @@ pub(crate) async fn diagnostics(args: DiagnosticsArgs) -> color_eyre::Result<Hea
     } else {
         HeadlessOutcome::CheckFailed
     })
+}
+
+fn interrupted_run_note(outcome: HeadlessOutcome) -> Option<&'static str> {
+    match outcome {
+        HeadlessOutcome::Timeout => Some(
+            "[Runtime note, not written by the user] The previous headless run did not finish normally: its runtime timeout was reached. Tool calls may have partially executed; verify files and external effects before retrying.",
+        ),
+        HeadlessOutcome::Interrupted => Some(
+            "[Runtime note, not written by the user] The previous headless run did not finish normally: it was interrupted. Tool calls may have partially executed; verify files and external effects before retrying.",
+        ),
+        _ => None,
+    }
 }
 
 fn mode_label(mode: WorkMode) -> String {
@@ -577,6 +600,15 @@ impl HeadlessAgent {
             let mut conv = conversation.lock().unwrap();
             conv.restore_items(crate::session::SessionManager::into_items(saved.clone()));
             conv.last_request_input_tokens = saved.last_request_input_tokens;
+            // A suspended approval still owns its unresolved call and will resume it.
+            if saved.headless_pending.is_none() {
+                crate::tool_outcome::restore_unfinished_calls(&mut conv);
+            }
+            if let Some(note) =
+                crate::tool_outcome::restored_workers_note(&saved.tasks, &saved.agents)
+            {
+                conv.add_meta("▸ System", note);
+            }
         }
         let diagnostics_state = Arc::new(Mutex::new(DiagnosticsState::default()));
         let tasks = crate::tasks::TaskManager::default();
@@ -1505,6 +1537,33 @@ fn normalize_answer(pending: &crate::runner::Pending, answer: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn abnormal_run_notes_persist_the_known_reason_only() {
+        for (outcome, expected) in [
+            (super::HeadlessOutcome::Timeout, "timeout was reached"),
+            (super::HeadlessOutcome::Interrupted, "it was interrupted"),
+        ] {
+            let mut conversation = crate::conversation::Conversation::new();
+            conversation.add_meta("▸ System", super::interrupted_run_note(outcome).unwrap());
+            let restored = crate::tool_outcome::tests::persisted(&conversation);
+            let request =
+                serde_json::to_string(&restored.to_input_param("test/model", None, None, None))
+                    .unwrap();
+            assert!(request.contains(expected));
+            assert!(request.contains("may have partially executed"));
+            let note = super::interrupted_run_note(outcome).unwrap();
+            assert!(!note.contains("Esc"));
+            assert!(!note.contains("user cancelled"));
+        }
+        for outcome in [
+            super::HeadlessOutcome::Completed,
+            super::HeadlessOutcome::Error,
+            super::HeadlessOutcome::NeedsInput,
+        ] {
+            assert!(super::interrupted_run_note(outcome).is_none());
+        }
+    }
+
     #[test]
     fn pending_answers_are_validated_without_mutation() {
         let mut p =

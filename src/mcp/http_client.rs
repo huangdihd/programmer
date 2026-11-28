@@ -256,6 +256,11 @@ impl McpHttpClient {
         };
         // Notification (`method`, no `id`).
         if raw.get("method").is_some() && raw.get("id").is_none() {
+            if raw["method"] == "notifications/cancelled"
+                && raw["params"]["requestId"].as_u64() == Some(id)
+            {
+                return Err(super::server_cancelled_message());
+            }
             self.handle_notification(&raw);
             return Ok(None);
         }
@@ -414,6 +419,41 @@ impl SseParser {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn http_cancellation_matches_request_and_reports_uncertainty() {
+        let client =
+            super::McpHttpClient::new("http://127.0.0.1/mcp", &std::collections::HashMap::new())
+                .unwrap();
+        let notification =
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#;
+        assert!(
+            client
+                .dispatch_sse_message(notification, 8)
+                .unwrap()
+                .is_none()
+        );
+        let error = client.dispatch_sse_message(notification, 7).unwrap_err();
+        assert!(error.contains("cancelled by server"));
+        assert!(error.contains("side effects are unknown"));
+    }
+
+    #[tokio::test]
+    async fn http_timeout_reports_remote_execution_uncertainty() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = super::McpHttpClient::new(
+            &format!("http://{}/mcp", listener.local_addr().unwrap()),
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        let connection = crate::mcp::McpConn::Http(client);
+        let error = connection
+            .call_with_timeout("tools/call", None, 0)
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"));
+        assert!(error.contains("remote execution may still be running"));
+        assert!(error.contains("cancellation was not confirmed"));
+    }
     use super::*;
 
     #[test]

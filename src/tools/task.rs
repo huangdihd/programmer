@@ -365,7 +365,9 @@ async fn run_inner(
         "kill" => {
             let id = require_id(args.id, "kill")?;
             manager.kill_for_agent(id)?;
-            Ok(format!("kill signal sent to task {id}"))
+            Ok(format!(
+                "Kill signal sent to task {id}. It stops asynchronously and you will NOT be notified; confirm with action=output id={id}."
+            ))
         }
 
         "clear" => {
@@ -561,7 +563,7 @@ fn render_summary(snap: &TaskSnapshot) -> String {
     let exit = match (snap.status, snap.exit_code) {
         (TaskStatus::Running, _) => String::new(),
         (_, Some(code)) => format!(", exit {code}"),
-        (_, None) => String::new(),
+        (_, None) => ", exit code unavailable (no numeric exit status recorded)".to_string(),
     };
     format!(
         "[{id}] {status}{exit} ({secs}s): {command}",
@@ -575,8 +577,15 @@ fn render_summary(snap: &TaskSnapshot) -> String {
 /// Status header plus the trailing `tail` chars of output, for `output`/`wait`.
 fn render_full(snap: &TaskSnapshot, tail: usize) -> String {
     let mut text = render_summary(snap);
+    if let Some(reason) = &snap.termination_reason {
+        text.push_str(&format!("\nReason: {reason}"));
+    }
     if snap.output.is_empty() && snap.stderr.is_empty() {
-        text.push_str("\n(no output captured yet)");
+        text.push_str(if snap.status == TaskStatus::Running {
+            "\n(no output captured yet; task is still running)"
+        } else {
+            "\n(no output captured)"
+        });
         return text;
     }
 
@@ -612,6 +621,63 @@ fn render_full(snap: &TaskSnapshot, tail: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn kill_notification_characterization() {
+        let manager = tasks::TaskManager::default();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        manager.install_event_sink(sender);
+        for from_agent in [false, true] {
+            let created = run(&manager, r#"{"action":"create","command":"sleep 30"}"#)
+                .await
+                .unwrap();
+            let id = created
+                .split_whitespace()
+                .nth(3)
+                .unwrap()
+                .trim_end_matches(':')
+                .parse()
+                .unwrap();
+            if from_agent {
+                let receipt = run(&manager, &format!(r#"{{"action":"kill","id":{id}}}"#))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    receipt,
+                    format!(
+                        "Kill signal sent to task {id}. It stops asynchronously and you will NOT be notified; confirm with action=output id={id}."
+                    )
+                );
+            } else {
+                manager.kill(id).unwrap();
+            }
+            let event = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.new_status, TaskStatus::Killed);
+            assert_eq!(event.should_notify_agent(), !from_agent);
+            let expected_source = if from_agent {
+                "model through task.kill"
+            } else {
+                "user through the UI terminal panel or /terminal"
+            };
+            assert!(
+                event
+                    .termination_reason
+                    .as_deref()
+                    .unwrap()
+                    .contains(expected_source)
+            );
+            let snapshot = manager.snapshot(id).unwrap();
+            let rendered = render_full(&snapshot, 100);
+            assert!(rendered.contains(expected_source));
+            assert!(rendered.contains("(no output captured)"));
+            assert!(!rendered.contains("captured yet"));
+            assert!(manager.kill(id).is_err());
+        }
+        manager.shutdown(Duration::from_secs(10)).await.unwrap();
+    }
 
     #[test]
     fn process_mutations_are_gated_but_views_are_not() {

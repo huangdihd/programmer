@@ -193,6 +193,11 @@ pub(crate) enum ToolContent {
         #[allow(dead_code)]
         resource: serde_json::Value,
     },
+    #[serde(untagged)]
+    Other {
+        #[serde(rename = "type")]
+        content_type: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +253,11 @@ pub(crate) enum ResourceContent {
         mime_type: Option<String>,
         #[allow(dead_code)]
         blob: String,
+    },
+    #[serde(untagged)]
+    Other {
+        #[serde(rename = "type")]
+        content_type: String,
     },
 }
 
@@ -314,4 +324,41 @@ pub(crate) enum PromptContent {
         #[allow(dead_code)]
         resource: serde_json::Value,
     },
+    #[serde(untagged)]
+    Other {
+        #[serde(rename = "type")]
+        content_type: String,
+    },
+}
+
+impl ToolContent {
+    pub(crate) fn content_type(&self) -> &str {
+        match self {
+            Self::Text { .. } => "text",
+            Self::Image { .. } => "image",
+            Self::Resource { .. } => "resource",
+            Self::Other { content_type } => content_type,
+        }
+    }
+}
+
+impl PromptContent {
+    pub(crate) fn content_type(&self) -> &str {
+        match self {
+            Self::Text { .. } => "text",
+            Self::Image { .. } => "image",
+            Self::Resource { .. } => "resource",
+            Self::Other { content_type } => content_type,
+        }
+    }
+}
+
+impl ResourceContent {
+    pub(crate) fn content_type(&self) -> &str {
+        match self {
+            Self::Text { .. } => "text",
+            Self::Blob { .. } => "blob",
+            Self::Other { content_type } => content_type,
+        }
+    }
 }

@@ -251,15 +251,7 @@ async fn resources_read(mgr: &McpManager, server: &str, arguments: &str) -> Resu
     let args: ReadArgs =
         serde_json::from_str(arguments).map_err(|e| format!("error: invalid arguments: {e}"))?;
     match mgr.read_resource(server, &args.uri).await {
-        Ok(result) => Ok(result
-            .contents
-            .iter()
-            .map(|c| match c {
-                crate::mcp::types::ResourceContent::Text { text, .. } => text.clone(),
-                _ => "[non-text resource content]".to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n")),
+        Ok(result) => Ok(resource_result_text(&result)),
         Err(e) => Err(format!("error: MCP resource read failed: {e}")),
     }
 }
@@ -316,21 +308,7 @@ async fn prompts_get(mgr: &McpManager, server: &str, arguments: &str) -> Result<
     let args: PromptGetArgs =
         serde_json::from_str(arguments).map_err(|e| format!("error: invalid arguments: {e}"))?;
     match mgr.get_prompt(server, &args.name, args.arguments).await {
-        Ok(result) => {
-            let mut lines = Vec::new();
-            if let Some(desc) = &result.description {
-                lines.push(format!("description: {desc}"));
-            }
-            for msg in &result.messages {
-                let role = &msg.role;
-                let text = match &msg.content {
-                    crate::mcp::types::PromptContent::Text { text } => text.clone(),
-                    _ => "[non-text prompt content]".to_string(),
-                };
-                lines.push(format!("[{role}]\n{text}"));
-            }
-            Ok(lines.join("\n\n"))
-        }
+        Ok(result) => Ok(prompt_result_text(&result)),
         Err(e) => Err(format!("error: MCP prompt get failed: {e}")),
     }
 }
@@ -340,36 +318,72 @@ async fn call_tool(
     fqn: &str,
     arguments: &str,
 ) -> Result<FunctionCallOutput, String> {
-    match mgr
-        .call_tool(
-            fqn,
-            serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null),
-        )
-        .await
-    {
-        Ok(result) => tool_content_output(&result.content),
+    let arguments = serde_json::from_str(arguments).map_err(|error| {
+        format!("error: invalid MCP arguments: not valid JSON: {error}. Not executed: no request was sent to the MCP server.")
+    })?;
+    match mgr.call_tool(fqn, arguments).await {
+        Ok(result) => named_tool_result_output(fqn, result),
         Err(e) => Err(format!("error: MCP tool call failed: {e}")),
     }
 }
 
+fn named_tool_result_output(
+    fqn: &str,
+    result: crate::mcp::types::CallToolResult,
+) -> Result<FunctionCallOutput, String> {
+    if result.isError != Some(true) {
+        return tool_content_output(&result.content);
+    }
+    tool_result_output(result).map_err(|details| {
+        let identity = fqn
+            .strip_prefix("mcp__")
+            .unwrap_or(fqn)
+            .replacen("__", "/", 1);
+        format!("error: MCP tool {identity} reported an error: {details}")
+    })
+}
+
+/// An MCP tool error is a failed tool outcome, not a successful text response.
+fn tool_result_output(
+    result: crate::mcp::types::CallToolResult,
+) -> Result<FunctionCallOutput, String> {
+    if result.isError == Some(true) {
+        let details = summarized_text(
+            result.content.iter().map(|part| match part {
+                ToolContent::Text { text } => (Some(text.as_str()), part.content_type()),
+                _ => (None, part.content_type()),
+            }),
+            "MCP",
+        );
+        return Err(details);
+    }
+    tool_content_output(&result.content)
+}
+
 fn tool_content_output(content: &[ToolContent]) -> Result<FunctionCallOutput, String> {
+    if content.is_empty() {
+        return Ok(FunctionCallOutput::Text("[empty result]".into()));
+    }
     if !content
         .iter()
         .any(|part| matches!(part, ToolContent::Image { .. }))
     {
-        return Ok(FunctionCallOutput::Text(
-            content
-                .iter()
-                .map(|part| match part {
-                    ToolContent::Text { text } => text.clone(),
-                    _ => "[non-text MCP content]".to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ));
+        return Ok(FunctionCallOutput::Text(summarized_text(
+            content.iter().map(|part| match part {
+                ToolContent::Text { text } => (Some(text.as_str()), part.content_type()),
+                _ => (None, part.content_type()),
+            }),
+            "MCP",
+        )));
     }
 
     let mut output = Vec::with_capacity(content.len());
+    let omitted: Vec<_> = content
+        .iter()
+        .filter(|part| !matches!(part, ToolContent::Text { .. } | ToolContent::Image { .. }))
+        .map(ToolContent::content_type)
+        .collect();
+    let mut omission_written = false;
     for part in content {
         match part {
             ToolContent::Text { text } => {
@@ -385,19 +399,252 @@ fn tool_content_output(content: &[ToolContent]) -> Result<FunctionCallOutput, St
                     .map_err(|error| format!("error: invalid MCP {mime_type} image: {error}"))?;
                 output.push(InputContent::InputImage(image));
             }
-            ToolContent::Resource { .. } => {
+            _ if !omission_written => {
                 output.push(InputContent::InputText(InputTextContent {
-                    text: "[non-text MCP content]".to_string(),
+                    text: omission_summary("MCP", &omitted),
                 }));
+                omission_written = true;
             }
+            _ => {}
         }
     }
     Ok(FunctionCallOutput::Content(output))
 }
 
+fn omission_summary(context: &str, types: &[&str]) -> String {
+    let mut unique = types.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    format!(
+        "[{} non-text {context} content item(s) omitted: {}]",
+        types.len(),
+        unique.join(", ")
+    )
+}
+
+// Place the aggregate notice at the first omitted item; preserve text order.
+fn summarized_text<'a>(
+    items: impl Iterator<Item = (Option<&'a str>, &'a str)>,
+    context: &str,
+) -> String {
+    let items: Vec<_> = items.collect();
+    if items.is_empty() {
+        return "[empty result]".into();
+    }
+    let omitted: Vec<_> = items
+        .iter()
+        .filter(|(text, _)| text.is_none())
+        .map(|(_, kind)| *kind)
+        .collect();
+    let mut lines = Vec::new();
+    let mut omission_written = false;
+    for (text, _) in items {
+        if let Some(text) = text {
+            lines.push(text.to_owned());
+        } else if !omission_written {
+            lines.push(omission_summary(context, &omitted));
+            omission_written = true;
+        }
+    }
+    lines.join("\n")
+}
+
+fn resource_result_text(result: &crate::mcp::types::ReadResourceResult) -> String {
+    summarized_text(
+        result.contents.iter().map(|part| match part {
+            crate::mcp::types::ResourceContent::Text { text, .. } => {
+                (Some(text.as_str()), part.content_type())
+            }
+            _ => (None, part.content_type()),
+        }),
+        "resource",
+    )
+}
+
+fn prompt_result_text(result: &crate::mcp::types::GetPromptResult) -> String {
+    if result.messages.is_empty() && result.description.is_none() {
+        return "[empty result]".into();
+    }
+    let omitted: Vec<_> = result
+        .messages
+        .iter()
+        .filter(|message| {
+            !matches!(
+                message.content,
+                crate::mcp::types::PromptContent::Text { .. }
+            )
+        })
+        .map(|message| message.content.content_type())
+        .collect();
+    let mut lines = Vec::new();
+    if let Some(description) = &result.description {
+        lines.push(format!("description: {description}"));
+    }
+    let mut omission_written = false;
+    for message in &result.messages {
+        match &message.content {
+            crate::mcp::types::PromptContent::Text { text } => {
+                lines.push(format!("[{}]\n{text}", message.role))
+            }
+            _ if !omission_written => {
+                lines.push(omission_summary("prompt", &omitted));
+                omission_written = true;
+            }
+            _ => {}
+        }
+    }
+    lines.join("\n\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_server_error_has_exact_prefix_and_failed_result() {
+        let result = serde_json::from_value(serde_json::json!({
+            "isError": true, "content": [{"type": "text", "text": "denied"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            named_tool_result_output("mcp__files__write", result),
+            Err("error: MCP tool files/write reported an error: denied".into())
+        );
+    }
+
+    #[test]
+    fn unknown_and_audio_items_keep_actual_types_and_total_count() {
+        let result: crate::mcp::types::CallToolResult = serde_json::from_value(serde_json::json!({
+            "content": [
+                {"type": "audio", "data": "AA==", "mimeType": "audio/wav"},
+                {"type": "future_widget"}, {"type": "audio"},
+                {"type": "resource", "resource": {"uri": "file:///x"}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            tool_content_output(&result.content).unwrap(),
+            FunctionCallOutput::Text(
+                "[4 non-text MCP content item(s) omitted: audio, future_widget, resource]".into()
+            )
+        );
+    }
+
+    #[test]
+    fn resource_and_prompt_omissions_and_empty_results_are_explicit() {
+        let resource = serde_json::from_value(serde_json::json!({"contents": [
+            {"type": "blob", "uri": "file:///x", "blob": "AA=="},
+            {"type": "future_resource"}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            resource_result_text(&resource),
+            "[2 non-text resource content item(s) omitted: blob, future_resource]"
+        );
+        let prompt = serde_json::from_value(serde_json::json!({"messages": [
+            {"role": "user", "content": {"type": "audio"}},
+            {"role": "user", "content": {"type": "future_prompt"}}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            prompt_result_text(&prompt),
+            "[2 non-text prompt content item(s) omitted: audio, future_prompt]"
+        );
+        assert_eq!(
+            resource_result_text(
+                &serde_json::from_value(serde_json::json!({"contents": []})).unwrap()
+            ),
+            "[empty result]"
+        );
+        assert_eq!(
+            prompt_result_text(
+                &serde_json::from_value(serde_json::json!({"messages": []})).unwrap()
+            ),
+            "[empty result]"
+        );
+    }
+
+    #[test]
+    fn successful_mcp_conversion_preserves_text_order_and_resource_placeholder() {
+        let content = vec![
+            ToolContent::Text {
+                text: "first".into(),
+            },
+            ToolContent::Resource {
+                resource: serde_json::json!({"uri": "file:///example"}),
+            },
+            ToolContent::Text {
+                text: "last".into(),
+            },
+        ];
+        assert_eq!(
+            tool_content_output(&content),
+            Ok(FunctionCallOutput::Text(
+                "first\n[1 non-text MCP content item(s) omitted: resource]\nlast".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn successful_mcp_results_keep_normal_text_conversion() {
+        for is_error in [serde_json::Value::Null, serde_json::json!(false)] {
+            let result = serde_json::from_value(serde_json::json!({
+                "isError": is_error,
+                "content": [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]
+            }))
+            .unwrap();
+            assert_eq!(
+                tool_result_output(result),
+                Ok(FunctionCallOutput::Text("one\ntwo".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_tool_error_is_failed_and_retains_server_details() {
+        let result = serde_json::from_value(serde_json::json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "permission denied by remote"}]
+        }))
+        .unwrap();
+        let error = tool_result_output(result).unwrap_err();
+        assert!(error.contains("permission denied by remote"));
+        assert!(error.contains("permission denied by remote"));
+        assert!(error.contains("permission denied by remote"));
+    }
+
+    #[test]
+    fn mcp_empty_and_non_text_errors_are_not_silent_successes() {
+        for content in [
+            serde_json::json!([]),
+            serde_json::json!([
+                {"type": "image", "mimeType": "image/png", "data": "invalid base64"},
+                {"type": "resource", "resource": {"uri": "file:///example"}}
+            ]),
+        ] {
+            let result =
+                serde_json::from_value(serde_json::json!({"isError": true, "content": content}))
+                    .unwrap();
+            let error = tool_result_output(result).unwrap_err();
+            assert!(error.contains("[empty result]") || error.contains("non-text MCP"));
+            assert!(error.contains("[empty result]") || error.contains("non-text MCP"));
+        }
+        assert_eq!(
+            tool_content_output(&[]),
+            Ok(FunctionCallOutput::Text("[empty result]".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_mcp_json_is_rejected_before_server_routing() {
+        let manager = McpManager::from_config_with_updates(&[], ".", |_, _| {}).await;
+        let error = call_tool(&manager, "mcp__missing__tool", "{")
+            .await
+            .unwrap_err();
+        assert!(error.contains("invalid MCP arguments"));
+        assert!(error.contains("no request was sent"));
+        assert!(!error.contains("not found"));
+    }
 
     #[test]
     fn mcp_schema_passes_through_without_rewrapping() {

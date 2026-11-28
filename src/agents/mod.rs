@@ -101,6 +101,7 @@ struct AgentEntry {
     phase: Option<RunnerPhase>,
     conversation: Arc<Mutex<Conversation>>,
     cancel: CancellationToken,
+    cancellation_reason: Option<String>,
     changed: Arc<Notify>,
     notify_parent: Arc<AtomicBool>,
 }
@@ -255,6 +256,7 @@ impl AgentManager {
                 phase: None,
                 conversation: conversation.clone(),
                 cancel: cancel.clone(),
+                cancellation_reason: None,
                 changed: Arc::new(Notify::new()),
                 notify_parent: Arc::new(AtomicBool::new(true)),
             },
@@ -285,11 +287,25 @@ impl AgentManager {
             }
             Err(crate::runner::RunnerError::Cancelled) => {
                 entry.status = AgentStatus::Cancelled;
-                entry.result = Some("cancelled".to_string());
+                let reason = entry
+                    .cancellation_reason
+                    .as_deref()
+                    .unwrap_or("Cancellation source was not recorded.");
+                entry.result = Some(format!(
+                    "cancelled: {reason} partial work may remain in the project."
+                ));
+            }
+            Err(crate::runner::RunnerError::StepLimit { limit }) => {
+                entry.status = AgentStatus::Failed;
+                entry.result = Some(format!(
+                    "failed: reached the turn/step limit ({limit}); the delegated task may be incomplete. It may have made partial changes."
+                ));
             }
             Err(error) => {
                 entry.status = AgentStatus::Failed;
-                entry.result = Some(error.to_string());
+                entry.result = Some(format!(
+                    "failed: {error}. It may have made partial changes."
+                ));
             }
         }
         entry.changed.notify_waiters();
@@ -370,10 +386,15 @@ impl AgentManager {
                     status,
                     started,
                     finished: Some(now),
-                    result: agent.result.clone(),
+                    result: if agent.status == "running" {
+                        Some("cancelled: the previous session process ended; this sub-agent was not resumed. partial work may remain in the project.".to_string())
+                    } else {
+                        agent.result.clone()
+                    },
                     phase: None,
                     conversation: Arc::new(Mutex::new(Conversation::new())),
                     cancel: CancellationToken::new(),
+                    cancellation_reason: None,
                     changed: Arc::new(Notify::new()),
                     notify_parent: Arc::new(AtomicBool::new(false)),
                 },
@@ -421,10 +442,10 @@ impl AgentManager {
     }
 
     pub(crate) fn cancel(&self, id: u64) -> Result<(), String> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let entry = state
             .entries
-            .get(&id)
+            .get_mut(&id)
             .ok_or_else(|| format!("error: no sub-agent with id {id}"))?;
         if entry.status.is_terminal() {
             return Err(format!(
@@ -432,15 +453,21 @@ impl AgentManager {
                 entry.status.label()
             ));
         }
+        entry.cancellation_reason.get_or_insert_with(|| {
+            "Cancellation requested by the parent model through agent.cancel.".to_string()
+        });
         entry.notify_parent.store(false, Ordering::Release);
         entry.cancel.cancel();
         Ok(())
     }
 
     pub(crate) fn cancel_all(&self) {
-        let state = self.state.lock().unwrap();
-        for entry in state.entries.values() {
+        let mut state = self.state.lock().unwrap();
+        for entry in state.entries.values_mut() {
             if entry.status == AgentStatus::Running {
+                entry.cancellation_reason.get_or_insert_with(|| {
+                    "Cancellation requested by the user/application for all sub-agents.".to_string()
+                });
                 entry.cancel.cancel();
             }
         }
@@ -454,8 +481,11 @@ impl AgentManager {
         let completions = {
             let mut state = self.state.lock().unwrap();
             state.closing = true;
-            for entry in state.entries.values() {
+            for entry in state.entries.values_mut() {
                 if entry.status == AgentStatus::Running {
+                    entry.cancellation_reason.get_or_insert_with(|| {
+                        "Cancellation requested by application/session shutdown.".to_string()
+                    });
                     entry.cancel.cancel();
                 }
             }
@@ -1067,6 +1097,79 @@ mod tests {
         assert_eq!(snapshot.status, AgentStatus::Completed);
         assert_eq!(snapshot.result.as_deref(), Some("done"));
         assert!(manager.reserve("four".into(), None).is_ok());
+    }
+
+    #[test]
+    fn restored_running_agent_is_not_resumed() {
+        let manager = AgentManager::default();
+        manager.restore(&[PersistedAgent {
+            id: 1,
+            name: "review".into(),
+            prompt: "review".into(),
+            status: "running".into(),
+            elapsed_secs: 2,
+            result: None,
+        }]);
+        let snapshot = manager.snapshot(1).unwrap();
+        assert_eq!(snapshot.status, AgentStatus::Cancelled);
+        assert!(snapshot.result.unwrap().contains("not resumed"));
+        assert!(!manager.should_notify_parent(1));
+    }
+
+    #[test]
+    fn failed_and_cancelled_results_warn_about_partial_changes() {
+        let manager = AgentManager::default();
+        let failed = manager.reserve("failure".into(), None).unwrap();
+        manager.finish(failed.id, Err(crate::runner::RunnerError::EmptyResponse));
+        assert_eq!(
+            manager.snapshot(failed.id).unwrap().result.as_deref(),
+            Some("failed: the model returned no output. It may have made partial changes.")
+        );
+        let cancelled = manager.reserve("cancel".into(), None).unwrap();
+        manager.cancel(cancelled.id).unwrap();
+        manager.finish(cancelled.id, Err(crate::runner::RunnerError::Cancelled));
+        let result = manager.snapshot(cancelled.id).unwrap().result.unwrap();
+        assert!(result.contains("parent model through agent.cancel"));
+        assert!(result.contains("partial work may remain in the project"));
+    }
+
+    #[test]
+    fn step_limit_is_failure_not_success() {
+        let manager = AgentManager::default();
+        let start = manager.reserve("bounded".into(), None).unwrap();
+        manager.finish(
+            start.id,
+            Err(crate::runner::RunnerError::StepLimit { limit: 7 }),
+        );
+        let snapshot = manager.snapshot(start.id).unwrap();
+        assert_eq!(snapshot.status, AgentStatus::Failed);
+        let result = snapshot.result.unwrap();
+        assert!(result.contains("turn/step limit (7)"));
+        assert!(result.contains("may be incomplete"));
+        assert!(result.contains("It may have made partial changes."));
+        assert!(manager.should_notify_parent(start.id));
+    }
+
+    #[test]
+    fn cancellation_notification_characterization() {
+        let manager = AgentManager::default();
+        let direct = manager.reserve("direct".into(), None).unwrap();
+        let all = manager.reserve("all".into(), None).unwrap();
+        manager.cancel(direct.id).unwrap();
+        assert!(!manager.should_notify_parent(direct.id));
+        manager.cancel_all();
+        assert!(manager.should_notify_parent(all.id));
+        for id in [direct.id, all.id] {
+            manager.finish(id, Err(crate::runner::RunnerError::Cancelled));
+            let snapshot = manager.snapshot(id).unwrap();
+            assert_eq!(snapshot.status, AgentStatus::Cancelled);
+            let expected = if id == direct.id {
+                "parent model through agent.cancel"
+            } else {
+                "user/application"
+            };
+            assert!(snapshot.result.unwrap().contains(expected));
+        }
     }
 
     #[tokio::test]

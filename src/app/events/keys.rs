@@ -735,6 +735,12 @@ pub(super) fn apply_rewind(
             .add_warning_string(format!("could not prune rewind history: {error}"));
         app.ui.conversation_panel.scroll_to_bottom();
     }
+    app.agent_loop.session.conversation.lock().unwrap().add_meta(
+        "▸ System",
+        format!("[Runtime note, not written by the user] The user rewound this session to prompt #{checkpoint_id}: files changed after that point were {}, and the conversation after that point was {}. Re-read files before editing them.",
+            if restore_code { "restored to their earlier state" } else { "kept as they are" },
+            if restore_conversation { "removed" } else { "kept" }),
+    );
     app.agent_loop.current_checkpoint_id = None;
     session::mark_dirty(app);
     app.agent_loop
@@ -1298,6 +1304,100 @@ fn propose_plan_changes(app: &mut App<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rewind_modes_preserve_independent_file_and_conversation_effects() {
+        use crate::ui::components::rewind_panel::RestoreMode;
+        for mode in [RestoreMode::CodeOnly, RestoreMode::ConversationOnly] {
+            let mut app = crate::app::commands::tests::command_test_app().await;
+            let directory = std::env::current_dir()
+                .unwrap()
+                .join(".programmer")
+                .join(format!("rewind-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let file = directory.join("file.txt");
+            std::fs::write(&file, "before").unwrap();
+            let store = app
+                .agent_loop
+                .session
+                .checkpoint_store
+                .as_ref()
+                .unwrap()
+                .clone();
+            let cutoff = app
+                .agent_loop
+                .session
+                .conversation
+                .lock()
+                .unwrap()
+                .items
+                .len();
+            let checkpoint = store
+                .lock()
+                .unwrap()
+                .begin("prompt".into(), cutoff, Vec::new())
+                .unwrap();
+            store
+                .lock()
+                .unwrap()
+                .record_before(checkpoint, &file)
+                .unwrap();
+            std::fs::write(&file, "after").unwrap();
+            store
+                .lock()
+                .unwrap()
+                .record_after(checkpoint, &file)
+                .unwrap();
+            app.agent_loop
+                .session
+                .conversation
+                .lock()
+                .unwrap()
+                .add_meta("test", "later conversation");
+            apply_rewind(&mut app, checkpoint, mode);
+            let code_only = matches!(mode, RestoreMode::CodeOnly);
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                if code_only { "before" } else { "after" }
+            );
+            assert_eq!(app.agent_loop.session.conversation.lock().unwrap().items().any(|item| matches!(item, crate::response::message_item::MessageItem::Meta { text, .. } if text == "later conversation")), code_only);
+            {
+                use crate::response::message_item::MessageItem;
+                let conversation = app.agent_loop.session.conversation.lock().unwrap();
+                let Some(MessageItem::Meta { text, .. }) =
+                    conversation.items.get(conversation.items.len() - 2)
+                else {
+                    panic!("rewind explanation must precede the UI-only confirmation")
+                };
+                assert!(text.contains(&format!("prompt #{checkpoint}")));
+                assert!(text.contains(if code_only {
+                    "conversation after that point was kept"
+                } else {
+                    "conversation after that point was removed"
+                }));
+                assert!(text.contains(if code_only {
+                    "restored to their earlier state"
+                } else {
+                    "kept as they are"
+                }));
+                let manager = crate::session::SessionManager::for_test(directory.join("sessions"));
+                let mut snapshot = manager.create();
+                crate::session::SessionManager::set_items(
+                    &mut snapshot,
+                    conversation.items.clone(),
+                );
+                manager.save(&mut snapshot).unwrap();
+                let restored = crate::session::SessionManager::into_items(
+                    manager.load(&snapshot.uuid).unwrap().unwrap(),
+                );
+                assert!(
+                    matches!(restored.get(restored.len() - 2), Some(MessageItem::Meta { text: saved, .. }) if saved == text)
+                );
+            }
+            app.close_session().await.unwrap();
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn rewind_fork_closes_source_and_isolates_runtime_resources() {

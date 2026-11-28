@@ -38,6 +38,7 @@ fn init(app: &mut App<'_>) -> CommandOutcome {
         return CommandOutcome::handled(false);
     };
 
+    let prompt = format!("[Requested by the user via /init]\n{prompt}");
     if app.agent_loop.cancel.active_id.is_some() {
         commands::queue_pending_request(
             &mut app.agent_loop.pending_request,

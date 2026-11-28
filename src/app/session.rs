@@ -343,6 +343,7 @@ mod tests {
             name: "restored task".into(),
             command: "echo example".into(),
             status: "running".into(),
+            termination_reason: None,
             exit_code: None,
             elapsed_secs: 5,
             output: "old output".into(),

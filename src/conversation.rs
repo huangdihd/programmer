@@ -804,8 +804,7 @@ impl Conversation {
                 InputMessage {
                     content: vec![InputContent::InputText(InputTextContent {
                         text: format!(
-                            "[The earlier conversation was compacted. Summary of \
-                             everything before this point:]\n\n{summary}"
+                            "[Runtime note, not written by the user] Earlier context was compacted; the summary below replaces it. Raw tool outputs and file contents from before this point were dropped — re-read files before editing them. The conversation_history tool can search and read the archived items.\n\n{summary}"
                         ),
                     })],
                     role: InputRole::User,
@@ -825,12 +824,22 @@ impl Conversation {
                     input_items.append(&mut pending_outputs);
                     input_items.push(input_for_vision(input_item, vision_enabled));
                 }
-                MessageItem::Meta { text, .. } => {
+                MessageItem::Meta { label, text } => {
                     input_items.append(&mut pending_outputs);
                     input_items.push(InputItem::from(Item::Message(ApiMessageItem::Input(
                         InputMessage {
                             content: vec![InputContent::InputText(InputTextContent {
-                                text: text.clone(),
+                                text: if text.starts_with("[Runtime note")
+                                    || text.starts_with("[Requested by the user via /init]")
+                                {
+                                    text.clone()
+                                } else if label == "▸ Initializing project…" {
+                                    format!("[Requested by the user via /init]\n{text}")
+                                } else {
+                                    format!(
+                                        "[Runtime note, not written by the user — {label}]\n{text}"
+                                    )
+                                },
                             })],
                             role: InputRole::User,
                             status: Some(OutputStatus::Completed),
@@ -1552,6 +1561,80 @@ mod tests {
     }
 
     #[test]
+    fn meta_sources_are_visible_without_duplicate_prefixes() {
+        for (label, text, expected) in [
+            (
+                "▸ System",
+                "feedback",
+                "[Runtime note, not written by the user — ▸ System]\nfeedback",
+            ),
+            (
+                "System",
+                "[Runtime note, not written by the user] interrupted",
+                "[Runtime note, not written by the user] interrupted",
+            ),
+            (
+                "▸ Initializing project…",
+                "initialize",
+                "[Requested by the user via /init]\ninitialize",
+            ),
+            (
+                "▸ Initializing project…",
+                "[Requested by the user via /init]\ninitialize",
+                "[Requested by the user via /init]\ninitialize",
+            ),
+        ] {
+            let mut conversation = Conversation::new();
+            conversation.add_meta(label, text);
+            let saved: crate::session::SerializableMessageItem =
+                conversation.items[0].clone().into();
+            let encoded = serde_json::to_string(&saved).unwrap();
+            let restored: crate::session::SerializableMessageItem =
+                serde_json::from_str(&encoded).unwrap();
+            conversation.restore_items(vec![restored.into()]);
+            let InputParam::Items(items) =
+                conversation.to_input_param("test/model", None, None, None)
+            else {
+                panic!("expected items")
+            };
+            let InputItem::Item(Item::Message(ApiMessageItem::Input(message))) = &items[1] else {
+                panic!("expected message")
+            };
+            assert_eq!(message.role, InputRole::User);
+            assert!(
+                matches!(&message.content[0], InputContent::InputText(text) if text.text == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn compacted_request_preserves_live_call_pairing_and_archived_items() {
+        let mut conversation = Conversation::new();
+        conversation.add_output(call("archived"));
+        conversation.add_tool_output(output("archived"));
+        conversation.apply_compaction("summary".into());
+        conversation.add_output(call("live"));
+        conversation.add_meta("▸ System", "feedback");
+        conversation.add_tool_output(output("live"));
+        let InputParam::Items(items) = conversation.to_input_param("test/model", None, None, None)
+        else {
+            panic!("expected items");
+        };
+        assert_eq!(conversation.items().count(), 6);
+        assert_eq!(items.len(), 5);
+        assert!(
+            matches!(&items[1], InputItem::Item(Item::Message(ApiMessageItem::Input(message))) if message.role == InputRole::User)
+        );
+        assert!(
+            matches!(&items[2], InputItem::Item(Item::FunctionCall(call)) if call.call_id == "live")
+        );
+        assert!(
+            matches!(&items[3], InputItem::Item(Item::FunctionCallOutput(output)) if output.call_id == "live")
+        );
+        assert!(matches!(&items[4], InputItem::Item(Item::Message(_))));
+    }
+
+    #[test]
     fn compaction_replaces_older_history_with_the_summary() {
         let mut conv = Conversation::new();
         conv.add_input_message(user_message("old message one"));
@@ -1582,6 +1665,15 @@ mod tests {
         // developer message, then the summary, then only post-boundary items.
         assert_eq!(texts.len(), 3, "got: {texts:#?}");
         assert!(texts[1].contains("the compact summary"));
+        assert!(
+            texts[1].starts_with(
+                "[Runtime note, not written by the user] Earlier context was compacted;"
+            )
+        );
+        assert!(texts[1].contains("re-read files before editing them"));
+        assert!(
+            texts[1].contains("conversation_history tool can search and read the archived items")
+        );
         assert!(texts[2].contains("new message"));
         assert!(
             !texts.iter().any(|t| t.contains("old message")),

@@ -1031,6 +1031,10 @@ impl TurnRunner {
                 })
                 .await
             else {
+                if matches!(phase, hooks::HookPhase::After) && summary.edited {
+                    parts.push(format!("Post-edit hook '{}' cancelled: checks did not complete. The successful file write remains applied; build/test success has not been verified.", hook.name()));
+                    inject_post_edit_feedback(conversation, &parts.join("\n\n"));
+                }
                 ensure_tool_output_pairing(conversation, &CallInterruption::NotStartedCancelled);
                 return Err(RunnerError::Cancelled);
             };
@@ -1045,8 +1049,10 @@ impl TurnRunner {
         }
         let combined = parts.join("\n\n");
         match phase {
-            hooks::HookPhase::After => inject_post_edit_feedback(conversation, &combined),
-            hooks::HookPhase::Before => {
+            hooks::HookPhase::After if summary.edited => {
+                inject_post_edit_feedback(conversation, &combined)
+            }
+            _ => {
                 conversation
                     .lock()
                     .unwrap()
@@ -1073,7 +1079,7 @@ fn inject_post_edit_feedback(conversation: &Mutex<Conversation>, text: &str) {
     conv.add_meta("\u{25B8} System", text);
 }
 
-/// The call id of the most recent file-editing tool output in `conversation`, so
+/// The call id of the most recent successful file-editing tool output, so
 /// post-edit feedback can be appended inside that call's result.
 fn last_edit_output_call_id(conversation: &Conversation) -> Option<String> {
     let names: std::collections::HashMap<&str, &str> = conversation
@@ -1088,7 +1094,11 @@ fn last_edit_output_call_id(conversation: &Conversation) -> Option<String> {
     conversation
         .items()
         .filter_map(|it| match it {
-            MessageItem::ToolOutput { output, .. } => {
+            MessageItem::ToolOutput {
+                output,
+                failed: false,
+                ..
+            } => {
                 let name = names.get(output.call_id.as_str()).copied();
                 matches!(
                     name,
@@ -2941,6 +2951,88 @@ mod tests {
                 .items()
                 .any(|it| matches!(it, MessageItem::Meta { .. }))
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_post_edit_hook_reports_unverified_write() {
+        use hooks::{HookContext, TurnHook};
+        struct CancelHook;
+        #[async_trait::async_trait]
+        impl TurnHook for CancelHook {
+            fn name(&self) -> &str {
+                "cancel-check"
+            }
+            async fn after_tool_batch(&self, context: &HookContext<'_>) -> Option<String> {
+                context.cancel.cancel();
+                std::future::pending().await
+            }
+        }
+        let mut runner = sync_engine(crate::classifier::WorkMode::Auto);
+        runner.hooks = vec![Arc::new(CancelHook)];
+        let conversation = Mutex::new(Conversation::new());
+        let surface = TestSurface {
+            approve: true,
+            events: Mutex::new(vec![]),
+        };
+        let summary = hooks::BatchSummary {
+            tool_names: vec!["edit_file".into()],
+            edited: true,
+        };
+        let result = runner
+            .run_hooks(
+                hooks::HookPhase::After,
+                &conversation,
+                &summary,
+                &surface,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(result, Err(RunnerError::Cancelled)));
+        assert!(conversation.lock().unwrap().items().any(|item| matches!(item, MessageItem::Meta { text, .. } if text.contains("cancel-check") && text.contains("file write remains applied") && text.contains("has not been verified"))));
+    }
+
+    #[test]
+    fn post_edit_feedback_skips_failed_and_denied_edits() {
+        use async_openai::types::responses::{FunctionCallOutput, FunctionCallOutputItemParam};
+        let mut conversation = Conversation::new();
+        for (call_id, failed, name) in [
+            ("success", false, "edit_file"),
+            ("failed", true, "edit_file"),
+            ("denied", true, "write_file"),
+            ("read", false, "read_file"),
+        ] {
+            conversation.add_output(OutputItem::FunctionCall(FunctionToolCall {
+                arguments: "{}".into(),
+                call_id: call_id.into(),
+                namespace: None,
+                name: name.into(),
+                id: None,
+                status: None,
+            }));
+            conversation.add_tool_output(crate::tools::ToolOutput {
+                param: FunctionCallOutputItemParam {
+                    call_id: call_id.into(),
+                    output: FunctionCallOutput::Text(call_id.into()),
+                    id: None,
+                    status: None,
+                },
+                failed,
+                approval_label: None,
+            });
+        }
+        let conversation = Mutex::new(conversation);
+        inject_post_edit_feedback(&conversation, "diagnostics marker");
+        for item in conversation.lock().unwrap().items() {
+            if let MessageItem::ToolOutput { output, .. } = item {
+                let FunctionCallOutput::Text(text) = &output.output else {
+                    panic!("expected text")
+                };
+                assert_eq!(
+                    text.contains("diagnostics marker"),
+                    output.call_id == "success"
+                );
+            }
+        }
     }
 
     #[test]

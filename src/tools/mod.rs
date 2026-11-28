@@ -596,7 +596,10 @@ mod tests {
         ))
         .await
         .expect("edit should succeed");
-        assert_eq!(edited, format!("edited {}", path.to_string_lossy()));
+        assert_eq!(
+            edited,
+            format!("edited {} (1 replacement(s))", path.to_string_lossy())
+        );
 
         let read_again = read_file::run(&format!(r#"{{"path":"{json_path}"}}"#))
             .await
@@ -609,7 +612,7 @@ mod tests {
         .await
         .expect_err("edit with missing old_string should fail");
         assert!(
-            missing.starts_with("error: old_string not found"),
+            missing.starts_with("error: edit 1 of 1 failed: old_string not found"),
             "got: {missing}"
         );
 
