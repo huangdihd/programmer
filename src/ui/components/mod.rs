@@ -20,7 +20,6 @@ pub mod conversation_panel;
 pub mod diagnostics_panel;
 pub mod footer;
 pub mod input_panel;
-pub mod logo;
 pub mod mcp_panel;
 pub mod messages;
 pub mod panel_search;

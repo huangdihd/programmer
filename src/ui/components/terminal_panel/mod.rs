@@ -294,11 +294,7 @@ pub fn render(pane: &TerminalPane, area: Rect, buf: &mut Buffer) {
     } else {
         palette::BLUE
     };
-    let title = if pane.interactive {
-        "\u{1F5A5} terminal"
-    } else {
-        "\u{1F4CB} task"
-    };
+    let title = if pane.interactive { "terminal" } else { "task" };
     let mode = if !pane.interactive {
         "   ○ READ ONLY"
     } else if pane.grabbed {

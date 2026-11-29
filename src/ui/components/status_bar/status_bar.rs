@@ -96,16 +96,16 @@ impl StatusState {
             StatusState::Retrying => "\u{21bb} Retrying",
             StatusState::Thinking => "\u{25cf} Thinking",
             StatusState::Outputting => "\u{25b8} Outputting",
-            StatusState::CreatingToolCall => "\u{2692} Creating tool call",
-            StatusState::ToolRunning => "\u{26a1} Running tools",
+            StatusState::CreatingToolCall => "\u{25d0} Creating tool call",
+            StatusState::ToolRunning => "\u{25d0} Running tools",
             StatusState::Classifying => "\u{25cd} Evaluating",
             StatusState::Associating => "\u{223f} Associating memories",
             StatusState::Checking => "\u{25c7} Checking diagnostics",
             StatusState::Compacting => "\u{29c9} Compacting",
-            StatusState::Cancelling => "\u{2716} Cancelling",
+            StatusState::Cancelling => "\u{25a0} Cancelling",
             StatusState::WaitingAnswer => "? Waiting for answer",
-            StatusState::WaitingApproval => "\u{1f6e1} Waiting for approval",
-            StatusState::WaitingSubagents => "⏳ Waiting subagents",
+            StatusState::WaitingApproval => "? Waiting for approval",
+            StatusState::WaitingSubagents => "\u{25cc} Waiting subagents",
         }
     }
 }

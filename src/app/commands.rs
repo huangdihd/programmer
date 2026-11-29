@@ -412,8 +412,7 @@ pub(in crate::app) fn start_keep_retry(app: &mut App<'_>, mode: KeepRetryMode) {
         skill_prompt: app.agent_loop.skill_registry.catalog_prompt(),
         plan_prompt: plan_system_prompt(app),
         approval_label: format!(
-            "{} approved by {} mode",
-            app.agent_loop.session.work_mode.icon(),
+            "approved by {} mode",
             app.agent_loop.session.work_mode.label()
         ),
         operation_id,
@@ -592,8 +591,7 @@ async fn start_ready_request(
         skill_prompt: app.agent_loop.skill_registry.catalog_prompt(),
         plan_prompt: plan_system_prompt(app),
         approval_label: format!(
-            "{} approved by {} mode",
-            app.agent_loop.session.work_mode.icon(),
+            "approved by {} mode",
             app.agent_loop.session.work_mode.label()
         ),
         operation_id,
@@ -793,7 +791,7 @@ pub(crate) fn run_bang_command(app: &mut App<'_>, input: &str) {
                 .lock()
                 .unwrap()
                 .add_info_string(format!(
-                    "🖥 !{command} — running in the interactive terminal; \
+                    "!{command} — running in the interactive terminal; \
              the agent will respond when it exits"
                 ));
             app.ui.conversation_panel.scroll_to_bottom();

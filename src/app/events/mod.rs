@@ -1295,8 +1295,7 @@ fn handle_start_init(app: &mut App<'_>, prompt: String) {
         skill_prompt: app.agent_loop.skill_registry.catalog_prompt(),
         plan_prompt: None,
         approval_label: format!(
-            "{} approved by {} mode",
-            app.agent_loop.session.work_mode.icon(),
+            "approved by {} mode",
             app.agent_loop.session.work_mode.label()
         ),
         operation_id,
@@ -1742,7 +1741,7 @@ fn poll_finished_terminals(app: &mut App<'_>) {
                     .lock()
                     .unwrap()
                     .add_info_string(format!(
-                        "\u{1F5A5} terminal [{}] {} — {status}",
+                        "terminal [{}] {} — {status}",
                         pane.task_id, pane.name
                     ));
                 app.ui.conversation_panel.scroll_to_bottom();

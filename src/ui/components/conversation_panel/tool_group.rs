@@ -608,10 +608,7 @@ pub(crate) fn build_tool_group_paragraph_with_reasoning_cache<'a>(
     let mut lines = vec![Line::from(vec![
         Span::styled(format!("{arrow} "), header_muted),
         Span::styled(
-            format!(
-                "\u{1F6E0} {}",
-                group.title_with_members(members, completed, failed)
-            ),
+            group.title_with_members(members, completed, failed),
             Style::new()
                 .fg(color)
                 .add_modifier(Modifier::BOLD | header_modifier),

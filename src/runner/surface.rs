@@ -120,10 +120,7 @@ pub(crate) trait AgentSurface: Send + Sync {
     /// The approval label recorded on auto-approved tool outputs (shown in the
     /// UI). Defaults to the headless wording.
     fn approval_label(&self) -> String {
-        format!(
-            "{} auto-approved (headless)",
-            crate::classifier::WorkMode::Auto.icon()
-        )
+        "auto-approved (headless)".to_string()
     }
 
     /// The operation id of this turn, for tagging progress events so a

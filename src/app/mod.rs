@@ -1032,8 +1032,7 @@ impl App<'_> {
             skill_registry: self.agent_loop.skill_registry.clone(),
             skill_prompt: self.agent_loop.skill_registry.catalog_prompt(),
             approval_label: format!(
-                "{} approved by {} mode (sub-agent)",
-                self.agent_loop.session.work_mode.icon(),
+                "approved by {} mode (sub-agent)",
                 self.agent_loop.session.work_mode.label()
             ),
             checkpoint: self.checkpoint_recorder(),

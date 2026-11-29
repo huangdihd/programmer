@@ -104,7 +104,7 @@ fn display_lines(
                 }
             }
             InputContent::InputFile(_) => {
-                lines.extend(text_lines("📎 File attachment", accent, !prompt_rendered));
+                lines.extend(text_lines("+ File attachment", accent, !prompt_rendered));
                 prompt_rendered = true;
             }
         }
@@ -135,7 +135,7 @@ fn display_text(input_item: &InputItem) -> String {
                 InputContent::InputText(c) => Some(strip_pasted_image_placeholders(&c.text)),
                 // The image itself is rendered as a preview below.
                 InputContent::InputImage(_) => None,
-                InputContent::InputFile(_) => Some("📎 File attachment".to_string()),
+                InputContent::InputFile(_) => Some("+ File attachment".to_string()),
             })
             .collect::<Vec<_>>()
             .join("\n"),

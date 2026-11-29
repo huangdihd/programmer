@@ -58,6 +58,16 @@ impl Footer {
         }
     }
 
+    /// Work mode as a compact uppercase chip, e.g. ` AUTO `.
+    pub(crate) fn mode_chip(&self) -> String {
+        format!(" {} ", self.work_mode.label().to_ascii_uppercase())
+    }
+
+    /// Width of the work-mode segment: a two-column gutter, the chip, a gap.
+    pub(crate) fn mode_len(&self) -> u16 {
+        2 + self.mode_chip().width() as u16 + 1
+    }
+
     pub(crate) fn model_text(&self) -> String {
         if self.current_model.is_empty() {
             String::new()
@@ -91,10 +101,10 @@ impl Footer {
 
     pub(crate) fn sandbox_text(&self) -> String {
         if self.sandbox_profile.is_empty() {
-            format!(" \u{1f512} {} ", self.sandbox_mode.label())
+            format!(" sandbox {} ", self.sandbox_mode.label())
         } else {
             format!(
-                " \u{1f512} {}/{} ",
+                " {} \u{b7} sandbox {} ",
                 self.sandbox_profile,
                 self.sandbox_mode.label()
             )
@@ -102,9 +112,8 @@ impl Footer {
     }
 
     pub(crate) fn regions(&self, area: Rect) -> [(FooterTarget, Rect); 5] {
-        if self.status.status
-            == crate::ui::components::status_bar::status_bar::StatusState::Cancelling
-        {
+        let chunks = self.layout(area);
+        if chunks.is_empty() {
             let hidden = Rect::new(area.x, area.y, 0, area.height);
             return [
                 (FooterTarget::WorkMode, hidden),
@@ -114,8 +123,25 @@ impl Footer {
                 (FooterTarget::Thinking, hidden),
             ];
         }
-        let mode_len =
-            format!("  {} {} ", self.work_mode.icon(), self.work_mode.label()).width() as u16;
+        [
+            (FooterTarget::WorkMode, chunks[0]),
+            (FooterTarget::Security, chunks[1]),
+            (FooterTarget::Diagnostics, chunks[3]),
+            (FooterTarget::Model, chunks[4]),
+            (FooterTarget::Thinking, chunks[5]),
+        ]
+    }
+
+    /// Footer columns, left to right: work mode, sandbox, status (flexible),
+    /// LSP, model, thinking level. Empty while cancelling, when the
+    /// status takes the whole row.
+    pub(crate) fn layout(&self, area: Rect) -> Vec<Rect> {
+        if self.status.status
+            == crate::ui::components::status_bar::status_bar::StatusState::Cancelling
+        {
+            return Vec::new();
+        }
+        let mode_len = self.mode_len();
         let sandbox_len = self.sandbox_text().width() as u16;
         let (model_len, thinking_len) = self.model_and_thinking_widths(area.width);
         let lsp = crate::diagnostics::lsp_status();
@@ -130,7 +156,7 @@ impl Footer {
         } else {
             0
         };
-        let chunks = Layout::default()
+        Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Length(mode_len),
@@ -140,14 +166,8 @@ impl Footer {
                 Constraint::Length(model_len),
                 Constraint::Length(thinking_len),
             ])
-            .split(area);
-        [
-            (FooterTarget::WorkMode, chunks[0]),
-            (FooterTarget::Security, chunks[1]),
-            (FooterTarget::Diagnostics, chunks[3]),
-            (FooterTarget::Model, chunks[4]),
-            (FooterTarget::Thinking, chunks[5]),
-        ]
+            .split(area)
+            .to_vec()
     }
 
     pub(crate) fn target_at(&self, area: Rect, column: u16, row: u16) -> Option<FooterTarget> {
@@ -192,7 +212,7 @@ mod tests {
         footer.sandbox_mode = SandboxMode::Off;
         footer.sandbox_profile = "local".to_string();
 
-        assert_eq!(footer.sandbox_text(), " 🔒 local/off ");
+        assert_eq!(footer.sandbox_text(), " local · sandbox off ");
     }
 
     #[test]
@@ -231,15 +251,8 @@ mod tests {
             Some(FooterTarget::Thinking)
         );
         assert_eq!(footer.target_at(area, area.x, area.y + 1), None);
-        assert_eq!(
-            footer.regions(area)[0].1.width,
-            format!(
-                "  {} {} ",
-                footer.work_mode.icon(),
-                footer.work_mode.label()
-            )
-            .width() as u16
-        );
+        assert_eq!(footer.regions(area)[0].1.width, footer.mode_len());
+        assert_eq!(footer.mode_chip(), " AUTO ");
     }
 
     #[test]

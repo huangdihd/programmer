@@ -32,7 +32,7 @@ pub(crate) struct TuiSurface {
     /// The plan-mode prompt snippet for this turn (Planning vs. None).
     pub plan_prompt: Option<&'static str>,
     /// The label stamped on auto-approved tool outputs, e.g.
-    /// "🤖 approved by Auto mode".
+    /// "approved by Auto mode".
     pub approval_label: String,
     /// The monotonically increasing operation id assigned to this turn.
     pub operation_id: OperationId,

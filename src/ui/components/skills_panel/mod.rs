@@ -263,10 +263,7 @@ impl SkillsPanel {
 
         // -- Title --
         Paragraph::new(Line::from(vec![
-            Span::styled(
-                "🧩  Skills",
-                Style::default().fg(role::SECTION_SKILLS).bold(),
-            ),
+            Span::styled("Skills", Style::default().fg(role::SECTION_SKILLS).bold()),
             Span::styled(
                 format!("  ({total} installed, {active_count} active)"),
                 Style::default().fg(palette::MUTED).italic(),

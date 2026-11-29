@@ -326,7 +326,7 @@ fn render_header(frame: &mut ratatui::Frame, state: &ConsoleState, area: Rect) {
     let header = Paragraph::new(vec![
         Line::from(vec![
             Span::styled(
-                " 🔗 programmer MCP ",
+                " programmer MCP ",
                 Style::new().fg(palette::BLUE).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -334,7 +334,7 @@ fn render_header(frame: &mut ratatui::Frame, state: &ConsoleState, area: Rect) {
                 Style::new().fg(palette::MUTED),
             ),
             Span::styled(
-                format!("mode: {} {}", mode.icon(), mode.label()),
+                format!("mode: {}", mode.label()),
                 Style::new().fg(palette::GREEN).add_modifier(Modifier::BOLD),
             ),
         ]),

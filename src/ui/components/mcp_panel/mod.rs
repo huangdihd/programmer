@@ -514,10 +514,7 @@ impl McpPanel {
 
         // -- Title --
         Paragraph::new(Line::from(vec![
-            Span::styled(
-                "🔗  MCP servers",
-                Style::default().fg(role::SECTION_MCP).bold(),
-            ),
+            Span::styled("MCP servers", Style::default().fg(role::SECTION_MCP).bold()),
             Span::styled(
                 format!("  ({} configured)", config.mcp_servers.len()),
                 Style::default().fg(palette::MUTED).italic(),

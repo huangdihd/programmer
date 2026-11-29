@@ -902,7 +902,7 @@ impl ProviderPanel {
         let names = self.filtered_names(config);
         let mut title = vec![Line::from(vec![
             Span::styled(
-                "🔌  Providers",
+                "Providers",
                 Style::default().fg(role::SECTION_PROVIDERS).bold(),
             ),
             Span::styled(

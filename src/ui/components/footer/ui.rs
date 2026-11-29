@@ -15,14 +15,12 @@
 
 use super::footer::Footer;
 use crate::classifier::WorkMode;
-use crate::security::SandboxMode;
 use crate::ui::markdown_theme::palette;
 use crate::ui::theme::role;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Style};
-use ratatui::widgets::{Block, Widget};
-use unicode_width::UnicodeWidthStr;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::widgets::{Paragraph, Widget};
 
 const DIM: Color = palette::MUTED;
 
@@ -35,86 +33,73 @@ impl Widget for &Footer {
             (&self.status).render(area, buf);
             return;
         }
-        Block::default()
-            .style(Style::default().bg(palette::SURFACE))
-            .render(area, buf);
-
-        let mode_text = format!("  {} {} ", self.work_mode.icon(), self.work_mode.label());
-        let mode_len = mode_text.width() as u16;
         let sandbox_text = self.sandbox_text();
-        let sandbox_len = sandbox_text.width() as u16;
         let model_text = self.model_text();
         let thinking_text = self.thinking_text();
-        let (model_len, thinking_len) = self.model_and_thinking_widths(area.width);
 
         // LSP indicator: shown whenever the project has an LSP checker
         // configured (from startup) or a server is live. Command-backend
         // projects see no extra clutter.
         let lsp = crate::diagnostics::lsp_status();
         let (lsp_text, lsp_style) = if lsp.checking {
-            // Running a check.
             (
                 " \u{25c8} LSP \u{27f3} ".to_string(),
                 Style::default().fg(palette::YELLOW),
             )
         } else if lsp.failed {
-            // Last attempt failed (server wouldn't start / snapshot errored).
             (
                 " \u{25c8} LSP \u{2717} ".to_string(),
                 Style::default().fg(palette::RED),
             )
         } else if lsp.servers > 0 {
-            // One or more warm servers.
             (
                 format!(" \u{25c8} LSP {} ", lsp.servers),
-                Style::default().fg(palette::GREEN),
+                Style::default().fg(DIM),
             )
         } else if self.lsp_configured {
-            // Configured but no server started yet — idle.
-            (" \u{25c8} LSP ".to_string(), Style::default().fg(DIM))
+            (
+                " \u{25c8} LSP ".to_string(),
+                Style::default().fg(palette::FAINT),
+            )
         } else {
             (String::new(), Style::default())
         };
-        let lsp_len = lsp_text.width() as u16;
 
-        let chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(mode_len),     // work mode (leftmost)
-                Constraint::Length(sandbox_len),  // sandbox mode
-                Constraint::Min(1),               // status
-                Constraint::Length(lsp_len),      // LSP status
-                Constraint::Length(model_len),    // model
-                Constraint::Length(thinking_len), // thinking level
-            ])
-            .split(area);
+        let chunks = self.layout(area);
 
-        // Far left: work mode pill
-        let mode_style = match self.work_mode {
-            WorkMode::Manual => Style::default().fg(palette::RED),
-            WorkMode::Auto => Style::default().fg(palette::GREEN),
-            WorkMode::Yolo => Style::default().fg(palette::YELLOW),
-            WorkMode::Plan => Style::default().fg(palette::CYAN),
+        // Far left: the work mode as a small chip. One accent; YOLO is the
+        // only mode that warns, because it skips review entirely.
+        let chip_style = match self.work_mode {
+            WorkMode::Manual => Style::default()
+                .fg(palette::TEXT)
+                .bg(palette::SURFACE_HOVER),
+            WorkMode::Auto => Style::default()
+                .fg(palette::BLUE)
+                .bg(palette::SURFACE_HOVER),
+            WorkMode::Plan => Style::default()
+                .fg(palette::BLUE)
+                .bg(palette::SURFACE_HOVER),
+            WorkMode::Yolo => Style::default().fg(palette::CODE_BG).bg(palette::YELLOW),
+        }
+        .add_modifier(Modifier::BOLD);
+        let chip = self.mode_chip();
+        let chip_area = Rect {
+            x: chunks[0].x.saturating_add(2).min(chunks[0].right()),
+            width: chunks[0].width.saturating_sub(3),
+            ..chunks[0]
         };
-        ratatui::widgets::Paragraph::new(mode_text)
-            .style(mode_style)
-            .render(chunks[0], buf);
+        Paragraph::new(chip)
+            .style(chip_style)
+            .render(chip_area, buf);
 
-        let sandbox_style = match self.sandbox_mode {
-            SandboxMode::Restricted => Style::default().fg(palette::GREEN),
-            SandboxMode::Network => Style::default().fg(palette::YELLOW),
-            SandboxMode::Off => Style::default().fg(palette::RED),
-        };
-        ratatui::widgets::Paragraph::new(sandbox_text)
-            .style(sandbox_style)
+        Paragraph::new(sandbox_text)
+            .style(Style::default().fg(DIM))
             .render(chunks[1], buf);
 
-        // Status indicator
         (&self.status).render(chunks[2], buf);
 
-        // LSP status (empty string renders nothing)
         if !lsp_text.is_empty() {
-            ratatui::widgets::Paragraph::new(lsp_text)
+            Paragraph::new(lsp_text)
                 .style(lsp_style)
                 .render(chunks[3], buf);
         }
@@ -122,11 +107,11 @@ impl Widget for &Footer {
         // Keep the active model and independently clickable thinking level
         // anchored at the right edge.
         if !model_text.is_empty() {
-            ratatui::widgets::Paragraph::new(model_text)
+            Paragraph::new(model_text)
                 .right_aligned()
                 .style(Style::default().fg(role::SUBTLE))
                 .render(chunks[4], buf);
-            ratatui::widgets::Paragraph::new(thinking_text)
+            Paragraph::new(thinking_text)
                 .style(Style::default().fg(role::SUBTLE))
                 .render(chunks[5], buf);
         }

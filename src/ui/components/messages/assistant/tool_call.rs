@@ -84,7 +84,12 @@ impl<'a> ToolCallMessage<'a> {
     }
 
     pub fn approval_label(mut self, label: Option<&'a str>) -> Self {
-        self.approval_label = label;
+        // Sessions saved before v0.2.30 prefix the label with a mode emoji.
+        self.approval_label = label.map(|label| {
+            label
+                .trim_start_matches(|c: char| !c.is_ascii())
+                .trim_start()
+        });
         self
     }
 
@@ -124,7 +129,7 @@ impl<'a> ToolCallMessage<'a> {
         if !self.expanded {
             let mut spans = vec![
                 Span::styled("\u{25B8} ", title_muted),
-                Span::styled(format!("\u{1F527} {}", self.call.name), title_accent),
+                Span::styled(self.call.name.clone(), title_accent),
             ];
             let (summary, multiline) = one_line_summary(value.as_ref(), &self.call.arguments);
             if !summary.is_empty() {
@@ -167,7 +172,7 @@ impl<'a> ToolCallMessage<'a> {
 
         let mut lines = vec![Line::from(vec![
             Span::styled("\u{25BE} ", title_muted),
-            Span::styled(format!("\u{1F527} {}", self.call.name), title_accent),
+            Span::styled(self.call.name.clone(), title_accent),
         ])];
 
         match &value {

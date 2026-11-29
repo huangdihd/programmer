@@ -16,7 +16,6 @@
 use crate::app::{App, PointerTarget};
 use crate::ui::components::completion_popup::CompletionPopup;
 use crate::ui::components::conversation_panel::conversation_panel::ActivePhase;
-use crate::ui::components::logo::Logo;
 use crate::ui::components::status_bar::status_bar::StatusState;
 use crate::ui::markdown_theme::palette;
 use crate::ui::theme::role;
@@ -318,7 +317,7 @@ impl App<'_> {
 
             let mut lines: Vec<Line> = vec![
                 Line::from(vec![
-                    Span::styled("🛡  ", Style::default().fg(palette::YELLOW)),
+                    Span::styled("? ", Style::default().fg(palette::YELLOW)),
                     Span::styled(
                         format!("Approve tool call?  ({current}/{total})"),
                         Style::default()
@@ -414,7 +413,7 @@ impl App<'_> {
 
             let mut lines: Vec<Line> = vec![
                 Line::from(vec![Span::styled(
-                    "\u{1f4cb}  Plan received. Choose how to execute:",
+                    "\u{25c6} Plan received. Choose how to execute:",
                     Style::default()
                         .fg(palette::TEXT)
                         .add_modifier(Modifier::BOLD),
@@ -750,46 +749,14 @@ impl App<'_> {
             self.ui.input_panel.needed_height()
         };
 
-        // ---- logo at top (full width, even with sidebar open) ----
-        let vert = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2), // logo
-                Constraint::Min(1),    // content area
-            ])
-            .split(area);
-        let title = if self.agent_loop.session.title.is_empty() {
-            "Programmer"
-        } else {
-            &self.agent_loop.session.title
-        };
-        let content_area = vert[1];
-        let sidebar_divider_x = self.ui.sidebar.as_ref().map(|_| {
-            content_area
-                .right()
-                .saturating_sub(sidebar_width(self.ui.sidebar_width, content_area.width))
-        });
+        // No title bar: the session title lives in the sidebar and the Dream
+        // indicator in the footer, so the transcript starts on the first row.
+        let content_area = area;
         let sidebar_resize_preview_x = self.ui.sidebar_resize_preview.map(|width| {
             content_area
                 .right()
                 .saturating_sub(sidebar_width(width, content_area.width))
         });
-        let mut logo = Logo::new(title)
-            .with_dream(self.dream_active.load(std::sync::atomic::Ordering::Relaxed));
-        if let Some(x) = sidebar_divider_x {
-            logo = logo.with_divider_at(x);
-        }
-        logo.render(vert[0], buf);
-        if let Some(x) = sidebar_resize_preview_x.filter(|x| Some(*x) != sidebar_divider_x)
-            && let Some(cell) = buf.cell_mut((x, vert[0].y + 1))
-        {
-            cell.set_symbol("┬").set_style(
-                Style::default()
-                    .fg(role::FOCUS)
-                    .bg(palette::CODE_BG)
-                    .add_modifier(Modifier::BOLD),
-            );
-        }
 
         // ---- sidebar: conditionally split the content area horizontally ----
         if self.ui.sidebar.is_some() {
@@ -876,6 +843,7 @@ impl App<'_> {
                 &self.ui.todo_list,
                 &sidebar_tasks,
                 &sidebar_agents,
+                self.dream_active.load(std::sync::atomic::Ordering::Relaxed),
             );
             if matches!(self.ui.pointer_hover, Some(PointerTarget::SidebarResize)) {
                 let x = sidebar_resize_preview_x.unwrap_or(horiz[1].x);

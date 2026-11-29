@@ -950,10 +950,7 @@ pub(crate) fn pick_session(sessions: &[SessionMeta], mgr: &SessionManager) -> Op
                     .split(chunks[0]);
 
                 let title = Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        "📂  Saved sessions",
-                        Style::default().fg(palette::CYAN).bold(),
-                    ),
+                    Span::styled("Saved sessions", Style::default().fg(palette::CYAN).bold()),
                     Span::styled(
                         format!(
                             "  ({} of {}, newest first)",

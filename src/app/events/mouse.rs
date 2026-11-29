@@ -977,7 +977,8 @@ mod tests {
         let mut buffer = ratatui::buffer::Buffer::empty(area);
         ratatui::widgets::Widget::render(&mut app, area, &mut buffer);
         assert_eq!(app.ui.sidebar.as_ref().unwrap().area().unwrap().x, 70);
-        assert_eq!(buffer[(70, 1)].symbol(), "┬");
+        // No title bar: the resize preview runs from the very first row.
+        assert_eq!(buffer[(70, 0)].symbol(), "│");
         assert_eq!(buffer[(70, 2)].symbol(), "│");
 
         handle_mouse(&mut app, mouse(70, 5)).await.unwrap();

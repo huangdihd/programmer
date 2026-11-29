@@ -668,8 +668,7 @@ impl HeadlessAgent {
             skill_registry: skill_registry.clone(),
             skill_prompt: skill_prompt.clone(),
             approval_label: format!(
-                "{} approved by {} mode (headless sub-agent)",
-                args.work_mode.unwrap_or(WorkMode::Auto).icon(),
+                "approved by {} mode (headless sub-agent)",
                 args.work_mode.unwrap_or(WorkMode::Auto).label()
             ),
             checkpoint: None,
@@ -803,11 +802,7 @@ impl HeadlessAgent {
             jsonl: format == AgentOutputFormat::Jsonl,
             plan: self.mode == WorkMode::Plan,
             skill_prompt: self.skill_prompt.clone(),
-            approval_label: format!(
-                "{} approved by {} mode (headless)",
-                self.mode.icon(),
-                self.mode.label()
-            ),
+            approval_label: format!("approved by {} mode (headless)", self.mode.label()),
         };
         self.agents.parent_started();
         let result = if let Some((checkpoint, answer)) = resume {

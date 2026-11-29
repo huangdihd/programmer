@@ -47,6 +47,9 @@ struct SidebarData<'a> {
     todo_list: &'a TodoList,
     tasks: &'a [SidebarTaskSnapshot],
     agents: &'a [AgentSnapshot],
+    /// Background Dream (memory consolidation) is running. Non-blocking, so
+    /// it lives with background tasks rather than in the footer status.
+    dream: bool,
 }
 
 impl Sidebar {
@@ -66,6 +69,7 @@ impl Sidebar {
         todo_list: &TodoList,
         tasks: &[SidebarTaskSnapshot],
         agents: &[AgentSnapshot],
+        dream: bool,
     ) {
         self.hide();
         let block = Block::default()
@@ -92,6 +96,7 @@ impl Sidebar {
             todo_list,
             tasks,
             agents,
+            dream,
         };
         let (all_lines, click_targets) = self.build_lines(inner.width, data);
 
@@ -243,7 +248,17 @@ impl Sidebar {
                         self.render_todos(&mut lines, &mut targets, width, data.todo_list);
                     }
                     SidebarSection::Tasks => {
-                        self.render_tasks(&mut lines, &mut targets, width, data.tasks);
+                        if data.dream {
+                            lines.push(Line::from(vec![
+                                Span::styled("  \u{25e6} ", Style::default().fg(palette::BLUE)),
+                                Span::styled("Dream", Style::default().fg(palette::TEXT)),
+                                Span::styled(" running", Style::default().fg(palette::MUTED)),
+                            ]));
+                            targets.push(ClickTarget::None);
+                        }
+                        if !(data.dream && data.tasks.is_empty()) {
+                            self.render_tasks(&mut lines, &mut targets, width, data.tasks);
+                        }
                     }
                     SidebarSection::Agents => {
                         self.render_agents(&mut lines, &mut targets, width, data.agents);
@@ -275,7 +290,7 @@ impl Sidebar {
             SidebarSection::Providers => !data.provider_models.is_empty(),
             SidebarSection::Skills => !data.active_skills.is_empty(),
             SidebarSection::Todos => !data.todo_list.todos.is_empty(),
-            SidebarSection::Tasks => !data.tasks.is_empty(),
+            SidebarSection::Tasks => !data.tasks.is_empty() || data.dream,
             SidebarSection::Agents => !data.agents.is_empty(),
         }
     }
@@ -952,6 +967,7 @@ mod tests {
                 &todos,
                 &[],
                 &[],
+                false,
             );
         };
 
@@ -990,6 +1006,7 @@ mod tests {
             &crate::todos::TodoList::default(),
             &[],
             &[],
+            false,
         );
         buffer_text(&buf)
     }
@@ -1010,6 +1027,7 @@ mod tests {
             &crate::todos::TodoList::default(),
             &[],
             &[],
+            false,
         );
         buffer_text(&buf)
     }
@@ -1037,6 +1055,7 @@ mod tests {
             &todos,
             &[],
             &[],
+            false,
         );
 
         let clickable_rows = sidebar
@@ -1166,6 +1185,7 @@ mod tests {
             &crate::todos::TodoList::default(),
             &[],
             &[],
+            false,
         );
 
         let text = buffer_text(&buf);
@@ -1191,12 +1211,45 @@ mod tests {
             &crate::todos::TodoList::default(),
             &[],
             &[],
+            false,
         );
 
         let text = buffer_text(&buf);
         assert!(text.contains("Skills (2 active)"), "got:\n{text}");
         assert!(text.contains("programmer-guide"), "got:\n{text}");
         assert!(text.contains("release"), "got:\n{text}");
+    }
+
+    #[test]
+    fn running_dream_shows_with_background_tasks_only_while_active() {
+        let render = |dream: bool| {
+            let mut sidebar = Sidebar::new();
+            let area = Rect::new(0, 0, Sidebar::needed_width(), 10);
+            let mut buf = Buffer::empty(area);
+            sidebar.render(
+                area,
+                &mut buf,
+                &[],
+                false,
+                &[],
+                &[],
+                "",
+                &[],
+                &crate::todos::TodoList::default(),
+                &[],
+                &[],
+                dream,
+            );
+            buffer_text(&buf)
+        };
+
+        let active = render(true);
+        assert!(active.contains("Tasks"), "got:\n{active}");
+        assert!(active.contains("Dream"), "got:\n{active}");
+        assert!(!active.contains("No background tasks"), "got:\n{active}");
+        let idle = render(false);
+        assert!(!idle.contains("Dream"), "got:\n{idle}");
+        assert!(!idle.contains("Tasks"), "got:\n{idle}");
     }
 
     #[test]
@@ -1227,6 +1280,7 @@ mod tests {
             &crate::todos::TodoList::default(),
             &tasks,
             &[],
+            false,
         );
 
         let text = buffer_text(&buf);
@@ -1268,6 +1322,7 @@ mod tests {
             &crate::todos::TodoList::default(),
             &tasks,
             &[],
+            false,
         );
 
         let text = buffer_text(&buf);
@@ -1292,6 +1347,7 @@ mod tests {
             &crate::todos::TodoList::default(),
             &tasks,
             &[],
+            false,
         );
         assert!(!buffer_text(&buf2).contains("exit 101"));
     }
@@ -1360,6 +1416,7 @@ mod tests {
             &crate::todos::TodoList::default(),
             &[],
             &agents,
+            false,
         );
 
         let text = buffer_text(&buf);
