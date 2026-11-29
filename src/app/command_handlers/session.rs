@@ -352,6 +352,11 @@ fn help(app: &mut App<'_>) -> CommandOutcome {
         .map(|(command, description)| format!("  {command:35} {description}"))
         .collect();
     lines.insert(0, "Available commands:".to_string());
+    lines.extend([
+        String::new(),
+        "Conversation shortcut: Ctrl+O — expand/collapse all details".to_string(),
+        "In an interactive terminal, Ctrl+O still toggles input grab.".to_string(),
+    ]);
     app.agent_loop
         .session
         .conversation

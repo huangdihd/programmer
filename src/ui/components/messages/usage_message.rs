@@ -70,41 +70,32 @@ impl UsageMessage {
         } else {
             "memories"
         };
+        let faint = Style::new().fg(palette::FAINT);
+        let value = Style::new().fg(palette::MUTED);
         let mut lines = vec![Line::from(vec![
-            Span::styled(
-                if self.expanded { "▾ " } else { "▸ " },
-                Style::new().fg(palette::FAINT),
-            ),
-            Span::styled(total.to_string(), Style::new().fg(palette::CYAN)),
-            Span::styled(" tokens(", Style::new().fg(palette::MUTED)),
-            Span::styled(
-                format!("{cached_percent}%"),
-                Style::new().fg(palette::GREEN),
-            ),
-            Span::styled(" cached)", Style::new().fg(palette::MUTED)),
-            Span::styled(" · ", Style::new().fg(palette::FAINT)),
-            Span::styled(memory_count.clone(), Style::new().fg(palette::YELLOW)),
-            Span::styled(format!(" {memory_label}"), Style::new().fg(palette::MUTED)),
+            Span::styled(if self.expanded { "▾ " } else { "▸ " }, faint),
+            Span::styled(compact_count(total), value),
+            Span::styled(" tokens · ", faint),
+            Span::styled(format!("{cached_percent}%"), value),
+            Span::styled(" cached · ", faint),
+            Span::styled(memory_count.clone(), value),
+            Span::styled(format!(" {memory_label}"), faint),
         ])];
         if self.expanded {
-            for (label, value, color) in [
-                ("Input", u64::from(self.input_tokens), palette::BLUE),
-                (
-                    "Cached",
-                    u64::from(self.cached_input_tokens),
-                    palette::GREEN,
-                ),
-                ("Output", u64::from(self.output_tokens), palette::PURPLE),
-                ("Total", total, palette::CYAN),
+            for (label, amount) in [
+                ("Input", u64::from(self.input_tokens)),
+                ("Cached", u64::from(self.cached_input_tokens)),
+                ("Output", u64::from(self.output_tokens)),
+                ("Total", total),
             ] {
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {label:<8}"), Style::new().fg(palette::MUTED)),
-                    Span::styled(value.to_string(), Style::new().fg(color)),
+                    Span::styled(format!("  {label:<8}"), faint),
+                    Span::styled(grouped_count(amount), Style::new().fg(palette::TEXT)),
                 ]));
             }
             lines.push(Line::from(vec![
-                Span::styled("  Memories recalled: ", Style::new().fg(palette::MUTED)),
-                Span::styled(memory_count, Style::new().fg(palette::YELLOW)),
+                Span::styled("  Memories recalled: ", faint),
+                Span::styled(memory_count, Style::new().fg(palette::TEXT)),
             ]));
             if self.recalled_memories.is_some_and(|count| count > 0) && self.memories.is_empty() {
                 lines.push(Line::from(Span::styled(
@@ -123,6 +114,30 @@ impl UsageMessage {
         }
         Paragraph::new(lines).wrap(Wrap { trim: false })
     }
+}
+
+/// `1458524` → `1.46M`, `19370` → `19.4k`; small counts stay exact. The
+/// exact figures are one click away in the expanded rows.
+fn compact_count(n: u64) -> String {
+    match n {
+        0..=9_999 => n.to_string(),
+        10_000..=999_999 => format!("{:.1}k", n as f64 / 1_000.0),
+        1_000_000..=999_999_999 => format!("{:.2}M", n as f64 / 1_000_000.0),
+        _ => format!("{:.2}B", n as f64 / 1_000_000_000.0),
+    }
+}
+
+/// `1458524` → `1,458,524`.
+fn grouped_count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -152,12 +167,14 @@ mod tests {
     #[test]
     fn usage_is_a_compact_borderless_summary() {
         let (buffer, lines) = render(UsageMessage::new(180000, 9135, 60000, Some(1)));
-        assert_eq!(lines[0], "▸ 189135 tokens(33% cached) · 1 memory");
+        assert_eq!(lines[0], "▸ 189.1k tokens · 33% cached · 1 memory");
         assert!(lines[1..].iter().all(String::is_empty));
+        // Figures read in the body tone; labels stay faint. No rainbow.
         for (text, color) in [
-            ("189135", palette::CYAN),
-            ("33%", palette::GREEN),
-            ("1 memory", palette::YELLOW),
+            ("189.1k", palette::MUTED),
+            ("33%", palette::MUTED),
+            ("1 memory", palette::MUTED),
+            ("tokens", palette::FAINT),
         ] {
             let x = lines[0][..lines[0].find(text).unwrap()].chars().count() as u16;
             assert_eq!(buffer.cell((x, 0)).unwrap().fg, color);
@@ -173,7 +190,7 @@ mod tests {
             (None, "n/a memories"),
         ] {
             let (_, lines) = render(UsageMessage::new(0, 0, 5, count));
-            assert_eq!(lines[0], format!("▸ 0 tokens(0% cached) · {label}"));
+            assert_eq!(lines[0], format!("▸ 0 tokens · 0% cached · {label}"));
         }
         let (_, lines) = render(UsageMessage::new(0, 0, 0, None).expanded(true));
         assert_eq!(lines[5], "  Memories recalled: n/a");
@@ -184,8 +201,8 @@ mod tests {
     fn totals_and_cached_percent_do_not_overflow() {
         let (_, lines) =
             render(UsageMessage::new(u32::MAX, u32::MAX, u32::MAX, Some(0)).expanded(true));
-        assert_eq!(lines[0], "▾ 8589934590 tokens(100% cached) · 0 memories");
-        assert_eq!(lines[4], "  Total   8589934590");
+        assert_eq!(lines[0], "▾ 8.59B tokens · 100% cached · 0 memories");
+        assert_eq!(lines[4], "  Total   8,589,934,590");
         assert!(lines[6].is_empty());
     }
 
@@ -202,7 +219,7 @@ mod tests {
         assert_eq!(
             &lines[..9],
             &[
-                "▾ 20 tokens(38% cached) · 2 memories",
+                "▾ 20 tokens · 38% cached · 2 memories",
                 "  Input   13",
                 "  Cached  5",
                 "  Output  7",
@@ -213,13 +230,9 @@ mod tests {
                 "    continued",
             ]
         );
-        for (y, color) in [
-            (1, palette::BLUE),
-            (2, palette::GREEN),
-            (3, palette::PURPLE),
-            (4, palette::CYAN),
-        ] {
-            assert_eq!(buffer.cell((10, y)).unwrap().fg, color);
+        for y in 1..=4 {
+            assert_eq!(buffer.cell((2, y)).unwrap().fg, palette::FAINT);
+            assert_eq!(buffer.cell((10, y)).unwrap().fg, palette::TEXT);
         }
     }
 
@@ -233,7 +246,7 @@ mod tests {
                 .expanded(true)
                 .expanded(false),
         );
-        assert_eq!(lines[0], "▸ 3 tokens(0% cached) · 1 memory");
+        assert_eq!(lines[0], "▸ 3 tokens · 0% cached · 1 memory");
         assert!(lines[1..].iter().all(String::is_empty));
     }
 }

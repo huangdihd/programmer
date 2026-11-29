@@ -752,6 +752,7 @@ impl App<'_> {
         // No title bar: the session title lives in the sidebar and the Dream
         // indicator in the footer, so the transcript starts on the first row.
         let content_area = area;
+        self.ui.footer.expand_all = self.ui.conversation_panel.expand_all;
         let sidebar_resize_preview_x = self.ui.sidebar_resize_preview.map(|width| {
             content_area
                 .right()
@@ -769,7 +770,12 @@ impl App<'_> {
                 ])
                 .split(content_area);
 
-            let main_area = horiz[0];
+            // One blank column before the sidebar border, so bordered widgets in
+            // the main area (input box, prompts) never butt against it as `││`.
+            let main_area = Rect {
+                width: horiz[0].width.saturating_sub(1),
+                ..horiz[0]
+            };
             if self.ui.sidebar_resizing {
                 let cache_valid =
                     self.ui

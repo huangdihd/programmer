@@ -98,10 +98,17 @@ impl Widget for &Footer {
 
         (&self.status).render(chunks[2], buf);
 
+        let expand_all = self.expand_all_text();
+        if !expand_all.is_empty() {
+            Paragraph::new(expand_all)
+                .style(Style::default().fg(palette::BLUE))
+                .render(chunks[3], buf);
+        }
+
         if !lsp_text.is_empty() {
             Paragraph::new(lsp_text)
                 .style(lsp_style)
-                .render(chunks[3], buf);
+                .render(chunks[4], buf);
         }
 
         // Keep the active model and independently clickable thinking level
@@ -110,10 +117,10 @@ impl Widget for &Footer {
             Paragraph::new(model_text)
                 .right_aligned()
                 .style(Style::default().fg(role::SUBTLE))
-                .render(chunks[4], buf);
+                .render(chunks[5], buf);
             Paragraph::new(thinking_text)
                 .style(Style::default().fg(role::SUBTLE))
-                .render(chunks[5], buf);
+                .render(chunks[6], buf);
         }
     }
 }
@@ -139,5 +146,23 @@ mod cancellation_tests {
         assert!(line.contains("tool batch: command"));
         assert!(!line.contains("provider"));
         assert!(!line.contains("GPL"));
+    }
+
+    #[test]
+    fn expand_all_is_announced_in_the_footer_only_while_active() {
+        let render = |expand_all: bool| {
+            let mut footer = Footer::new();
+            footer.current_model = "provider/model".into();
+            footer.expand_all = expand_all;
+            let area = Rect::new(0, 0, 100, 1);
+            let mut buffer = Buffer::empty(area);
+            (&footer).render(area, &mut buffer);
+            (0..area.width)
+                .map(|x| buffer[(x, 0)].symbol())
+                .collect::<String>()
+        };
+        assert!(render(true).contains("all expanded"));
+        assert!(!render(false).contains("expanded"));
+        assert!(render(true).contains("provider/model"));
     }
 }

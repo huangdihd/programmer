@@ -127,19 +127,44 @@ impl<'a> ToolCallMessage<'a> {
         let value = serde_json::from_str::<serde_json::Value>(&self.call.arguments).ok();
 
         if !self.expanded {
+            let glyph = match (failed, output.is_some()) {
+                (true, _) => "\u{2717} ",
+                (false, true) => "\u{2713} ",
+                (false, false) => "\u{25d0} ",
+            };
+            let (summary, multiline) = one_line_summary(value.as_ref(), &self.call.arguments);
+            let summary = if summary.is_empty() {
+                String::new()
+            } else {
+                format!("  {summary}{}", if multiline { "..." } else { "" })
+            };
+            let label_style = Style::new().fg(palette::FAINT);
+            let head = 2 + glyph.width() + self.call.name.width();
+            let width = usize::from(self.width);
+            // The approval label sits at the right end of the header row when
+            // the summary can still keep a useful width; otherwise it falls
+            // back to its own row so it is never cut off.
+            let inline_label = self
+                .approval_label
+                .filter(|label| head + label.width() + 2 + 12 <= width);
+            let summary_room = width
+                .saturating_sub(head)
+                .saturating_sub(inline_label.map_or(0, |label| label.width() + 2));
+            let summary = truncate_to_width(&summary, summary_room);
             let mut spans = vec![
                 Span::styled("\u{25B8} ", title_muted),
+                Span::styled(glyph, title_accent),
                 Span::styled(self.call.name.clone(), title_accent),
+                Span::styled(summary.clone(), title_muted),
             ];
-            let (summary, multiline) = one_line_summary(value.as_ref(), &self.call.arguments);
-            if !summary.is_empty() {
-                let suffix = if multiline { "..." } else { "" };
-                spans.push(Span::styled(format!("  {summary}{suffix}"), title_muted));
+            if let Some(label) = inline_label {
+                let used = head + summary.width();
+                let gap = width.saturating_sub(used + label.width()).max(2);
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.push(Span::styled(label.to_string(), label_style));
             }
             let mut lines = vec![Line::from(spans)];
-            // Approval label (collapsed): subtle line below the tool name.
-            if let Some(label) = self.approval_label {
-                let label_style = Style::new().fg(palette::MUTED).add_modifier(Modifier::DIM);
+            if let Some(label) = self.approval_label.filter(|_| inline_label.is_none()) {
                 lines.push(Line::from(Span::styled(format!("  {label}"), label_style)));
             }
             if let Some(text) = &result_text {
@@ -524,6 +549,27 @@ fn value_text(value: &serde_json::Value) -> String {
     }
 }
 
+/// Cut `text` to at most `width` display columns, ending in `…` when cut.
+fn truncate_to_width(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    if width > 0 {
+        out.push('\u{2026}');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,6 +678,73 @@ mod tests {
             color(ToolCallMessage::new(&call, 80).failed(true).into_text()),
             Some(palette::RED)
         );
+    }
+
+    #[test]
+    fn approval_label_sits_at_the_end_of_the_header_row_and_never_gets_cut() {
+        let call = FunctionToolCall {
+            arguments: r#"{"command":"cargo test --workspace --all-features -- --nocapture"}"#
+                .to_string(),
+            call_id: "call".to_string(),
+            namespace: None,
+            name: "command".to_string(),
+            id: None,
+            status: None,
+        };
+        let output = FunctionCallOutputItemParam {
+            call_id: "call".to_string(),
+            output: FunctionCallOutput::Text("ok".to_string()),
+            id: None,
+            status: None,
+        };
+        let row = |text: &Text<'static>, index: usize| {
+            text.lines[index]
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+
+        let wide = ToolCallMessage::new(&call, 60)
+            .output(Some(&output))
+            .approval_label(Some("approved by Auto mode"))
+            .into_text();
+        let header = row(&wide, 0);
+        assert!(header.starts_with("▸ ✓ command  cargo test"), "{header}");
+        assert!(header.ends_with("approved by Auto mode"), "{header}");
+        assert_eq!(header.width(), 60, "{header}");
+        assert!(header.contains('…'), "long summary is shortened: {header}");
+        assert!(row(&wide, 1).contains("⎿ ok"));
+
+        // Too narrow to share the row: the label keeps its own line intact.
+        let narrow = ToolCallMessage::new(&call, 30)
+            .output(Some(&output))
+            .approval_label(Some("approved by Auto mode"))
+            .into_text();
+        assert!(!row(&narrow, 0).contains("approved"));
+        assert_eq!(row(&narrow, 1), "  approved by Auto mode");
+    }
+
+    #[test]
+    fn legacy_emoji_approval_labels_render_without_the_emoji() {
+        let call = FunctionToolCall {
+            arguments: "{}".to_string(),
+            call_id: "call".to_string(),
+            namespace: None,
+            name: "test_tool".to_string(),
+            id: None,
+            status: None,
+        };
+        let text = ToolCallMessage::new(&call, 80)
+            .approval_label(Some("\u{1f916} approved by Auto mode"))
+            .into_text();
+        let header: String = text.lines[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(header.ends_with("approved by Auto mode"), "{header}");
+        assert!(!header.contains('\u{1f916}'), "{header}");
     }
 
     #[test]

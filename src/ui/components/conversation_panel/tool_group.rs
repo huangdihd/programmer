@@ -605,10 +605,20 @@ pub(crate) fn build_tool_group_paragraph_with_reasoning_cache<'a>(
         Modifier::empty()
     };
     let header_muted = muted.add_modifier(header_modifier);
+    let glyph = if failed > 0 {
+        "\u{2717} "
+    } else if completed == members.len() {
+        "\u{2713} "
+    } else {
+        "\u{25d0} "
+    };
     let mut lines = vec![Line::from(vec![
         Span::styled(format!("{arrow} "), header_muted),
         Span::styled(
-            group.title_with_members(members, completed, failed),
+            format!(
+                "{glyph}{}",
+                group.title_with_members(members, completed, failed)
+            ),
             Style::new()
                 .fg(color)
                 .add_modifier(Modifier::BOLD | header_modifier),
@@ -813,14 +823,31 @@ fn collapsed_summary(
     thought_in_progress: bool,
 ) -> String {
     let mut parts = Vec::with_capacity(4);
-    let names: Vec<String> = members
+    // Distinct tool names in first-use order, with a count when repeated:
+    // `command ×4, write_file` rather than `command, write_file, command, …`.
+    let mut names: Vec<(String, usize)> = Vec::new();
+    for member in members {
+        let name = display_tool_name(&member.call.name);
+        match names.iter_mut().find(|(existing, _)| *existing == name) {
+            Some((_, count)) => *count += 1,
+            None => names.push((name, 1)),
+        }
+    }
+    let shown: Vec<String> = names
         .iter()
-        .map(|member| display_tool_name(&member.call.name))
+        .take(SUMMARY_TOOL_CAP)
+        .map(|(name, count)| {
+            if *count > 1 {
+                format!("{name} \u{d7}{count}")
+            } else {
+                name.clone()
+            }
+        })
         .collect();
     if names.len() > SUMMARY_TOOL_CAP {
-        parts.push(format!("{}, …", names[..SUMMARY_TOOL_CAP].join(", ")));
+        parts.push(format!("{}, …", shown.join(", ")));
     } else {
-        parts.push(names.join(", "));
+        parts.push(shown.join(", "));
     }
     if let Some(server) = group.mcp_server() {
         parts.push(format!("via {server}"));
@@ -1459,6 +1486,39 @@ mod tests {
         let grep_pos = summary.find("read_file").unwrap();
         let thought_pos = summary.find("✻").unwrap();
         assert!(thought_pos > grep_pos, "{summary}");
+    }
+
+    #[test]
+    fn collapsed_group_counts_repeated_tools_and_marks_its_state() {
+        let items = vec![
+            call(0, "command"),
+            call(1, "write_file"),
+            call(2, "command"),
+            call(3, "command"),
+        ];
+        let group = discover_tool_groups(&items).pop().unwrap();
+        let members: Vec<_> = (0..items.len())
+            .map(|index| ToolGroupMember {
+                index,
+                call: function_call(&items[index]).unwrap(),
+                output: None,
+                live_output: None,
+                expanded: false,
+            })
+            .collect();
+
+        let (paragraph, _, _) = build_tool_group_paragraph(&group, &members, &[], 80, false, false);
+        let rendered = render_paragraph(&paragraph, 80, 4);
+
+        assert!(rendered.contains("command ×3, write_file"), "{rendered}");
+        assert!(
+            !rendered.contains("command, write_file, command"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.lines().next().unwrap().starts_with("▸ ◐ "),
+            "pending group header: {rendered}"
+        );
     }
 
     #[test]

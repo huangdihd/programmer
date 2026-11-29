@@ -43,6 +43,8 @@ pub struct Footer {
     /// Whether the project has an LSP checker configured, so the LSP block shows
     /// even before a server has started.
     pub lsp_configured: bool,
+    /// Ctrl+O is showing every foldable transcript item expanded.
+    pub expand_all: bool,
 }
 
 impl Footer {
@@ -55,6 +57,7 @@ impl Footer {
             sandbox_mode: SandboxMode::default(),
             sandbox_profile: String::new(),
             lsp_configured: false,
+            expand_all: false,
         }
     }
 
@@ -66,6 +69,16 @@ impl Footer {
     /// Width of the work-mode segment: a two-column gutter, the chip, a gap.
     pub(crate) fn mode_len(&self) -> u16 {
         2 + self.mode_chip().width() as u16 + 1
+    }
+
+    /// Shown while Ctrl+O expands everything, so a fully expanded transcript
+    /// never looks like the normal view.
+    pub(crate) fn expand_all_text(&self) -> &'static str {
+        if self.expand_all {
+            " \u{25be} all expanded "
+        } else {
+            ""
+        }
     }
 
     pub(crate) fn model_text(&self) -> String {
@@ -126,14 +139,14 @@ impl Footer {
         [
             (FooterTarget::WorkMode, chunks[0]),
             (FooterTarget::Security, chunks[1]),
-            (FooterTarget::Diagnostics, chunks[3]),
-            (FooterTarget::Model, chunks[4]),
-            (FooterTarget::Thinking, chunks[5]),
+            (FooterTarget::Diagnostics, chunks[4]),
+            (FooterTarget::Model, chunks[5]),
+            (FooterTarget::Thinking, chunks[6]),
         ]
     }
 
     /// Footer columns, left to right: work mode, sandbox, status (flexible),
-    /// LSP, model, thinking level. Empty while cancelling, when the
+    /// the Ctrl+O indicator, LSP, model, thinking level. Empty while cancelling, when the
     /// status takes the whole row.
     pub(crate) fn layout(&self, area: Rect) -> Vec<Rect> {
         if self.status.status
@@ -162,6 +175,7 @@ impl Footer {
                 Constraint::Length(mode_len),
                 Constraint::Length(sandbox_len),
                 Constraint::Min(1),
+                Constraint::Length(self.expand_all_text().width() as u16),
                 Constraint::Length(lsp_len),
                 Constraint::Length(model_len),
                 Constraint::Length(thinking_len),

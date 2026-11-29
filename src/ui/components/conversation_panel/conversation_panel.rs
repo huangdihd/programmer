@@ -115,6 +115,10 @@ fn find_copy_button_bounds(buttons: &[CodeCopyButton], row: u16, x: u16) -> Opti
 
 /// Whether an item has collapsible detail the user can click to expand.
 pub(crate) fn is_foldable(item: &MessageItem) -> bool {
+    if let MessageItem::Input(input) = item {
+        return crate::ui::components::messages::recall_message::RecallMessage::from_input(input)
+            .is_some();
+    }
     matches!(
         item,
         MessageItem::Output(OutputItem::Reasoning(_))
@@ -549,6 +553,8 @@ pub struct ConversationPanel {
     /// Indices into `items` that the user has expanded. Foldable items (reasoning,
     /// tool calls, tool results) render collapsed unless their index is here.
     pub(crate) expanded_items: HashSet<usize>,
+    /// View-only override; individual expansion choices remain intact.
+    pub(crate) expand_all: bool,
     /// Stable first-call ids of tool groups the user opened.
     pub(crate) expanded_tool_groups: HashSet<String>,
     /// The screen area the panel last rendered into, and the scroll offset used,
@@ -664,6 +670,12 @@ pub struct ConversationPanel {
 }
 
 impl ConversationPanel {
+    pub(crate) fn toggle_expand_all(&mut self) {
+        self.expand_all = !self.expand_all;
+        self.live_render_cache = None;
+        self.viewport_paragraph_cache = ViewportParagraphCache::default();
+    }
+
     pub fn new() -> Self {
         Self::from_shared(std::sync::Arc::new(std::sync::Mutex::new(
             crate::conversation::Conversation::new(),
@@ -684,6 +696,7 @@ impl ConversationPanel {
             last_scroll_at: None,
             last_scroll_activity_at: None,
             expanded_items: HashSet::new(),
+            expand_all: false,
             expanded_tool_groups: HashSet::new(),
             view_area: Rect::ZERO,
             view_offset: 0,
@@ -1913,7 +1926,7 @@ impl ConversationPanel {
                 let Some(key) = live_response_message_key(item, index, generation) else {
                     continue;
                 };
-                let expanded = self.live_expanded_items.contains(&index);
+                let expanded = self.expand_all || self.live_expanded_items.contains(&index);
                 let job_key = (generation, revision, width, expanded);
                 if self.live_markdown_last_job.get(&key) == Some(&job_key) {
                     continue;
@@ -2000,7 +2013,7 @@ impl ConversationPanel {
             if !matches!(item, OutputItem::Message(_) | OutputItem::Reasoning(_)) {
                 continue;
             }
-            let expanded = self.expanded_items.contains(&index);
+            let expanded = self.expand_all || self.expanded_items.contains(&index);
             if self.live_markdown_front.get(key).is_some_and(|snapshot| {
                 let required_revision = self
                     .live_markdown_history_revisions

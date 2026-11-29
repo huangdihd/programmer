@@ -32,6 +32,7 @@ use crate::ui::components::messages::error_message::ErrorMessage;
 use crate::ui::components::messages::info_message::InfoMessage;
 use crate::ui::components::messages::peer_exchange::PeerExchangeMessage;
 use crate::ui::components::messages::pending_message::PendingMessage;
+use crate::ui::components::messages::recall_message::RecallMessage;
 use crate::ui::components::messages::tool_result::ToolResultMessage;
 use crate::ui::components::messages::usage_message::UsageMessage;
 use crate::ui::components::messages::user_message::UserMessage;
@@ -58,6 +59,7 @@ fn estimate_item_height(item: &MessageItem, width: u16) -> u16 {
     let w = width.max(40) as usize;
     match item {
         MessageItem::Input(input) if is_hidden_developer_input(input) => 0,
+        MessageItem::Input(input) if RecallMessage::from_input(input).is_some() => 1,
         MessageItem::Input(input) => {
             let text = extract_input_text(input).unwrap_or_default();
             rough_line_count(&text, w).saturating_add(input_image_rows(input))
@@ -107,11 +109,16 @@ fn input_image_rows(input: &InputItem) -> u16 {
 }
 
 fn is_hidden_developer_input(input: &InputItem) -> bool {
-    matches!(
-        input,
-        InputItem::Item(Item::Message(ApiMessageItem::Input(message)))
-            if message.role == InputRole::Developer
-    )
+    let developer = match input {
+        InputItem::Item(Item::Message(ApiMessageItem::Input(message))) => {
+            message.role == InputRole::Developer
+        }
+        InputItem::EasyMessage(message) => {
+            message.role == async_openai::types::responses::Role::Developer
+        }
+        _ => false,
+    };
+    developer && RecallMessage::from_input(input).is_none()
 }
 
 /// Rough line count: chars / width, plus explicit newlines.
@@ -317,12 +324,13 @@ fn materialize_live_cache(
     cache: &LiveRenderCache,
     live_expanded_groups: &HashSet<String>,
     expanded_tool_groups: &HashSet<String>,
+    expand_all: bool,
 ) -> MaterializedLiveCache {
     let mut paragraphs = Vec::with_capacity(cache.slots.len());
     let mut headers = Vec::with_capacity(cache.slots.len());
     for slot in &cache.slots {
         let (paragraph, group_header) =
-            materialize_live_slot(slot, live_expanded_groups, expanded_tool_groups);
+            materialize_live_slot(slot, live_expanded_groups, expanded_tool_groups, expand_all);
         paragraphs.push(paragraph);
         headers.push(group_header);
     }
@@ -333,6 +341,7 @@ fn materialize_live_slot(
     slot: &CachedLiveSlot,
     live_expanded_groups: &HashSet<String>,
     expanded_tool_groups: &HashSet<String>,
+    expand_all: bool,
 ) -> (LiveParagraph, LiveGroupHeader) {
     match slot {
         CachedLiveSlot::Fixed {
@@ -346,7 +355,8 @@ fn materialize_live_slot(
             expanded,
             expanded_headers,
         } => {
-            let is_expanded = live_expanded_groups.contains(group_key)
+            let is_expanded = expand_all
+                || live_expanded_groups.contains(group_key)
                 || expanded_tool_groups.contains(group_key);
             let (paragraph, headers) = if is_expanded {
                 (expanded, expanded_headers)
@@ -384,6 +394,7 @@ fn build_live_group_slot<'a>(
     live_index_base: usize,
     content_width: u16,
     group_expanded: bool,
+    expand_all: bool,
     live_reasoning_text: &HashMap<usize, GroupReasoningRender>,
     live_reasoning_indices: &HashSet<usize>,
     image_previews: &crate::ui::image_preview::ImagePreviewStore,
@@ -415,7 +426,7 @@ fn build_live_group_slot<'a>(
                     call,
                     output: outputs_by_call.get(call.call_id.as_str()).copied(),
                     live_output: live_outputs[position].as_deref(),
-                    expanded: expanded_items.contains(&member_index),
+                    expanded: expand_all || expanded_items.contains(&member_index),
                 };
             }
             let live_index = member_index - live_index_base;
@@ -428,7 +439,7 @@ fn build_live_group_slot<'a>(
                 call,
                 output: None,
                 live_output: None,
-                expanded: live_expanded_items.contains(&live_index),
+                expanded: expand_all || live_expanded_items.contains(&live_index),
             }
         })
         .collect();
@@ -441,14 +452,18 @@ fn build_live_group_slot<'a>(
                     MessageItem::Output(OutputItem::Reasoning(item)) => item,
                     _ => unreachable!("absorbed items are reasoning"),
                 };
-                return (index, item, expanded_items.contains(&index));
+                return (index, item, expand_all || expanded_items.contains(&index));
             }
             let live_index = index - live_index_base;
             let item = match &receiving_items[live_index].0 {
                 OutputItem::Reasoning(item) => item,
                 _ => unreachable!("absorbed items are reasoning"),
             };
-            (index, item, live_expanded_items.contains(&live_index))
+            (
+                index,
+                item,
+                expand_all || live_expanded_items.contains(&live_index),
+            )
         })
         .collect();
     let thought_in_progress = group
@@ -596,12 +611,17 @@ fn build_item_paragraph(
                 Vec::new(),
             )
         }
-        MessageItem::Input(input_item) => (
-            UserMessage::new(input_item, content_width)
-                .image_previews(image_previews)
-                .into_paragraph(),
-            Vec::new(),
-        ),
+        MessageItem::Input(input_item) => {
+            if let Some(recall) = RecallMessage::from_input(input_item) {
+                return (recall.into_paragraph(expanded, content_width), Vec::new());
+            }
+            (
+                UserMessage::new(input_item, content_width)
+                    .image_previews(image_previews)
+                    .into_paragraph(),
+                Vec::new(),
+            )
+        }
         MessageItem::Output(output_item) => AssistantMessage::new(output_item, content_width)
             .image_previews(image_previews)
             .expanded(expanded)
@@ -883,7 +903,7 @@ impl Widget for &mut ConversationPanel {
                 let group = &tool_groups[group_index];
                 if group.member_indices[0] != index {
                     0
-                } else if self.expanded_tool_groups.contains(&group.key) {
+                } else if self.expand_all || self.expanded_tool_groups.contains(&group.key) {
                     1 + group
                         .member_indices
                         .iter()
@@ -951,7 +971,7 @@ impl Widget for &mut ConversationPanel {
         }
 
         for (index, &group_index) in group_by_item.iter().enumerate() {
-            let expanded = self.expanded_items.contains(&index);
+            let expanded = self.expand_all || self.expanded_items.contains(&index);
             let group = group_index.map(|group_index| &tool_groups[group_index]);
             let is_group_start = group.is_some_and(|group| group.member_indices[0] == index);
             let hidden_group_member = group.is_some() && !is_group_start;
@@ -1009,20 +1029,20 @@ impl Widget for &mut ConversationPanel {
             let group_render_key = group.filter(|_| is_group_start).map(|group| {
                 // Open runs stay collapsed by default, same as closed ones;
                 // only the user's explicit expansion opens a group.
-                let group_expanded = self.expanded_tool_groups.contains(&group.key);
+                let group_expanded =
+                    self.expand_all || self.expanded_tool_groups.contains(&group.key);
                 let member_states = group.member_indices.iter().map(|&member_index| {
                     let call = function_call(&conv.items[member_index]).unwrap();
                     let output = outputs_by_call.get(call.call_id.as_str());
                     format!(
                         "{}{}",
-                        usize::from(self.expanded_items.contains(&member_index)),
+                        usize::from(self.expand_all || self.expanded_items.contains(&member_index)),
                         output.map_or('p', |(_, failed, _)| if *failed { 'f' } else { 's' })
                     )
                 });
-                let absorbed_states = group
-                    .absorbed
-                    .iter()
-                    .map(|&index| usize::from(self.expanded_items.contains(&index)).to_string());
+                let absorbed_states = group.absorbed.iter().map(|&index| {
+                    usize::from(self.expand_all || self.expanded_items.contains(&index)).to_string()
+                });
                 format!(
                     "{}:{}:{}",
                     usize::from(group_expanded),
@@ -1031,14 +1051,15 @@ impl Widget for &mut ConversationPanel {
                 )
             });
             let group_has_live_output = group.filter(|_| is_group_start).is_some_and(|group| {
-                self.expanded_tool_groups.contains(&group.key)
-                    && group.member_indices.iter().any(|&member_index| {
-                        let call = function_call(&conv.items[member_index]).unwrap();
-                        !outputs_by_call.contains_key(call.call_id.as_str())
-                            && call.name == crate::tools::command::NAME
-                            && crate::tools::command::live_output(&self.tasks, &call.call_id)
-                                .is_some()
-                    })
+                self.expand_all
+                    || self.expanded_tool_groups.contains(&group.key)
+                        && group.member_indices.iter().any(|&member_index| {
+                            let call = function_call(&conv.items[member_index]).unwrap();
+                            !outputs_by_call.contains_key(call.call_id.as_str())
+                                && call.name == crate::tools::command::NAME
+                                && crate::tools::command::live_output(&self.tasks, &call.call_id)
+                                    .is_some()
+                        })
             });
             let history_dirty = if is_group_start {
                 group.is_some_and(|group| {
@@ -1100,7 +1121,8 @@ impl Widget for &mut ConversationPanel {
                             }),
                     }
                 } else if let Some(group) = group.filter(|_| is_group_start) {
-                    let group_expanded = self.expanded_tool_groups.contains(&group.key);
+                    let group_expanded =
+                        self.expand_all || self.expanded_tool_groups.contains(&group.key);
                     let live_outputs: Vec<Option<String>> = group
                         .member_indices
                         .iter()
@@ -1125,7 +1147,8 @@ impl Widget for &mut ConversationPanel {
                                 call,
                                 output: outputs_by_call.get(call.call_id.as_str()).copied(),
                                 live_output: live_outputs[position].as_deref(),
-                                expanded: self.expanded_items.contains(&member_index),
+                                expanded: self.expand_all
+                                    || self.expanded_items.contains(&member_index),
                             }
                         })
                         .collect();
@@ -1137,7 +1160,11 @@ impl Widget for &mut ConversationPanel {
                                 MessageItem::Output(OutputItem::Reasoning(item)) => item,
                                 _ => unreachable!("absorbed items are reasoning"),
                             };
-                            (index, item, self.expanded_items.contains(&index))
+                            (
+                                index,
+                                item,
+                                self.expand_all || self.expanded_items.contains(&index),
+                            )
                         })
                         .collect();
                     let (paragraph, member_headers, copy_buttons) =
@@ -1273,6 +1300,7 @@ impl Widget for &mut ConversationPanel {
                 self.live_render_cache.as_ref().unwrap(),
                 &self.live_expanded_groups,
                 &self.expanded_tool_groups,
+                self.expand_all,
             );
             self.live_paragraphs = paragraphs;
             self.live_group_headers = headers;
@@ -1357,7 +1385,7 @@ impl Widget for &mut ConversationPanel {
             let mut cacheable = !receiving_items.is_empty();
             for i in 0..receiving_items.len() {
                 let (output_item, in_progress) = &receiving_items[i];
-                let expanded = self.live_expanded_items.contains(&i);
+                let expanded = self.expand_all || self.live_expanded_items.contains(&i);
                 if let Some(group_index) = live_group_by_item[i] {
                     let group = &live_groups[group_index];
                     let first_live_index = group
@@ -1375,6 +1403,7 @@ impl Widget for &mut ConversationPanel {
                             &slot,
                             &self.live_expanded_groups,
                             &self.expanded_tool_groups,
+                            self.expand_all,
                         );
                         live_paragraphs.push(paragraph);
                         live_group_headers.push(group_header);
@@ -1389,7 +1418,8 @@ impl Widget for &mut ConversationPanel {
                     } else {
                         cacheable = false;
                     }
-                    let group_expanded = self.live_expanded_groups.contains(&group.key)
+                    let group_expanded = self.expand_all
+                        || self.live_expanded_groups.contains(&group.key)
                         || self.expanded_tool_groups.contains(&group.key);
                     let slot = build_live_group_slot(
                         &self.tasks,
@@ -1402,6 +1432,7 @@ impl Widget for &mut ConversationPanel {
                         live_index_base,
                         content_width,
                         group_expanded,
+                        self.expand_all,
                         &reasoning_text,
                         &reasoning_pending,
                         &image_previews,
@@ -1411,6 +1442,7 @@ impl Widget for &mut ConversationPanel {
                         &slot,
                         &self.live_expanded_groups,
                         &self.expanded_tool_groups,
+                        self.expand_all,
                     );
                     live_paragraphs.push(paragraph);
                     live_group_headers.push(group_header);
@@ -1423,6 +1455,7 @@ impl Widget for &mut ConversationPanel {
                             &slot,
                             &self.live_expanded_groups,
                             &self.expanded_tool_groups,
+                            self.expand_all,
                         );
                         live_paragraphs.push(paragraph);
                         live_group_headers.push(group_header);
@@ -1598,7 +1631,8 @@ impl Widget for &mut ConversationPanel {
                 });
             }
             if visible(y, entry.height) {
-                if matches!(&conv.items[index], MessageItem::Input(input) if !is_hidden_developer_input(input))
+                if matches!(&conv.items[index], MessageItem::Input(input)
+                    if !is_hidden_developer_input(input) && RecallMessage::from_input(input).is_none())
                 {
                     render_user_gutter(area, content_area, y, entry.height, visible_top, buf);
                 }
@@ -2132,14 +2166,14 @@ mod tests {
                 (0..area.width)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
-                    .contains("189135 tokens")
+                    .contains("189.1k tokens")
             })
             .unwrap();
         panel.handle_click(2, top).unwrap();
         assert!(panel.expanded_items.contains(&3));
         panel.render(area, &mut buffer);
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-        assert!(text.contains("189135 tokens(33% cached)"));
+        assert!(text.contains("189.1k tokens · 33% cached"));
         assert!(text.contains("original snapshot"));
         assert!(!text.contains("old turn memory"));
         let top = (0..area.height)
@@ -2147,7 +2181,7 @@ mod tests {
                 (0..area.width)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
-                    .contains("189135 tokens")
+                    .contains("189.1k tokens")
             })
             .unwrap();
         // Empty horizontal space on a detail row belongs to the same card,
@@ -2167,7 +2201,7 @@ mod tests {
                 (0..area.width)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
-                    .contains("189135 tokens")
+                    .contains("189.1k tokens")
             })
             .unwrap();
         // Empty horizontal space on the collapsed row expands it again.
@@ -2326,6 +2360,44 @@ mod tests {
         }))
         .into();
         assert!(is_hidden_developer_input(&input));
+    }
+
+    #[test]
+    fn recalled_memory_click_expands_and_collapses_injected_snapshot() {
+        let mut panel = ConversationPanel::new();
+        let area = Rect::new(0, 0, 100, 24);
+        panel.conversation.lock().unwrap().add_input_message(ApiMessageItem::Input(InputMessage {
+            content: vec![InputContent::InputText(InputTextContent {
+                text: "<!-- programmer-associated-memory-ids: [\"snapshot-id\"] -->\n<!-- programmer-associated-memory: persistent recalled context -->\nRelevant memories from previous sessions:\n- [Preference] (saved now) snapshot-body-marker\ncontinuation-marker\n".into(),
+            })],
+            role: InputRole::Developer,
+            status: Some(OutputStatus::Completed),
+        }));
+        let collapsed = render_text(&mut panel, area);
+        assert!(collapsed.contains("Recalled 1 memory"), "{collapsed}");
+        assert!(!collapsed.contains("snapshot-body-marker"));
+        panel.toggle_expand_all();
+        assert!(render_text(&mut panel, area).contains("snapshot-body-marker"));
+        assert!(panel.expanded_items.is_empty());
+        panel.toggle_expand_all();
+        assert!(!render_text(&mut panel, area).contains("snapshot-body-marker"));
+        let row = collapsed
+            .lines()
+            .position(|line| line.contains("Recalled 1 memory"))
+            .unwrap() as u16;
+        panel.handle_click(2, row).unwrap();
+        assert!(panel.expanded_items.contains(&0));
+        let expanded = render_text(&mut panel, area);
+        assert!(expanded.contains("snapshot-body-marker"), "{expanded}");
+        assert!(expanded.contains("continuation-marker"));
+        assert!(!expanded.contains("programmer-associated-memory"));
+        let row = expanded
+            .lines()
+            .position(|line| line.contains("Recalled 1 memory"))
+            .unwrap() as u16;
+        panel.handle_click(2, row).unwrap();
+        assert!(!panel.expanded_items.contains(&0));
+        assert!(!render_text(&mut panel, area).contains("snapshot-body-marker"));
     }
 
     #[test]
@@ -2735,6 +2807,44 @@ mod tests {
         assert_eq!(pressed[copy_position].bg, role::INTERACTION_PRESSED_BG);
         assert!(panel.expanded_tool_groups.contains("call-0"));
         assert!(panel.expanded_items.contains(&0));
+    }
+
+    #[test]
+    fn expand_all_opens_group_members_and_restores_individual_choices() {
+        let mut panel = ConversationPanel::new();
+        for index in 0..2 {
+            let mut conversation = panel.conversation.lock().unwrap();
+            conversation.add_output(OutputItem::FunctionCall(tool_call(
+                index,
+                crate::tools::command::NAME,
+            )));
+            conversation.add_tool_output(ToolOutput {
+                param: FunctionCallOutputItemParam {
+                    call_id: format!("call-{index}"),
+                    output: FunctionCallOutput::Text(format!(
+                        "first-{index}\nexpanded-detail-{index}"
+                    )),
+                    id: None,
+                    status: None,
+                },
+                failed: false,
+                approval_label: None,
+            });
+        }
+        panel.expanded_items.insert(0);
+        let original_items = panel.expanded_items.clone();
+        let area = Rect::new(0, 0, 100, 50);
+        let collapsed = render_text(&mut panel, area);
+        assert!(!collapsed.contains("expanded-detail-1"));
+        panel.toggle_expand_all();
+        let expanded = render_text(&mut panel, area);
+        assert!(expanded.contains("expanded-detail-0"), "{expanded}");
+        assert!(expanded.contains("expanded-detail-1"), "{expanded}");
+        assert_eq!(panel.expanded_items, original_items);
+        assert!(panel.expanded_tool_groups.is_empty());
+        panel.toggle_expand_all();
+        assert_eq!(render_text(&mut panel, area), collapsed);
+        assert_eq!(panel.expanded_items, original_items);
     }
 
     #[test]
@@ -3487,6 +3597,29 @@ mod tests {
 
         let area = Rect::new(0, 0, 80, 40);
         let collapsed = render_text(&mut panel, area);
+        panel.toggle_expand_all();
+        let mut all_expanded = render_text(&mut panel, area);
+        for _ in 0..200 {
+            if all_expanded.contains("reasoning-body-marker") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            all_expanded = render_text(&mut panel, area);
+        }
+        assert!(
+            all_expanded.contains("reasoning-body-marker"),
+            "{all_expanded}"
+        );
+        assert!(
+            all_expanded.contains("cmd: command-marker-2"),
+            "{all_expanded}"
+        );
+        assert!(panel.live_expanded_items.is_empty());
+        assert!(panel.live_expanded_groups.is_empty());
+        panel.toggle_expand_all();
+        let restored = render_text(&mut panel, area);
+        assert!(restored.contains("Running tools"), "{restored}");
+        assert!(!restored.contains("cmd: command-marker-2"));
         let group_row = collapsed
             .lines()
             .position(|line| line.contains("Running tools"))
