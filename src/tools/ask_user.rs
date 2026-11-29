@@ -24,6 +24,44 @@ use tokio::sync::oneshot;
 
 pub const NAME: &str = "ask_user";
 
+/// Sent only when the user dismisses a question, not when its owner stops.
+pub(crate) const QUESTION_DISMISSED: &str = "(question dismissed by user; no answer provided)";
+
+pub(crate) enum QuestionOutcome {
+    Answer(String),
+    Dismissed,
+    Cancelled,
+    ApplicationClosed,
+}
+
+impl QuestionOutcome {
+    pub(crate) fn into_result(self) -> Result<String, String> {
+        match self {
+            Self::Answer(answer) => Ok(answer),
+            Self::Dismissed => Ok("The user dismissed the question without answering. Do not assume an answer; continue without it, or ask again differently only if it is essential.".to_string()),
+            Self::Cancelled => Err(cancelled_question_output()),
+            Self::ApplicationClosed => Err(
+                "The question was closed by the application before the user answered (not a user decision). Ask again if still needed."
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+pub(crate) fn cancelled_question_output() -> String {
+    crate::tool_outcome::interrupted_call(
+        &async_openai::types::responses::FunctionToolCall {
+            arguments: "{}".into(),
+            call_id: String::new(),
+            namespace: None,
+            name: NAME.into(),
+            id: None,
+            status: None,
+        },
+        &crate::tool_outcome::CallInterruption::RunningCancelled,
+    )
+}
+
 /// A question to present to the user.
 #[derive(Debug, Clone)]
 pub struct Question {
@@ -172,7 +210,9 @@ pub async fn run(
         }
     };
 
-    prompt(question, questions, cancel, operation_id).await
+    prompt(question, questions, cancel, operation_id)
+        .await
+        .into_result()
 }
 
 pub(crate) async fn prompt(
@@ -180,18 +220,19 @@ pub(crate) async fn prompt(
     questions: &QuestionHandler,
     cancel: &CancellationToken,
     operation_id: OperationId,
-) -> Result<String, String> {
+) -> QuestionOutcome {
     let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
     questions.request(QuestionRequest {
         question,
         answer: answer_tx,
         operation_id,
     });
-    // Race the user's answer against Esc (cancel). If cancelled, the
-    // the answer receiver is dropped and late replies are ignored.
+    // Operation cancellation wins over queued answers; late replies are ignored.
     match cancel.wait_or(answer_rx).await {
-        Some(Ok(answer)) => Ok(answer),
-        _ => Ok("(cancelled)".to_string()),
+        Some(Ok(answer)) if answer == QUESTION_DISMISSED => QuestionOutcome::Dismissed,
+        Some(Ok(answer)) => QuestionOutcome::Answer(answer),
+        Some(Err(_)) => QuestionOutcome::ApplicationClosed,
+        None => QuestionOutcome::Cancelled,
     }
 }
 
@@ -201,7 +242,7 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn closed_question_endpoint_returns_cancelled_without_hanging() {
+    async fn closed_question_endpoint_reports_application_closed_without_hanging() {
         let (questions, receiver) = question_channel();
         drop(receiver);
         let result = tokio::time::timeout(
@@ -215,7 +256,10 @@ mod tests {
         )
         .await
         .expect("closed front-end must not hang");
-        assert_eq!(result, Ok("(cancelled)".to_string()));
+        assert_eq!(
+            result.unwrap_err(),
+            "The question was closed by the application before the user answered (not a user decision). Ask again if still needed."
+        );
     }
 
     #[tokio::test]
@@ -238,7 +282,7 @@ mod tests {
             .expect("channel open");
         assert_eq!(ev.operation_id, OperationId(1));
 
-        // Cancel before answering — ask_user should wake up with "(cancelled)".
+        // Cancellation is not a user answer or a dismissed question.
         cancel.cancel();
 
         let result = tokio::time::timeout(Duration::from_millis(500), handle)
@@ -246,7 +290,7 @@ mod tests {
             .expect("ask_user should complete")
             .expect("task should not panic");
 
-        assert_eq!(result, Ok("(cancelled)".to_string()));
+        assert!(result.unwrap_err().contains("cancelled this turn (Esc)"));
         assert!(ev.answer.send("late answer".to_string()).is_err());
     }
 
@@ -275,5 +319,37 @@ mod tests {
             .expect("task should not panic");
 
         assert_eq!(result, Ok("hello".to_string()));
+    }
+    #[tokio::test]
+    async fn dismissed_question_is_not_turn_cancellation() {
+        let questions = QuestionHandler::new(|request| {
+            request.answer.send(QUESTION_DISMISSED.to_string()).unwrap();
+        });
+        let result = run(
+            r#"{"question":"test?","kind":"text"}"#,
+            &questions,
+            &CancellationToken::new(),
+            OperationId(2),
+        )
+        .await;
+        assert_eq!(result, Ok("The user dismissed the question without answering. Do not assume an answer; continue without it, or ask again differently only if it is essential.".to_string()));
+    }
+
+    #[tokio::test]
+    async fn other_answer_is_preserved_verbatim() {
+        let questions = QuestionHandler::new(|request| {
+            request
+                .answer
+                .send("Neither; explain first".to_string())
+                .unwrap();
+        });
+        let result = run(
+            r#"{"question":"test?","kind":"yes_no"}"#,
+            &questions,
+            &CancellationToken::new(),
+            OperationId(2),
+        )
+        .await;
+        assert_eq!(result, Ok("Neither; explain first".to_string()));
     }
 }

@@ -32,6 +32,7 @@ pub mod read_image;
 pub mod request_permission;
 mod search_budget;
 pub mod task;
+pub mod team;
 pub mod todo;
 pub mod write_file;
 
@@ -111,10 +112,16 @@ pub fn resolve_program(program: &str) -> (String, Vec<String>) {
 
 /// A short description of the runtime environment, appended to the system prompt
 /// so the model knows which OS/shell/working directory it is operating in.
+#[cfg(test)]
 pub fn environment_info() -> String {
-    let cwd = std::env::current_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("unknown"));
+    environment_info_for_workspace(&workspace)
+}
+
+/// Format the environment for a conversation's recorded workspace, not the
+/// process working directory (which can belong to a different agent).
+pub fn environment_info_for_workspace(workspace: &Path) -> String {
+    let cwd = workspace.display();
     let (program, _) = shell();
     let locale = std::env::var("LANG")
         .or_else(|_| std::env::var("LC_ALL"))
@@ -205,19 +212,36 @@ pub(crate) fn make_tool_output_for_call(
     make_tool_output_named(&call.name, &call.call_id, result)
 }
 
+pub(crate) fn make_tool_output_for_call_with_security(
+    call: &FunctionToolCall,
+    result: Result<FunctionCallOutput, String>,
+    security: &crate::security::SecurityManager,
+) -> ToolOutput {
+    make_tool_output_named_in(&call.name, &call.call_id, result, Some(security))
+}
+
 fn make_tool_output_named(
     tool_name: &str,
     call_id: &str,
     result: Result<FunctionCallOutput, String>,
 ) -> ToolOutput {
+    make_tool_output_named_in(tool_name, call_id, result, None)
+}
+
+fn make_tool_output_named_in(
+    tool_name: &str,
+    call_id: &str,
+    result: Result<FunctionCallOutput, String>,
+    security: Option<&crate::security::SecurityManager>,
+) -> ToolOutput {
     let (output, failed) = match result {
         Ok(FunctionCallOutput::Text(text)) => (
-            FunctionCallOutput::Text(archive_and_truncate(tool_name, call_id, text)),
+            FunctionCallOutput::Text(archive_and_truncate_in(tool_name, call_id, text, security)),
             false,
         ),
         Ok(output) => (output, false),
         Err(text) => (
-            FunctionCallOutput::Text(archive_and_truncate(tool_name, call_id, text)),
+            FunctionCallOutput::Text(archive_and_truncate_in(tool_name, call_id, text, security)),
             true,
         ),
     };
@@ -283,6 +307,12 @@ pub(crate) async fn run_local_tool_secure(
         write_file::NAME => write_file::run_with_security(arguments, security).await,
         edit_file::NAME => edit_file::run_with_security(arguments, security).await,
         task::NAME => task::run_with_security(tasks, arguments, security).await,
+        grep::NAME => grep::run_with_security_ref(arguments, security),
+        blob::NAME => blob::run_with_security_ref(arguments, security),
+        diagnostics::NAME => diagnostics::run_with_security(arguments, security).await,
+        configure_diagnostics::NAME => {
+            configure_diagnostics::run_with_security(arguments, security).await
+        }
         _ => run_local_tool(tasks, name, arguments).await,
     }
 }
@@ -318,7 +348,17 @@ pub(crate) fn is_read_only_builtin(name: &str) -> bool {
 }
 
 /// Archive long output before returning a bounded head/tail excerpt.
+#[cfg(test)]
 fn archive_and_truncate(tool_name: &str, call_id: &str, output: String) -> String {
+    archive_and_truncate_in(tool_name, call_id, output, None)
+}
+
+fn archive_and_truncate_in(
+    tool_name: &str,
+    call_id: &str,
+    output: String,
+    security: Option<&crate::security::SecurityManager>,
+) -> String {
     // Skill parsing already applies its own 80 KiB safety cap. Preserve the
     // complete selected instructions here; the general 8K tool-output limit
     // would otherwise make larger skills unusable after loading them.
@@ -330,9 +370,12 @@ fn archive_and_truncate(tool_name: &str, call_id: &str, output: String) -> Strin
         return output;
     }
 
-    let archive_note = match std::env::current_dir()
-        .map_err(|error| error.to_string())
-        .and_then(|root| archive_output_in(&root, tool_name, call_id, &output))
+    let root = match security {
+        Some(security) => Ok(security.workspace_path()),
+        None => std::env::current_dir().map_err(|error| error.to_string()),
+    };
+    let archive_note = match root
+        .and_then(|root| archive_output_with_security(&root, tool_name, call_id, &output, security))
     {
         Ok(path) => format!("full output saved to {}", path.display()),
         Err(error) => format!("full output could not be saved: {error}"),
@@ -362,18 +405,27 @@ fn truncate_output(output: String, archive_note: &str) -> String {
     )
 }
 
+#[cfg(test)]
 fn archive_output_in(
     root: &Path,
     tool_name: &str,
     call_id: &str,
     output: &str,
 ) -> Result<PathBuf, String> {
+    archive_output_with_security(root, tool_name, call_id, output, None)
+}
+
+fn archive_output_with_security(
+    root: &Path,
+    tool_name: &str,
+    call_id: &str,
+    output: &str,
+    security: Option<&crate::security::SecurityManager>,
+) -> Result<PathBuf, String> {
     static NEXT_ARCHIVE_ID: AtomicU64 = AtomicU64::new(1);
 
     let relative_dir = Path::new(".programmer").join("outputs");
     let output_dir = root.join(&relative_dir);
-    std::fs::create_dir_all(&output_dir)
-        .map_err(|error| format!("create {}: {error}", output_dir.display()))?;
 
     let sequence = NEXT_ARCHIVE_ID.fetch_add(1, Ordering::Relaxed);
     let timestamp = std::time::SystemTime::now()
@@ -390,6 +442,13 @@ fn archive_output_in(
     let path = root.join(&relative_path);
     let temporary = output_dir.join(format!(".{filename}.tmp"));
 
+    if let Some(security) = security {
+        for destination in [&output_dir, &path, &temporary] {
+            security.authorize_path(crate::security::AccessKind::Write, destination)?;
+        }
+    }
+    std::fs::create_dir_all(&output_dir)
+        .map_err(|error| format!("create {}: {error}", output_dir.display()))?;
     std::fs::write(&temporary, output)
         .map_err(|error| format!("write {}: {error}", temporary.display()))?;
     if let Err(error) = std::fs::rename(&temporary, &path) {
@@ -596,7 +655,10 @@ mod tests {
         ))
         .await
         .expect("edit should succeed");
-        assert_eq!(edited, format!("edited {}", path.to_string_lossy()));
+        assert_eq!(
+            edited,
+            format!("edited {} (1 replacement(s))", path.to_string_lossy())
+        );
 
         let read_again = read_file::run(&format!(r#"{{"path":"{json_path}"}}"#))
             .await
@@ -609,7 +671,7 @@ mod tests {
         .await
         .expect_err("edit with missing old_string should fail");
         assert!(
-            missing.starts_with("error: old_string not found"),
+            missing.starts_with("error: edit 1 of 1 failed: old_string not found"),
             "got: {missing}"
         );
 
@@ -644,5 +706,40 @@ mod tests {
         let (program, prefix) = resolve_program("definitely_not_a_real_tool_xyz");
         assert_eq!(program, "definitely_not_a_real_tool_xyz");
         assert!(prefix.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod secure_archive_tests {
+    use super::*;
+
+    #[test]
+    fn denied_archive_keeps_excerpt_without_creating_output_directory() {
+        use crate::security::policy::{PermissionEffect, PermissionRule};
+        use crate::security::{AccessKind, SecurityConfig, SecurityManager};
+        let directory =
+            std::env::temp_dir().join(format!("secure-archive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let configuration = SecurityConfig {
+            protect_file_changes: false,
+            rules: vec![PermissionRule {
+                operation: AccessKind::Write,
+                effect: PermissionEffect::Deny,
+                pattern: "**/outputs".into(),
+            }],
+            ..SecurityConfig::default()
+        };
+        let security = SecurityManager::new(configuration, directory.clone()).unwrap();
+        let output = archive_and_truncate_in(
+            "grep",
+            "call",
+            format!("HEAD{}TAIL", "x".repeat(MAX_OUTPUT_LENGTH)),
+            Some(&security),
+        );
+        assert!(output.starts_with("HEAD"));
+        assert!(output.contains("TAIL"));
+        assert!(output.contains("full output could not be saved"));
+        assert!(!directory.join(".programmer").exists());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

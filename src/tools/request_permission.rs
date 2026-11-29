@@ -105,6 +105,77 @@ pub async fn run(
     }
 }
 
+/// A child asks its parent, never the user. A reply is only text: authorization
+/// is rechecked after the wait against the live parent and child policies.
+pub(crate) async fn run_for_subagent(
+    arguments: &str,
+    manager: &crate::agents::AgentManager,
+    id: u64,
+    security: &SecurityHandle,
+    parent: &SecurityHandle,
+) -> Result<String, String> {
+    let arguments: Args = serde_json::from_str(arguments)
+        .map_err(|error| format!("error: invalid arguments: {error}"))?;
+    let (request, target) = match arguments {
+        Args::Filesystem {
+            operation,
+            path,
+            reason,
+        } => {
+            if !matches!(operation, AccessKind::Read | AccessKind::Write) {
+                return Err(
+                    "error: filesystem permission supports only read or write access".into(),
+                );
+            }
+            let reason = required_reason(&reason)?;
+            if path.trim().is_empty() {
+                return Err("error: filesystem permission requires a non-empty path".into());
+            }
+            let path = security.snapshot().resolve_path(path.trim())?;
+            let parent_allowed = parent.snapshot().authorize_path(operation, &path).is_ok();
+            let request = format!(
+                "Sub-agent #{id} requests {} access to {}. Reason: {reason}. Parent currently has this permission: {parent_allowed}. If needed, obtain permission yourself, then use agent configure to update my filesystem scope and agent reply. A text reply alone grants nothing.",
+                operation.label(),
+                path.display()
+            );
+            (request, Ok((operation, path)))
+        }
+        Args::Sandbox { mode, reason } => {
+            let mode = SandboxMode::parse(&mode)
+                .ok_or_else(|| format!("error: unknown sandbox mode '{mode}'"))?;
+            let reason = required_reason(&reason)?;
+            let current = parent.sandbox_mode();
+            let allowed = current == mode || !current.can_request(mode);
+            (
+                format!(
+                    "Sub-agent #{id} requests sandbox mode {}. Reason: {reason}. Parent currently permits this mode: {allowed} (current: {}). Use your own request_permission if needed, then agent reply. This request cannot change security settings itself.",
+                    mode.label(),
+                    current.label()
+                ),
+                Err(mode),
+            )
+        }
+    };
+    let reply = manager.ask_parent(id, request).await?;
+    let (allowed, description) = match target {
+        Ok((operation, path)) => (
+            security.snapshot().authorize_path(operation, &path).is_ok(),
+            format!("{} access to {}", operation.label(), path.display()),
+        ),
+        Err(mode) => {
+            let current = security.sandbox_mode();
+            (
+                current == mode || !current.can_request(mode),
+                format!("sandbox mode {}", mode.label()),
+            )
+        }
+    };
+    Ok(format!(
+        "Parent reply (not user approval): {reply}\nPermission {}: {description}. Checked the current effective policy after the reply; reply text does not grant permissions.",
+        if allowed { "granted" } else { "not granted" }
+    ))
+}
+
 async fn request_sandbox(
     mode: &str,
     reason: &str,
@@ -136,11 +207,11 @@ async fn request_sandbox(
     )
     .await?;
 
-    if !approved {
-        return Ok(format!(
-            "permission denied; sandbox remains {}",
-            context.security.sandbox_mode().label()
-        ));
+    if let Some(output) = approved.non_approval_output(&format!(
+        "sandbox remains {}",
+        context.security.sandbox_mode().label()
+    )) {
+        return Ok(output);
     }
 
     let active = context.security.relax_sandbox_mode(mode)?;
@@ -196,12 +267,12 @@ async fn request_filesystem(
         context,
     )
     .await?;
-    if !approved {
-        return Ok(format!(
-            "permission denied; {} access remains blocked for {}",
-            operation.label(),
-            resolved.display()
-        ));
+    if let Some(output) = approved.non_approval_output(&format!(
+        "{} access to {} remains blocked",
+        operation.label(),
+        resolved.display()
+    )) {
+        return Ok(output);
     }
 
     let granted = context
@@ -214,7 +285,35 @@ async fn request_filesystem(
     ))
 }
 
-async fn prompt_approval(text: String, context: &RequestContext<'_>) -> Result<bool, String> {
+enum PermissionOutcome {
+    Approved,
+    Denied,
+    Other(String),
+    Dismissed,
+    ApplicationClosed,
+}
+
+impl PermissionOutcome {
+    fn non_approval_output(&self, blocked: &str) -> Option<String> {
+        let message = match self {
+            Self::Approved => return None,
+            Self::Denied => return Some(format!(
+                "The user denied this permission request. {blocked}. Do not retry the same request; choose another approach or ask the user."
+            )),
+            Self::Other(text) => format!(
+                "The user did not approve and replied instead: \"{text}\"."
+            ),
+            Self::Dismissed => "The user dismissed the permission prompt without answering.".to_string(),
+            Self::ApplicationClosed => "The permission prompt was closed by the application before the user answered (not a user decision).".to_string(),
+        };
+        Some(format!("{message} {blocked}."))
+    }
+}
+
+async fn prompt_approval(
+    text: String,
+    context: &RequestContext<'_>,
+) -> Result<PermissionOutcome, String> {
     let approve = "Approve for this session".to_string();
     let answer = super::ask_user::prompt(
         Question {
@@ -232,8 +331,16 @@ async fn prompt_approval(text: String, context: &RequestContext<'_>) -> Result<b
         context.cancel,
         context.operation_id,
     )
-    .await?;
-    Ok(answer == approve)
+    .await;
+    use super::ask_user::QuestionOutcome;
+    match answer {
+        QuestionOutcome::Answer(answer) if answer == approve => Ok(PermissionOutcome::Approved),
+        QuestionOutcome::Answer(answer) if answer == "Deny" => Ok(PermissionOutcome::Denied),
+        QuestionOutcome::Answer(answer) => Ok(PermissionOutcome::Other(answer)),
+        QuestionOutcome::Dismissed => Ok(PermissionOutcome::Dismissed),
+        QuestionOutcome::ApplicationClosed => Ok(PermissionOutcome::ApplicationClosed),
+        QuestionOutcome::Cancelled => Err(super::ask_user::cancelled_question_output()),
+    }
 }
 
 fn required_reason(reason: &str) -> Result<&str, String> {
@@ -274,8 +381,8 @@ mod tests {
         let prompt = receiver.try_recv().expect("permission question");
         assert_eq!(prompt.operation_id, OperationId(17));
         cancel.cancel();
-        let output = request.await.unwrap();
-        assert!(output.contains("permission denied"));
+        let output = request.await.unwrap_err();
+        assert!(output.contains("cancelled this turn (Esc)"));
         assert_eq!(security.sandbox_mode(), SandboxMode::Restricted);
         assert!(
             prompt
@@ -638,7 +745,7 @@ mod tests {
             .await
             .expect("permission task")
             .expect("permission result");
-        assert!(output.contains("permission denied"));
+        assert!(output.contains("The user denied this permission request."));
         assert!(
             security
                 .snapshot()
@@ -649,5 +756,83 @@ mod tests {
         drop(security);
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(external).unwrap();
+    }
+    #[tokio::test]
+    async fn non_approval_reasons_remain_distinct_and_leave_policy_unchanged() {
+        for kind in ["sandbox", "filesystem"] {
+            for (answer, prefix) in [
+                (Some("Deny"), "The user denied this permission request."),
+                (
+                    Some(super::super::ask_user::QUESTION_DISMISSED),
+                    "The user dismissed the permission prompt without answering.",
+                ),
+                (
+                    Some("Use a different directory"),
+                    "The user did not approve and replied instead: \"Use a different directory\".",
+                ),
+                (
+                    None,
+                    "The permission prompt was closed by the application before the user answered (not a user decision).",
+                ),
+            ] {
+                let manager = SecurityManager::new(
+                    crate::security::SecurityConfig::default(),
+                    std::env::current_dir().unwrap(),
+                )
+                .unwrap();
+                let security = SecurityHandle::new(Arc::new(manager));
+                security.set_sandbox_mode(SandboxMode::Restricted).unwrap();
+                let path = std::env::temp_dir()
+                    .join(format!("programmer-blocked-{}", uuid::Uuid::new_v4()));
+                let resolved = security
+                    .snapshot()
+                    .resolve_path(path.to_str().unwrap())
+                    .unwrap();
+                let access_was_allowed = security
+                    .snapshot()
+                    .authorize_path(AccessKind::Write, &resolved)
+                    .is_ok();
+                let questions = QuestionHandler::new(move |request| {
+                    if let Some(answer) = answer {
+                        request.answer.send(answer.to_string()).unwrap();
+                    }
+                });
+                let arguments = json!({
+                    "kind": kind, "mode": "network", "operation": "write",
+                    "path": path, "reason": "test permission outcomes"
+                })
+                .to_string();
+                let output = run(
+                    &arguments,
+                    &questions,
+                    &CancellationToken::new(),
+                    OperationId(19),
+                    &security,
+                )
+                .await
+                .unwrap();
+                let blocked = if kind == "sandbox" {
+                    "sandbox remains restricted".to_string()
+                } else {
+                    format!("write access to {} remains blocked", resolved.display())
+                };
+                let suffix = if answer == Some("Deny") {
+                    " Do not retry the same request; choose another approach or ask the user."
+                } else {
+                    ""
+                };
+                assert_eq!(output, format!("{prefix} {blocked}.{suffix}"));
+                assert_eq!(security.sandbox_mode(), SandboxMode::Restricted);
+                assert_eq!(security.snapshot().session_grant_count(), 0);
+                assert_eq!(
+                    security
+                        .snapshot()
+                        .authorize_path(AccessKind::Write, &resolved)
+                        .is_ok(),
+                    access_was_allowed,
+                    "non-approval must not change path access"
+                );
+            }
+        }
     }
 }

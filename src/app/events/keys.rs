@@ -735,6 +735,12 @@ pub(super) fn apply_rewind(
             .add_warning_string(format!("could not prune rewind history: {error}"));
         app.ui.conversation_panel.scroll_to_bottom();
     }
+    app.agent_loop.session.conversation.lock().unwrap().add_meta(
+        "▸ System",
+        format!("[Runtime note, not written by the user] The user rewound this session to prompt #{checkpoint_id}: files changed after that point were {}, and the conversation after that point was {}. Re-read files before editing them.",
+            if restore_code { "restored to their earlier state" } else { "kept as they are" },
+            if restore_conversation { "removed" } else { "kept" }),
+    );
     app.agent_loop.current_checkpoint_id = None;
     session::mark_dirty(app);
     app.agent_loop
@@ -914,9 +920,9 @@ fn is_image_paste_shortcut(key: KeyEvent) -> bool {
 }
 
 fn paste_clipboard_image(app: &mut App<'_>) {
-    let image = match crate::clipboard::read_image() {
-        Ok(Some(image)) => image,
-        Ok(None) => {
+    let images = match crate::clipboard::read_images() {
+        Ok(images) if !images.is_empty() => images,
+        Ok(_) => {
             app.agent_loop
                 .session
                 .conversation
@@ -937,34 +943,37 @@ fn paste_clipboard_image(app: &mut App<'_>) {
             return;
         }
     };
-    let attachment = match crate::commands::image_content_from_bytes(&image.png) {
-        Ok(attachment) => attachment,
-        Err(error) => {
+    for image in images {
+        let attachment = match crate::commands::image_content_from_bytes(&image.bytes) {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                app.agent_loop
+                    .session
+                    .conversation
+                    .lock()
+                    .unwrap()
+                    .add_warning_string(error);
+                app.ui.conversation_panel.scroll_to_bottom();
+                continue;
+            }
+        };
+        if !app
+            .ui
+            .input_panel
+            .add_image(attachment, image.width, image.height)
+        {
             app.agent_loop
                 .session
                 .conversation
                 .lock()
                 .unwrap()
-                .add_warning_string(error);
+                .add_warning_string(format!(
+                    "cannot paste more than {} images into one message",
+                    crate::commands::MAX_IMAGES_PER_MESSAGE
+                ));
             app.ui.conversation_panel.scroll_to_bottom();
-            return;
+            break;
         }
-    };
-    if !app
-        .ui
-        .input_panel
-        .add_image(attachment, image.width, image.height)
-    {
-        app.agent_loop
-            .session
-            .conversation
-            .lock()
-            .unwrap()
-            .add_warning_string(format!(
-                "cannot paste more than {} images into one message",
-                crate::commands::MAX_IMAGES_PER_MESSAGE
-            ));
-        app.ui.conversation_panel.scroll_to_bottom();
     }
     update_completions(app);
 }
@@ -1167,36 +1176,10 @@ fn handle_approval_key(app: &mut App<'_>, key_event: KeyEvent) -> color_eyre::Re
         KeyCode::Enter => {
             if let Some(review) = app.agent_loop.pending_review.take() {
                 use crate::runner::ReviewDecision;
-                use async_openai::types::responses::{
-                    FunctionCallOutput, FunctionCallOutputItemParam,
-                };
                 let decision = match review.selected {
                     0 => ReviewDecision::Approve,
                     _ => ReviewDecision::Deny {
-                        output: crate::tools::ToolOutput {
-                            param: FunctionCallOutputItemParam {
-                                call_id: review.call.call_id.clone(),
-                                output: FunctionCallOutput::Text(if review.agent_id.is_some() {
-                                    format!(
-                                        "error: sub-agent tool call denied by user — {}",
-                                        review.reason
-                                    )
-                                } else {
-                                    format!(
-                                        "error: tool call denied by user in Manual mode — {}",
-                                        review.reason,
-                                    )
-                                }),
-                                id: None,
-                                status: None,
-                            },
-                            failed: true,
-                            approval_label: Some(if review.agent_id.is_some() {
-                                "✖ denied by user (sub-agent)".to_string()
-                            } else {
-                                format!("{} denied in Manual mode by user", WorkMode::Manual.icon())
-                            }),
-                        },
+                        output: crate::runner::classify::user_denied_output(&review.call, None),
                     },
                 };
                 let _ = review.reply.0.send(decision);
@@ -1321,6 +1304,100 @@ fn propose_plan_changes(app: &mut App<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rewind_modes_preserve_independent_file_and_conversation_effects() {
+        use crate::ui::components::rewind_panel::RestoreMode;
+        for mode in [RestoreMode::CodeOnly, RestoreMode::ConversationOnly] {
+            let mut app = crate::app::commands::tests::command_test_app().await;
+            let directory = std::env::current_dir()
+                .unwrap()
+                .join(".programmer")
+                .join(format!("rewind-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let file = directory.join("file.txt");
+            std::fs::write(&file, "before").unwrap();
+            let store = app
+                .agent_loop
+                .session
+                .checkpoint_store
+                .as_ref()
+                .unwrap()
+                .clone();
+            let cutoff = app
+                .agent_loop
+                .session
+                .conversation
+                .lock()
+                .unwrap()
+                .items
+                .len();
+            let checkpoint = store
+                .lock()
+                .unwrap()
+                .begin("prompt".into(), cutoff, Vec::new())
+                .unwrap();
+            store
+                .lock()
+                .unwrap()
+                .record_before(checkpoint, &file)
+                .unwrap();
+            std::fs::write(&file, "after").unwrap();
+            store
+                .lock()
+                .unwrap()
+                .record_after(checkpoint, &file)
+                .unwrap();
+            app.agent_loop
+                .session
+                .conversation
+                .lock()
+                .unwrap()
+                .add_meta("test", "later conversation");
+            apply_rewind(&mut app, checkpoint, mode);
+            let code_only = matches!(mode, RestoreMode::CodeOnly);
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                if code_only { "before" } else { "after" }
+            );
+            assert_eq!(app.agent_loop.session.conversation.lock().unwrap().items().any(|item| matches!(item, crate::response::message_item::MessageItem::Meta { text, .. } if text == "later conversation")), code_only);
+            {
+                use crate::response::message_item::MessageItem;
+                let conversation = app.agent_loop.session.conversation.lock().unwrap();
+                let Some(MessageItem::Meta { text, .. }) =
+                    conversation.items.get(conversation.items.len() - 2)
+                else {
+                    panic!("rewind explanation must precede the UI-only confirmation")
+                };
+                assert!(text.contains(&format!("prompt #{checkpoint}")));
+                assert!(text.contains(if code_only {
+                    "conversation after that point was kept"
+                } else {
+                    "conversation after that point was removed"
+                }));
+                assert!(text.contains(if code_only {
+                    "restored to their earlier state"
+                } else {
+                    "kept as they are"
+                }));
+                let manager = crate::session::SessionManager::for_test(directory.join("sessions"));
+                let mut snapshot = manager.create();
+                crate::session::SessionManager::set_items(
+                    &mut snapshot,
+                    conversation.items.clone(),
+                );
+                manager.save(&mut snapshot).unwrap();
+                let restored = crate::session::SessionManager::into_items(
+                    manager.load(&snapshot.uuid).unwrap().unwrap(),
+                );
+                assert!(
+                    matches!(restored.get(restored.len() - 2), Some(MessageItem::Meta { text: saved, .. }) if saved == text)
+                );
+            }
+            app.close_session().await.unwrap();
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn rewind_fork_closes_source_and_isolates_runtime_resources() {

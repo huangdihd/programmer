@@ -122,7 +122,7 @@ fn ordinary_choice_prompt_keeps_vertical_navigation_and_cancel() {
     );
     assert_eq!(
         key(&mut p, KeyCode::Esc),
-        AnswerAction::Answer("(cancelled)".into())
+        AnswerAction::Answer(QUESTION_DISMISSED.into())
     );
 }
 
@@ -261,4 +261,50 @@ fn model_picker_empty_filter_and_tiny_rectangles() {
         key(&mut p, KeyCode::Enter),
         AnswerAction::SelectModel(_)
     ));
+}
+
+#[test]
+fn unanswered_panel_drop_closes_channel_without_fabricating_user_cancellation() {
+    let (sender, mut receiver) = tokio::sync::oneshot::channel();
+    let panel = QuestionPanel::new(
+        Question {
+            text: "Question".into(),
+            kind: QuestionKind::Text,
+        },
+        AnswerTx(sender),
+    );
+    drop(panel);
+    assert_eq!(
+        receiver.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
+}
+
+#[test]
+fn other_enters_text_mode_and_escape_dismisses_only_the_question() {
+    let (sender, mut receiver) = tokio::sync::oneshot::channel();
+    let mut panel = QuestionPanel::new(
+        Question {
+            text: "Question".into(),
+            kind: QuestionKind::Choice {
+                options: vec!["Yes".into(), "Other…".into()],
+                other_index: 1,
+            },
+        },
+        AnswerTx(sender),
+    );
+    key(&mut panel, KeyCode::Down);
+    assert_eq!(key(&mut panel, KeyCode::Enter), AnswerAction::None);
+    panel.handle_paste("Alternative answer");
+    assert_eq!(
+        key(&mut panel, KeyCode::Enter),
+        AnswerAction::Answer("Alternative answer".into())
+    );
+    assert!(screen(&panel, 90, 6).contains("Esc dismiss question"));
+    let AnswerAction::Answer(answer) = key(&mut panel, KeyCode::Esc) else {
+        panic!("escape must dismiss the question");
+    };
+    panel.answer(answer);
+    drop(panel);
+    assert_eq!(receiver.try_recv().unwrap(), QUESTION_DISMISSED);
 }

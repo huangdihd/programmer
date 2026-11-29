@@ -48,8 +48,8 @@ pub(crate) enum ToolApproval {
 }
 
 /// The parent-only provider for the `agent` lifecycle tool. Child runners use
-/// the base registry stored in `runtime`, which omits this provider and thereby
-/// cannot create grandchildren.
+/// their own registry, which omits this provider and thereby cannot create
+/// grandchildren. They receive only the separate `TeamToolProvider`.
 pub(crate) struct AgentToolProvider {
     manager: crate::agents::AgentManager,
     runtime: crate::agents::AgentRuntime,
@@ -71,7 +71,10 @@ impl ToolProvider for AgentToolProvider {
     }
 
     fn approval(&self, name: &str, arguments: &str) -> ToolApproval {
-        if name == agent::NAME && agent::is_observational(arguments) {
+        // Internal text does not authorize execution or bypass security reviews.
+        if name == agent::NAME
+            && (agent::is_observational(arguments) || agent::is_internal_message(arguments))
+        {
             ToolApproval::AutoApprove
         } else {
             ToolApproval::Classify
@@ -84,6 +87,45 @@ impl ToolProvider for AgentToolProvider {
         _ctx: &ToolCtx<'_>,
     ) -> Result<FunctionCallOutput, String> {
         agent::run(&call.arguments, &self.manager, &self.runtime)
+            .await
+            .map(FunctionCallOutput::Text)
+    }
+}
+
+/// Child-only internal messaging touches neither files nor external systems, so
+/// it bypasses classification. This approves text delivery only: recipients still
+/// pass their normal approval gates for any subsequent tool execution.
+pub(crate) struct TeamToolProvider {
+    manager: crate::agents::AgentManager,
+    id: u64,
+}
+
+impl TeamToolProvider {
+    pub(crate) fn new(manager: crate::agents::AgentManager, id: u64) -> Self {
+        Self { manager, id }
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolProvider for TeamToolProvider {
+    fn tools(&self) -> Vec<Tool> {
+        vec![super::team::tool()]
+    }
+
+    fn approval(&self, name: &str, _arguments: &str) -> ToolApproval {
+        if name == super::team::NAME {
+            ToolApproval::AutoApprove
+        } else {
+            ToolApproval::Classify
+        }
+    }
+
+    async fn call(
+        &self,
+        call: &FunctionToolCall,
+        _context: &ToolCtx<'_>,
+    ) -> Result<FunctionCallOutput, String> {
+        super::team::run(&call.arguments, &self.manager, self.id)
             .await
             .map(FunctionCallOutput::Text)
     }
@@ -102,6 +144,13 @@ pub(crate) struct ToolCtx<'a> {
 /// built-ins and once for the connected MCP servers; more can be added.
 #[async_trait::async_trait]
 pub(crate) trait ToolProvider: Send + Sync {
+    fn security_context(&self) -> Option<String> {
+        None
+    }
+    fn security(&self) -> Option<Arc<crate::security::SecurityManager>> {
+        None
+    }
+
     /// The tool definitions this provider advertises to the model.
     fn tools(&self) -> Vec<Tool>;
 
@@ -176,6 +225,11 @@ pub(crate) struct LocalToolProvider {
     todos: Arc<Mutex<crate::todos::TodoList>>,
     security: Arc<crate::security::SecurityHandle>,
     file_scope: u64,
+    subagent: Option<(
+        crate::agents::AgentManager,
+        u64,
+        Arc<crate::security::SecurityHandle>,
+    )>,
     checkpoint: Option<crate::checkpoint::CheckpointRecorder>,
     memory_enabled: bool,
     memory_model: Option<memory::MemoryModel>,
@@ -206,6 +260,7 @@ impl LocalToolProvider {
             todos,
             security,
             file_scope: 0,
+            subagent: None,
             diagnostics_state: Default::default(),
             checkpoint: None,
             memory_enabled: true,
@@ -225,6 +280,7 @@ impl LocalToolProvider {
             todos,
             security,
             file_scope,
+            subagent: None,
             diagnostics_state: Default::default(),
             checkpoint: None,
             memory_enabled: true,
@@ -232,6 +288,16 @@ impl LocalToolProvider {
             conversation_history: None,
             memory_context: None,
         }
+    }
+
+    pub(crate) fn with_subagent(
+        mut self,
+        manager: crate::agents::AgentManager,
+        id: u64,
+        parent_security: Arc<crate::security::SecurityHandle>,
+    ) -> Self {
+        self.subagent = Some((manager, id, parent_security));
+        self
     }
 
     pub(crate) fn with_checkpoint(
@@ -286,6 +352,18 @@ impl Default for LocalToolProvider {
 
 #[async_trait::async_trait]
 impl ToolProvider for LocalToolProvider {
+    fn security(&self) -> Option<Arc<crate::security::SecurityManager>> {
+        Some(self.security.snapshot())
+    }
+    fn security_context(&self) -> Option<String> {
+        let security = self.security.snapshot();
+        Some(format!(
+            "Working directory: {}\nFilesystem scope: {}",
+            security.workspace_path().display(),
+            security.filesystem_scope_description()
+        ))
+    }
+
     fn tools(&self) -> Vec<Tool> {
         let mut tools = vec![
             command::tool(),
@@ -321,7 +399,7 @@ impl ToolProvider for LocalToolProvider {
     }
 
     fn requires_interaction(&self, name: &str) -> bool {
-        matches!(name, ask_user::NAME | request_permission::NAME)
+        name == ask_user::NAME || name == request_permission::NAME && self.subagent.is_none()
     }
 
     fn approval(&self, name: &str, arguments: &str) -> ToolApproval {
@@ -351,6 +429,17 @@ impl ToolProvider for LocalToolProvider {
                 .await
                 .map(FunctionCallOutput::Text)
         } else if call.name == request_permission::NAME {
+            if let Some((manager, id, parent)) = &self.subagent {
+                return request_permission::run_for_subagent(
+                    &call.arguments,
+                    manager,
+                    *id,
+                    &self.security,
+                    parent,
+                )
+                .await
+                .map(FunctionCallOutput::Text);
+            }
             request_permission::run(
                 &call.arguments,
                 ctx.questions,
@@ -374,7 +463,23 @@ impl ToolProvider for LocalToolProvider {
             .await
             .map(FunctionCallOutput::Text)
         } else if call.name == diagnostics::NAME {
-            diagnostics::run_with_state(&self.diagnostics_state, ctx.cancel)
+            diagnostics::run_with_state_and_security(
+                &self.diagnostics_state,
+                ctx.cancel,
+                &self.security.snapshot(),
+            )
+            .await
+            .map(FunctionCallOutput::Text)
+        } else if call.name == grep::NAME {
+            grep::run_with_security(&call.arguments, self.security.snapshot())
+                .await
+                .map(FunctionCallOutput::Text)
+        } else if call.name == blob::NAME {
+            blob::run_with_security(&call.arguments, self.security.snapshot())
+                .await
+                .map(FunctionCallOutput::Text)
+        } else if call.name == configure_diagnostics::NAME {
+            configure_diagnostics::run_with_security(&call.arguments, &self.security.snapshot())
                 .await
                 .map(FunctionCallOutput::Text)
         } else if call.name == todo::NAME {
@@ -574,6 +679,20 @@ impl ToolRegistry {
         self.advertised.clone()
     }
 
+    pub(crate) fn security(&self) -> Option<Arc<crate::security::SecurityManager>> {
+        self.providers
+            .iter()
+            .find_map(|provider| provider.security())
+    }
+
+    pub(crate) fn security_context(&self) -> String {
+        self.providers
+            .iter()
+            .filter_map(|provider| provider.security_context())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn provider_for(&self, name: &str) -> Option<&Arc<dyn ToolProvider>> {
         self.routes.get(name).map(|&i| &self.providers[i])
     }
@@ -649,6 +768,57 @@ mod tests {
             name: name.into(),
             id: None,
             status: None,
+        }
+    }
+
+    #[test]
+    fn team_approval_only_delivers_internal_text_and_remains_serial() {
+        let provider = TeamToolProvider::new(Default::default(), 1);
+        for action in ["list", "ask_parent", "send"] {
+            assert_eq!(
+                provider.approval("team", &format!(r#"{{"action":"{action}"}}"#)),
+                ToolApproval::AutoApprove
+            );
+        }
+        assert_eq!(
+            provider.approval("agent", r#"{"action":"spawn"}"#),
+            ToolApproval::Classify
+        );
+        assert!(!provider.is_read_only("team"));
+        assert!(!provider.requires_interaction("team"));
+        assert!(
+            matches!(&provider.tools()[..], [Tool::Function(function)] if function.name == "team")
+        );
+        assert!(!LocalToolProvider::default().tools().iter().any(|tool| matches!(tool,
+            Tool::Function(function) if matches!(function.name.as_str(), "team" | "agent" | "peer_session")
+        )));
+    }
+
+    #[tokio::test]
+    async fn team_bypass_cannot_dispatch_lifecycle_actions() {
+        let registry =
+            ToolRegistry::new(vec![Arc::new(TeamToolProvider::new(Default::default(), 1))]);
+        let questions = ask_user::QuestionHandler::default();
+        let cancel = crate::cancel::CancellationToken::new();
+        let context = ToolCtx {
+            questions: &questions,
+            cancel: &cancel,
+            operation_id: OperationId::UNTAGGED,
+        };
+        for action in ["spawn", "continue", "cancel", "result", "reply", "models"] {
+            let arguments = serde_json::json!({"action": action}).to_string();
+            let error = registry
+                .call(&call("team", &arguments), &context)
+                .await
+                .unwrap_err();
+            assert!(error.contains("unknown action"), "{error}");
+        }
+        for name in ["agent", "peer_session"] {
+            let error = registry
+                .call(&call(name, r#"{"action":"list"}"#), &context)
+                .await
+                .unwrap_err();
+            assert!(error.contains("unknown tool"), "{error}");
         }
     }
 

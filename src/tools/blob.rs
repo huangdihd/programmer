@@ -20,6 +20,8 @@ use serde_json::json;
 use super::function_tool;
 use super::grep::simple_glob_match;
 use super::search_budget::SearchBudget;
+use crate::security::{AccessKind, SecurityManager};
+use std::sync::Arc;
 
 pub const NAME: &str = "blob";
 
@@ -53,17 +55,33 @@ struct Args {
 }
 
 pub async fn run(arguments: &str) -> Result<String, String> {
+    run_with_security(arguments, Arc::new(SecurityManager::standalone()?)).await
+}
+
+pub(crate) async fn run_with_security(
+    arguments: &str,
+    security: Arc<SecurityManager>,
+) -> Result<String, String> {
     let args: Args = match serde_json::from_str(arguments) {
         Ok(args) => args,
         Err(error) => return Err(format!("error: invalid arguments: {error}")),
     };
 
-    tokio::task::spawn_blocking(move || run_blocking(args))
+    tokio::task::spawn_blocking(move || run_blocking(args, &security))
         .await
         .map_err(|error| format!("error: file search task failed: {error}"))?
 }
 
-fn run_blocking(args: Args) -> Result<String, String> {
+pub(crate) fn run_with_security_ref(
+    arguments: &str,
+    security: &SecurityManager,
+) -> Result<String, String> {
+    let args: Args = serde_json::from_str(arguments)
+        .map_err(|error| format!("error: invalid arguments: {error}"))?;
+    run_blocking(args, security)
+}
+
+fn run_blocking(args: Args, security: &SecurityManager) -> Result<String, String> {
     // Matching is against file names only, so a `**/` path prefix (a common
     // way to write "at any depth") is redundant — accept and drop it.
     let pattern = args.pattern.strip_prefix("**/").unwrap_or(&args.pattern);
@@ -71,16 +89,19 @@ fn run_blocking(args: Args) -> Result<String, String> {
         return Err("error: empty pattern".to_string());
     }
 
-    let root = args.path.clone().unwrap_or_else(|| {
-        std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| ".".to_string())
-    });
+    let root = security.authorize_path(
+        AccessKind::Read,
+        args.path
+            .as_deref()
+            .map(std::path::Path::new)
+            .unwrap_or(&security.workspace_path()),
+    )?;
+    let root = root.to_string_lossy();
 
     let mut results = Vec::new();
     let mut budget = SearchBudget::default();
 
-    if let Err(error) = walk(&root, pattern, &mut results, &mut budget) {
+    if let Err(error) = walk(&root, pattern, &mut results, &mut budget, security) {
         return Err(format!("error: {error}"));
     }
 
@@ -99,7 +120,9 @@ fn walk(
     pattern: &str,
     results: &mut Vec<String>,
     budget: &mut SearchBudget,
+    security: &SecurityManager,
 ) -> Result<(), String> {
+    security.authorize_path(AccessKind::Read, root)?;
     let metadata = std::fs::metadata(root).map_err(|e| format!("cannot access {root}: {e}"))?;
 
     if metadata.is_file() {
@@ -119,6 +142,9 @@ fn walk(
             Err(_) => continue,
         };
         let path = entry.path();
+        if security.authorize_path(AccessKind::Read, &path).is_err() {
+            continue;
+        }
         let path_str = path.to_string_lossy();
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
@@ -131,7 +157,7 @@ fn walk(
             {
                 continue;
             }
-            if walk(&path_str, pattern, results, budget).is_err() {
+            if walk(&path_str, pattern, results, budget, security).is_err() {
                 continue;
             }
         } else if file_type.is_file() {
@@ -154,6 +180,44 @@ fn check_file(path: &str, pattern: &str, results: &mut Vec<String>, budget: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn secure_search_uses_workspace_and_hides_denied_entries() {
+        use crate::security::SecurityConfig;
+        use crate::security::policy::{PermissionEffect, PermissionRule};
+        let directory =
+            std::env::temp_dir().join(format!("secure-search-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(directory.join("private")).unwrap();
+        std::fs::write(directory.join("visible.rs"), "needle").unwrap();
+        std::fs::write(directory.join("secret.rs"), "needle secret contents").unwrap();
+        std::fs::write(directory.join("private/hidden.rs"), "needle").unwrap();
+        let configuration = SecurityConfig {
+            protect_file_changes: false,
+            rules: vec![
+                PermissionRule {
+                    operation: AccessKind::Read,
+                    effect: PermissionEffect::Deny,
+                    pattern: "**/secret.rs".into(),
+                },
+                PermissionRule {
+                    operation: AccessKind::Read,
+                    effect: PermissionEffect::Deny,
+                    pattern: "**/private".into(),
+                },
+            ],
+            ..SecurityConfig::default()
+        };
+        let security = Arc::new(SecurityManager::new(configuration, directory.clone()).unwrap());
+        let output = run_with_security(r#"{"pattern":"*.rs"}"#, security.clone())
+            .await
+            .unwrap();
+        assert!(output.contains("visible.rs"), "{output}");
+        assert!(!output.contains("secret"), "{output}");
+        assert!(!output.contains("hidden"), "{output}");
+        let denied = run_with_security(r#"{"pattern":"*.rs","path":"secret.rs"}"#, security).await;
+        assert!(denied.is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[tokio::test]
     async fn blob_finds_files_by_name() {

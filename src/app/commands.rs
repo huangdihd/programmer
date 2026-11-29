@@ -135,6 +135,7 @@ pub(crate) async fn send_message(app: &mut App<'_>) {
         InputRole::User,
         images,
         Some((draft, history_text)),
+        Vec::new(),
     )
     .await;
 }
@@ -144,13 +145,13 @@ pub(crate) async fn start_request_with_images(
     text: String,
     images: Vec<async_openai::types::responses::InputImageContent>,
 ) {
-    start_request_as_with_images(app, text, InputRole::User, images, None).await;
+    start_request_as_with_images(app, text, InputRole::User, images, None, Vec::new()).await;
 }
 
 /// Start a turn from a message with the given role. `User` is a normal user
 /// message; `Developer` carries a hidden instruction (like `/init`).
 pub(crate) async fn start_request_as(app: &mut App<'_>, text: String, role: InputRole) {
-    start_request_as_with_images(app, text, role, Vec::new(), None).await;
+    start_request_as_with_images(app, text, role, Vec::new(), None, Vec::new()).await;
 }
 
 async fn start_request_as_with_images(
@@ -162,6 +163,7 @@ async fn start_request_as_with_images(
         crate::ui::components::input_panel::input_panel::InputDraft,
         String,
     )>,
+    queued_messages: Vec<String>,
 ) {
     if !app.require_running_session() {
         return;
@@ -172,7 +174,11 @@ async fn start_request_as_with_images(
     if app.agent_loop.cancel.active_id.is_some() {
         queue_pending_request(
             &mut app.agent_loop.pending_request,
-            super::scheduling::UserRequest { text, images },
+            super::scheduling::UserRequest {
+                text,
+                images,
+                queued_messages,
+            },
         );
         return;
     }
@@ -187,7 +193,11 @@ async fn start_request_as_with_images(
     }) {
         queue_pending_request(
             &mut app.agent_loop.pending_request,
-            super::scheduling::UserRequest { text, images },
+            super::scheduling::UserRequest {
+                text,
+                images,
+                queued_messages,
+            },
         );
         app.agent_loop.auto_compact.mandatory_waiting = true;
         // A new request may retry a failed prefix. Keep the background dedup
@@ -217,7 +227,17 @@ async fn start_request_as_with_images(
         return;
     }
 
-    start_ready_request(app, vec![(text, role, images)], original_draft).await;
+    let request = super::scheduling::UserRequest {
+        text,
+        images,
+        queued_messages,
+    };
+    let mut inputs = Vec::new();
+    if let Some(context) = request.model_queue_context() {
+        inputs.push((context, InputRole::Developer, Vec::new()));
+    }
+    inputs.push((request.text, role, request.images));
+    start_ready_request(app, inputs, original_draft).await;
 }
 
 /// Start one turn containing any completed task/sub-agent updates and an
@@ -231,7 +251,15 @@ pub(crate) async fn start_runtime_update_request(
 ) {
     if task_events.is_empty() && agent_events.is_empty() {
         if let Some(request) = pending_user {
-            start_request_with_images(app, request.text, request.images).await;
+            start_request_as_with_images(
+                app,
+                request.text,
+                InputRole::User,
+                request.images,
+                None,
+                request.queued_messages,
+            )
+            .await;
         }
         return;
     }
@@ -248,6 +276,9 @@ pub(crate) async fn start_runtime_update_request(
     }
     let mut inputs = vec![(update, InputRole::Developer, Vec::new())];
     if let Some(request) = pending_user {
+        if let Some(context) = request.model_queue_context() {
+            inputs.push((context, InputRole::Developer, Vec::new()));
+        }
         inputs.push((request.text, InputRole::User, request.images));
     }
     start_ready_request(app, inputs, None).await;
@@ -272,6 +303,13 @@ fn format_agent_updates(agents: &[crate::agents::AgentSnapshot]) -> String {
             secs = agent.elapsed.as_secs(),
             prompt = agent.prompt,
         );
+        if let Some(question) = &agent.pending_question {
+            let _ = writeln!(
+                text,
+                "[Runtime note, not written by the user]\nSub-agent #{} is waiting for parent: {question}\nUse agent reply id={} message=… to answer.",
+                agent.id, agent.id,
+            );
+        }
         if let Some(result) = &agent.result {
             let was_truncated = result.chars().count() > MAX_RESULT_CHARS;
             let mut rendered: String = result.chars().take(MAX_RESULT_CHARS).collect();
@@ -440,7 +478,13 @@ async fn start_ready_request(
         .len();
     let title_source = (app.agent_loop.session.title.is_empty()
         && !app.agent_loop.session.title_generation_started)
-        .then(|| inputs.first().map(|(text, _, _)| text.clone()))
+        .then(|| {
+            inputs
+                .iter()
+                .find(|(_, role, _)| matches!(role, InputRole::User))
+                .or_else(|| inputs.first())
+                .map(|(text, _, _)| text.clone())
+        })
         .flatten();
     let user_prompt = inputs
         .iter()
@@ -591,11 +635,21 @@ fn format_task_updates(events: &[crate::tasks::TaskLifecycleEvent]) -> String {
             new = event.new_status.label(),
             name = event.name,
             command = event.command,
-            exit = event
-                .exit_code
-                .map_or_else(|| "unknown".to_string(), |code| code.to_string()),
+            exit = event.exit_code.map_or_else(
+                || "unavailable (no numeric exit status recorded)".to_string(),
+                |code| code.to_string()
+            ),
             elapsed = event.elapsed.as_secs_f64(),
         );
+        if let Some(reason) = &event.termination_reason {
+            let _ = writeln!(text, "Reason: {reason}");
+        }
+        if event.stdout_tail.is_empty()
+            && event.stderr_tail.is_empty()
+            && event.transcript_tail.is_empty()
+        {
+            let _ = writeln!(text, "No output captured.");
+        }
         if event.origin == TaskOrigin::BangCommand && !event.transcript_tail.is_empty() {
             let _ = writeln!(
                 text,
@@ -647,10 +701,17 @@ pub(super) fn queue_pending_request(
     pending_request: &mut Option<super::scheduling::UserRequest>,
     mut request: super::scheduling::UserRequest,
 ) {
+    if request.queued_messages.is_empty() {
+        request.queued_messages.push(request.text.clone());
+    }
     let Some(pending) = pending_request.as_mut() else {
         *pending_request = Some(request);
         return;
     };
+    if pending.queued_messages.is_empty() {
+        pending.queued_messages.push(pending.text.clone());
+    }
+    pending.queued_messages.append(&mut request.queued_messages);
     pending.text.push('\n');
     pending.text.push_str(&request.text);
     pending.images.append(&mut request.images);
@@ -2130,6 +2191,7 @@ pub(crate) mod tests {
         let todos = app.agent_loop.session.todo_store.clone();
         let operation = app.agent_loop.cancel.begin(None);
         app.agent_loop.pending_request = Some(super::super::scheduling::UserRequest {
+            queued_messages: Vec::new(),
             text: "must not run".into(),
             images: Vec::new(),
         });
@@ -2145,6 +2207,7 @@ pub(crate) mod tests {
             Vec::new(),
             Vec::new(),
             Some(super::super::scheduling::UserRequest {
+                queued_messages: Vec::new(),
                 text: "notification".into(),
                 images: Vec::new(),
             }),
@@ -2599,6 +2662,7 @@ pub(crate) mod tests {
         queue_pending_request(
             &mut pending_request,
             super::super::scheduling::UserRequest {
+                queued_messages: Vec::new(),
                 text: expanded.text,
                 images: expanded.images,
             },
@@ -2623,6 +2687,7 @@ pub(crate) mod tests {
         queue_pending_request(
             &mut pending_request,
             super::super::scheduling::UserRequest {
+                queued_messages: Vec::new(),
                 text: "first".to_string(),
                 images: vec![image()],
             },
@@ -2630,6 +2695,7 @@ pub(crate) mod tests {
         queue_pending_request(
             &mut pending_request,
             super::super::scheduling::UserRequest {
+                queued_messages: Vec::new(),
                 text: "second".to_string(),
                 images: vec![image()],
             },
@@ -2637,7 +2703,13 @@ pub(crate) mod tests {
 
         let request = pending_request.expect("coalesced request");
         assert_eq!(request.text, "first\nsecond");
+        assert_eq!(request.queued_messages, vec!["first", "second"]);
+        assert!(request.model_queue_context().is_some());
         assert_eq!(request.images, vec![image(), image()]);
+
+        let mut requeued = None;
+        queue_pending_request(&mut requeued, request.clone());
+        assert_eq!(requeued, Some(request));
     }
 
     #[test]
@@ -2672,6 +2744,7 @@ pub(crate) mod tests {
             name: "build".to_string(),
             command: "cargo build".to_string(),
             exit_code: Some(101),
+            termination_reason: None,
             elapsed: Duration::from_millis(1250),
             stdout_tail: "building".to_string(),
             stderr_tail: "compiler error".to_string(),
@@ -2688,8 +2761,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn agent_update_question_tells_parent_how_to_unblock_child() {
+        let prompt = format_agent_updates(&[crate::agents::AgentSnapshot {
+            settings: None,
+            id: 7,
+            name: "reviewer".into(),
+            prompt: "review".into(),
+            status: crate::agents::AgentStatus::WaitingForParent,
+            elapsed: Duration::ZERO,
+            result: None,
+            phase: None,
+            pending_question: Some("Which branch?".into()),
+            message_summary: String::new(),
+        }]);
+        assert!(prompt.contains("[Runtime note, not written by the user]"));
+        assert!(prompt.contains("Which branch?"));
+        assert!(prompt.contains("agent reply id=7 message=…"));
+        assert!(!prompt.contains("[User]"));
+    }
+
+    #[test]
     fn agent_update_prompt_carries_results_with_a_size_limit() {
         let prompt = format_agent_updates(&[crate::agents::AgentSnapshot {
+            settings: None,
             id: 3,
             name: "review".to_string(),
             prompt: "review the parser".to_string(),
@@ -2697,6 +2791,8 @@ pub(crate) mod tests {
             elapsed: Duration::from_secs(2),
             result: Some("x".repeat(13_000)),
             phase: None,
+            pending_question: None,
+            message_summary: String::new(),
         }]);
 
         assert!(prompt.contains("<sub_agent_updates>"));

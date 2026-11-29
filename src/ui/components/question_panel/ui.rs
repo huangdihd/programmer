@@ -131,7 +131,7 @@ impl QuestionPanel {
                     Span::styled("Enter", Style::default().fg(palette::GREEN).bold()),
                     Span::styled(" confirm  ", Style::default().fg(palette::MUTED)),
                     Span::styled("Esc", Style::default().fg(palette::BLUE).bold()),
-                    Span::styled(" cancel", Style::default().fg(palette::MUTED)),
+                    Span::styled(" dismiss question", Style::default().fg(palette::MUTED)),
                 ]);
                 Paragraph::new(hint).render(chunks[2], buf);
             }
@@ -157,7 +157,7 @@ impl QuestionPanel {
                     Span::styled("Enter", Style::default().fg(palette::GREEN).bold()),
                     Span::styled(" submit  ", Style::default().fg(palette::MUTED)),
                     Span::styled("Esc", Style::default().fg(palette::BLUE).bold()),
-                    Span::styled(" cancel", Style::default().fg(palette::MUTED)),
+                    Span::styled(" dismiss question", Style::default().fg(palette::MUTED)),
                 ]);
                 Paragraph::new(hint).render(chunks[2], buf);
             }

@@ -189,6 +189,8 @@ pub(crate) struct CancelState {
     /// Becomes true after the current request produces any model output. It
     /// stays true after the live response has been committed.
     pub(crate) response_started: bool,
+    /// Emit interruption metadata only after the runner has paired its outputs.
+    pub(crate) interruption_note_pending: bool,
     /// Original editable draft for a user request, retained until completion
     /// so an early cancellation can put it back in the input.
     pub(crate) active_user_request: Option<ActiveUserRequest>,
@@ -651,11 +653,14 @@ impl App<'_> {
         let mut saved_history = Vec::new();
         let mut saved_todos = Vec::new();
         let mut saved_agents = Vec::new();
+        let mut restored_workers_note = None;
         let (session_uuid, restored_session) = match seed {
             session::SessionSeed::Fresh { uuid } => (uuid, None),
             session::SessionSeed::Restored(snapshot) => (snapshot.uuid.clone(), Some(snapshot)),
         };
         if let Some(saved) = restored_session {
+            restored_workers_note =
+                crate::tool_outcome::restored_workers_note(&saved.tasks, &saved.agents);
             tasks.restore(&saved.tasks);
             saved_items = saved
                 .items
@@ -691,6 +696,12 @@ impl App<'_> {
         let mut conversation_panel = ConversationPanel::from_shared(conversation.clone());
         conversation_panel.tasks = tasks.clone();
         conversation.lock().unwrap().restore_items(saved_items);
+        let recovered_calls =
+            crate::tool_outcome::restore_unfinished_calls(&mut conversation.lock().unwrap());
+        let restored_runtime_state = recovered_calls || restored_workers_note.is_some();
+        if let Some(note) = restored_workers_note {
+            conversation.lock().unwrap().add_meta("▸ System", note);
+        }
         conversation_panel.history_restored();
         conversation.lock().unwrap().last_request_input_tokens = saved_last_request_input_tokens;
         events::remove_quit_confirmation_warning(&conversation, &mut conversation_panel);
@@ -801,6 +812,7 @@ impl App<'_> {
                     turn_conversation_cutoff: None,
                     stream_retrying: Arc::new(AtomicBool::new(false)),
                     response_started: false,
+                    interruption_note_pending: false,
                     active_user_request: None,
                 },
                 session: SessionState {
@@ -863,6 +875,9 @@ impl App<'_> {
             app.events.send(crate::ui::event::AppEvent::McpChanged);
         }
 
+        if restored_runtime_state {
+            session::mark_dirty(&mut app);
+        }
         app.connect_task_events();
 
         app.start_auto_dream();
@@ -1033,29 +1048,29 @@ impl App<'_> {
             self.agent_loop.session.uuid.clone(),
             self.provider_manager.clone(),
         )));
-        Some(
-            AgentSpec {
-                client: client.clone(),
-                model_name,
-                model_str,
-                local,
-                skills: self.agent_loop.skill_registry.clone(),
-                mcp: self.mcp_runtime.connections().cloned(),
-                extra_providers: base_providers,
-                policy,
-                soul: self.config.soul.clone(),
-                coauthor: self.config.git_coauthor.clone(),
-                vision_enabled: self.agent_loop.session.vision_enabled,
-                thinking_level: self.agent_loop.session.thinking_level,
-                memory_model,
-                hooks: crate::runner::hooks::standard_hooks(
-                    self.agent_loop.session.diagnostics_state.clone(),
-                ),
-                stream_retrying: self.agent_loop.cancel.stream_retrying.clone(),
-                max_steps: None,
-            }
-            .build(),
-        )
+        let mut runner = AgentSpec {
+            client: client.clone(),
+            model_name,
+            model_str,
+            local,
+            skills: self.agent_loop.skill_registry.clone(),
+            mcp: self.mcp_runtime.connections().cloned(),
+            extra_providers: base_providers,
+            policy,
+            soul: self.config.soul.clone(),
+            coauthor: self.config.git_coauthor.clone(),
+            vision_enabled: self.agent_loop.session.vision_enabled,
+            thinking_level: self.agent_loop.session.thinking_level,
+            memory_model,
+            hooks: crate::runner::hooks::standard_hooks(
+                self.agent_loop.session.diagnostics_state.clone(),
+            ),
+            stream_retrying: self.agent_loop.cancel.stream_retrying.clone(),
+            max_steps: None,
+        }
+        .build();
+        runner.team_inbox = Some((self.agent_loop.session.agents.clone(), None));
+        Some(runner)
     }
 
     /// Run the application's main loop. Returns the final session UUID.
@@ -1494,6 +1509,76 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn restored_worker_note_is_flushed_without_a_new_turn() {
+        use async_openai::types::responses::{InputContent, InputMessage, InputRole, MessageItem};
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join(".programmer")
+            .join(format!("restore-note-test-{}", uuid::Uuid::new_v4()));
+        let manager = crate::session::SessionManager::for_test(directory.clone());
+        let mut snapshot = manager.create();
+        let mut conversation = crate::conversation::Conversation::new();
+        conversation.add_input_message(MessageItem::Input(InputMessage {
+            content: vec![InputContent::InputText("original request".into())],
+            role: InputRole::User,
+            status: None,
+        }));
+        crate::session::SessionManager::set_items(&mut snapshot, conversation.items);
+        snapshot.tasks.push(crate::tasks::PersistedTask {
+            id: 17,
+            name: "worker".into(),
+            termination_reason: None,
+            command: "true".into(),
+            status: "running".into(),
+            exit_code: None,
+            elapsed_secs: 0,
+            output: String::new(),
+        });
+        snapshot.agents.push(crate::agents::PersistedAgent {
+            settings: None,
+            id: 23,
+            name: "helper".into(),
+            prompt: "private prompt".into(),
+            status: "running".into(),
+            elapsed_secs: 0,
+            result: None,
+        });
+        let uuid = snapshot.uuid.clone();
+        manager.save(&mut snapshot).unwrap();
+        let mut configuration = crate::config::programmer_config::ProgrammerConfig::default();
+        configuration.providers.clear();
+        configuration.auto_update_check = false;
+        let mut app = super::App::new(
+            configuration,
+            super::session::SessionSeed::Restored(Box::new(snapshot)),
+            None,
+            Vec::new(),
+            false,
+            "test".into(),
+        )
+        .await;
+        app.agent_loop.session.mgr = Some(manager);
+        assert!(app.agent_loop.session.dirty);
+        super::session::flush_if_dirty(&mut app);
+        assert!(!app.agent_loop.session.dirty);
+        let saved = app
+            .agent_loop
+            .session
+            .mgr
+            .as_ref()
+            .unwrap()
+            .load(&uuid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.tasks[0].status, "killed");
+        assert_eq!(saved.agents[0].status, "cancelled");
+        let items = crate::session::SessionManager::into_items(saved);
+        assert!(items.iter().any(|item| matches!(item, crate::response::message_item::MessageItem::Meta { text, .. } if text.contains("task 17") && text.contains("sub-agent 23") && text.contains("no completion notifications") && !text.contains("private prompt"))));
+        app.close_session().await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn dream_transcript_keeps_only_user_and_assistant_prose() {
         use async_openai::types::responses::AssistantRole;
@@ -1636,6 +1721,7 @@ mod tests {
             origin: crate::tasks::TaskOrigin::TaskTool,
             old_status: crate::tasks::TaskStatus::Running,
             new_status: crate::tasks::TaskStatus::Completed,
+            termination_reason: None,
             name: "test".to_string(),
             command: "true".to_string(),
             exit_code: Some(0),

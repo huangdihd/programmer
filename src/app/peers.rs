@@ -293,17 +293,22 @@ pub(crate) async fn poll(app: &mut App<'_>, tick: bool) -> bool {
                         {
                             cancel_local_delegation(app, &original.id);
                         }
-                        app.agent_loop
-                            .session
-                            .conversation
-                            .lock()
-                            .unwrap()
-                            .upsert_peer_delegation(
-                                original.id,
-                                envelope.from.clone(),
-                                Some(original.body),
-                                state,
+                        let mut conversation = app.agent_loop.session.conversation.lock().unwrap();
+                        if original.from == app.agent_loop.session.uuid {
+                            conversation.add_meta(
+                                "▸ System",
+                                delegation_runtime_note(&original.id, &original.to, state),
                             );
+                        } else if state == PeerDelegationState::Cancelled {
+                            conversation.add_meta("▸ System", format!("[Runtime note, not written by the user] Pending peer delegation {} from session {} was cancelled before it started here. It has been removed from the local queue; do not execute it.", original.id, original.from));
+                        }
+                        conversation.upsert_peer_delegation(
+                            original.id,
+                            envelope.from.clone(),
+                            Some(original.body),
+                            state,
+                        );
+                        drop(conversation);
                         session::mark_dirty(app);
                     } else {
                         app.agent_loop
@@ -640,6 +645,28 @@ fn ready_work(
 
 fn delivery_marker(envelope: &PeerEnvelope) -> String {
     format!("Peer inbox delivery {}", envelope.id)
+}
+
+/// Status-only feedback deliberately excludes the peer's untrusted task body.
+fn delegation_runtime_note(id: &str, target: &str, state: PeerDelegationState) -> String {
+    let status = match state {
+        PeerDelegationState::Pending => {
+            "is PENDING approval by that session's user; it has not started"
+        }
+        PeerDelegationState::AcceptedQueued => {
+            "was ACCEPTED by that session's user and queued; acceptance does not mean completion"
+        }
+        PeerDelegationState::Rejected => {
+            "was REJECTED by that session's user. Do not retry without new instructions"
+        }
+        PeerDelegationState::Started => {
+            "has STARTED in that session; it has not necessarily completed"
+        }
+        PeerDelegationState::Cancelled => "was CANCELLED; any partial work may remain",
+    };
+    format!(
+        "[Runtime note, not written by the user] Peer delegation {id} to session {target} {status}."
+    )
 }
 
 /// Recognize only exact lifecycle statuses emitted by peer control paths, never prose.
@@ -1038,6 +1065,39 @@ mod tests {
         disk.0.observe(&conflicting, state).unwrap();
         let status = super::delegation_started_status(&delegation).unwrap();
         assert!(super::resolve_delegation_status(&disk.0, &status).is_err());
+    }
+
+    #[test]
+    fn delegation_notes_persist_status_without_replaying_task_body() {
+        use crate::response::message_item::MessageItem;
+        for (state, expected) in [
+            (PeerDelegationState::Pending, "PENDING"),
+            (PeerDelegationState::AcceptedQueued, "ACCEPTED"),
+            (PeerDelegationState::Rejected, "REJECTED"),
+            (PeerDelegationState::Started, "STARTED"),
+            (PeerDelegationState::Cancelled, "CANCELLED"),
+        ] {
+            let mut conversation = crate::conversation::Conversation::new();
+            conversation.upsert_peer_delegation(
+                "delegation-id".into(),
+                "target-session".into(),
+                Some("SECRET TASK BODY".into()),
+                state,
+            );
+            conversation.add_meta(
+                "▸ System",
+                delegation_runtime_note("delegation-id", "target-session", state),
+            );
+            let restored = crate::tool_outcome::tests::persisted(&conversation);
+            assert!(
+                matches!(restored.items.last(), Some(MessageItem::Meta { text, .. }) if text.contains(expected) && text.contains("delegation-id") && text.contains("target-session") && !text.contains("SECRET TASK BODY"))
+            );
+            let request =
+                serde_json::to_string(&restored.to_input_param("test/model", None, None, None))
+                    .unwrap();
+            assert!(request.contains(expected));
+            assert!(!request.contains("SECRET TASK BODY"));
+        }
     }
 
     #[test]

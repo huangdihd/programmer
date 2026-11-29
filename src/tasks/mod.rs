@@ -178,6 +178,7 @@ pub struct TaskLifecycleEvent {
     pub name: String,
     pub command: String,
     pub exit_code: Option<i32>,
+    pub termination_reason: Option<String>,
     pub elapsed: Duration,
     pub stdout_tail: String,
     pub stderr_tail: String,
@@ -236,6 +237,7 @@ struct TaskEntry {
     command: String,
     status: TaskStatus,
     exit_code: Option<i32>,
+    termination_reason: Option<String>,
     started: Instant,
     finished: Option<Instant>,
     /// Stdout (pipe tasks only), capped at the task's `max_output`.
@@ -288,6 +290,7 @@ pub struct TaskSnapshot {
     pub command: String,
     pub status: TaskStatus,
     pub exit_code: Option<i32>,
+    pub termination_reason: Option<String>,
     pub elapsed: Duration,
     pub output: String,
     /// Stderr captured separately (pipe tasks only; empty otherwise).
@@ -346,6 +349,7 @@ fn snapshot_entry(e: &TaskEntry) -> TaskSnapshot {
         command: e.command.clone(),
         status: e.status,
         exit_code: e.exit_code,
+        termination_reason: e.termination_reason.clone(),
         elapsed: e
             .finished
             .map(|f| f - e.started)
@@ -543,6 +547,20 @@ impl TaskManager {
         if lifecycle.closed {
             return Err("error: task manager is shut down".to_string());
         }
+        let resolved_directory = security
+            .map(|security| {
+                security.authorize_path(
+                    crate::security::AccessKind::Read,
+                    dir.map(std::path::Path::new)
+                        .unwrap_or(&security.workspace_path()),
+                )
+            })
+            .transpose()?;
+        let dir = resolved_directory
+            .as_deref()
+            .map(|path| path.to_str().ok_or("task directory is not valid UTF-8"))
+            .transpose()?
+            .or(dir);
         let sandbox = security
             .map(|security| security.sandbox_invocation(command, dir))
             .transpose()?
@@ -644,6 +662,7 @@ impl TaskManager {
                 command: command.to_string(),
                 status: TaskStatus::Running,
                 exit_code: None,
+                termination_reason: None,
                 started: Instant::now(),
                 finished: None,
                 output: String::new(),
@@ -698,6 +717,13 @@ impl TaskManager {
             } else {
                 TaskStatus::Failed
             };
+            #[cfg(unix)]
+            if let Some(signal) = result.as_ref().ok().and_then(|exit| {
+                use std::os::unix::process::ExitStatusExt;
+                exit.signal()
+            }) {
+                manager.record_signal_exit(id, signal.to_string());
+            }
             manager.finish(
                 id,
                 status,
@@ -999,6 +1025,20 @@ impl TaskManager {
 
         // Run the command through the host shell, matching the `command`/`task`
         // tools so shell syntax works.
+        let resolved_directory = security
+            .map(|security| {
+                security.authorize_path(
+                    crate::security::AccessKind::Read,
+                    dir.map(std::path::Path::new)
+                        .unwrap_or(&security.workspace_path()),
+                )
+            })
+            .transpose()?;
+        let dir = resolved_directory
+            .as_deref()
+            .map(|path| path.to_str().ok_or("task directory is not valid UTF-8"))
+            .transpose()?
+            .or(dir);
         let sandbox = security
             .map(|security| security.sandbox_invocation(command, dir))
             .transpose()?
@@ -1069,6 +1109,7 @@ impl TaskManager {
                 command: command.to_string(),
                 status: TaskStatus::Running,
                 exit_code: None,
+                termination_reason: None,
                 started: Instant::now(),
                 finished: None,
                 output: String::new(),
@@ -1175,6 +1216,9 @@ impl TaskManager {
                 let drained = reader_worker
                     .join()
                     .map_err(|_| format!("task {id} PTY reader panicked"))?;
+                if let Some(signal) = result.as_ref().ok().and_then(|exit| exit.signal()) {
+                    manager.record_signal_exit(id, signal.to_string());
+                }
                 manager.finish(id, status, code);
                 result.map_err(|error| format!("task {id} PTY wait failed: {error}"))?;
                 drained
@@ -1586,6 +1630,11 @@ impl TaskManager {
             .iter_mut()
             .find(|e| e.id == id)
             .ok_or_else(|| format!("error: no task with id {id}"))?;
+        let reason = if consume_notification {
+            "Termination requested by the model through task.kill."
+        } else {
+            "Termination requested by the user through the UI terminal panel or /terminal."
+        };
         let notify_agent = Arc::clone(&entry.notify_agent);
         // Interactive tasks are killed through the PTY child killer; the waiter
         // thread records the exit.
@@ -1602,6 +1651,9 @@ impl TaskManager {
                 .killer
                 .kill()
                 .map_err(|e| format!("error: failed to kill task {id}: {e}"));
+            if result.is_ok() {
+                entry.termination_reason = Some(reason.to_string());
+            }
             if result.is_ok() && consume_notification {
                 notify_agent.store(false, Ordering::Release);
             }
@@ -1610,6 +1662,7 @@ impl TaskManager {
         match entry.kill.take() {
             Some(tx) => {
                 let _ = tx.send(());
+                entry.termination_reason = Some(reason.to_string());
                 if consume_notification {
                     notify_agent.store(false, Ordering::Release);
                 }
@@ -1664,6 +1717,9 @@ impl TaskManager {
                     if entry.status != TaskStatus::Running {
                         continue;
                     }
+                    entry.termination_reason.get_or_insert_with(|| {
+                        "Termination requested by application/session shutdown.".to_string()
+                    });
                     entry.stdin_tx = None;
                     if let Some(pty) = entry.pty.as_mut() {
                         pty.killed.store(true, Ordering::Relaxed);
@@ -1833,6 +1889,8 @@ pub struct PersistedTask {
     pub status: String,
     pub exit_code: Option<i32>,
     pub elapsed_secs: u64,
+    #[serde(default)]
+    pub termination_reason: Option<String>,
     /// Tail of the captured output.
     pub output: String,
 }
@@ -1857,6 +1915,7 @@ impl TaskManager {
                     command: e.command.clone(),
                     status: e.status.label().to_string(),
                     exit_code: e.exit_code,
+                    termination_reason: e.termination_reason.clone(),
                     elapsed_secs: e
                         .finished
                         .map(|f| f - e.started)
@@ -1869,9 +1928,9 @@ impl TaskManager {
     }
 
     /// Restore tasks saved in a session. Tasks that were still running when the
-    /// session was saved come back as [`TaskStatus::Killed`] — their processes
-    /// died with the previous instance. New task ids continue above the restored
-    /// ones.
+    /// session was saved come back as [`TaskStatus::Killed`]: they are not resumed
+    /// or reattached. This does not verify whether an external process survived.
+    /// New task ids continue above the restored ones.
     pub fn restore(&self, saved: &[PersistedTask]) {
         let mut reg = self.state.registry.lock().unwrap();
         let now = Instant::now();
@@ -1882,7 +1941,7 @@ impl TaskManager {
             let status = match t.status.as_str() {
                 "completed" => TaskStatus::Completed,
                 "failed" => TaskStatus::Failed,
-                // "running" becomes Killed: the child died with the old process.
+                // "running" becomes Killed: no live worker is reattached.
                 _ => TaskStatus::Killed,
             };
             let started = now
@@ -1899,6 +1958,11 @@ impl TaskManager {
                 command: t.command.clone(),
                 status,
                 exit_code: t.exit_code,
+                termination_reason: if t.status == "running" {
+                    Some("Session restored; the saved process was not resumed. Its external process state is unknown.".to_string())
+                } else {
+                    t.termination_reason.clone()
+                },
                 started,
                 finished: Some(now),
                 output: t.output.clone(),
@@ -2045,6 +2109,15 @@ pub fn strip_ansi(raw: &str) -> String {
 }
 
 impl TaskManager {
+    fn record_signal_exit(&self, id: u64, signal: String) {
+        let mut registry = self.state.registry.lock().unwrap();
+        if let Some(entry) = registry.iter_mut().find(|entry| entry.id == id) {
+            entry.termination_reason.get_or_insert_with(|| {
+                format!("Process exited due to signal {signal}; the signal sender is unknown.")
+            });
+        }
+    }
+
     fn finish(&self, id: u64, status: TaskStatus, exit_code: Option<i32>) {
         let mut reg = self.state.registry.lock().unwrap();
         let Some(entry) = reg.iter_mut().find(|e| e.id == id) else {
@@ -2099,6 +2172,7 @@ impl TaskManager {
             name: entry.name.clone(),
             command: entry.command.clone(),
             exit_code,
+            termination_reason: entry.termination_reason.clone(),
             elapsed: finished - entry.started,
             stdout_tail: tail_chars(&strip_ansi(&entry.output), 8_000),
             stderr_tail: tail_chars(&strip_ansi(&entry.stderr_output), 4_000),
@@ -2117,6 +2191,76 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
 }
 
 #[cfg(test)]
+mod outcome_tests {
+    use super::*;
+
+    #[test]
+    fn completed_task_preserves_termination_reason_across_session_round_trip() {
+        let saved: PersistedTask = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "test", "command": "test", "status": "killed",
+            "exit_code": null, "elapsed_secs": 1, "output": ""
+        }))
+        .unwrap();
+        assert!(saved.termination_reason.is_none());
+        let reason = "Termination requested by the model through task.kill.";
+        let manager = TaskManager::default();
+        manager.restore(&[PersistedTask {
+            termination_reason: Some(reason.into()),
+            ..saved
+        }]);
+        let persisted = serde_json::to_string(&manager.persist_all()).unwrap();
+        let restored = TaskManager::default();
+        restored.restore(&serde_json::from_str::<Vec<PersistedTask>>(&persisted).unwrap());
+        assert_eq!(
+            restored.snapshot(1).unwrap().termination_reason.as_deref(),
+            Some(reason)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn self_signal_exit_records_signal_without_claiming_sender() {
+        let manager = TaskManager::default();
+        let id = manager.spawn("kill -TERM $$", None, None).unwrap();
+        let (snapshot, running) = manager
+            .wait_for_agent(id, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(!running);
+        assert_eq!(snapshot.status, TaskStatus::Failed);
+        assert_eq!(
+            snapshot.termination_reason.as_deref(),
+            Some("Process exited due to signal 15; the signal sender is unknown.")
+        );
+        manager.shutdown(Duration::from_secs(10)).await.unwrap();
+    }
+
+    #[test]
+    fn restored_running_task_does_not_claim_a_live_process() {
+        let manager = TaskManager::default();
+        manager.restore(&[PersistedTask {
+            id: 1,
+            name: "server".into(),
+            command: "server".into(),
+            status: "running".into(),
+            exit_code: None,
+            elapsed_secs: 3,
+            termination_reason: None,
+            output: String::new(),
+        }]);
+        let snapshot = manager.snapshot(1).unwrap();
+        assert_eq!(snapshot.status, TaskStatus::Killed);
+        assert!(
+            snapshot
+                .termination_reason
+                .unwrap()
+                .contains("external process state is unknown")
+        );
+        assert!(manager.kill(1).is_err());
+    }
+}
+
+#[cfg(test)]
 #[path = "task_tests.rs"]
 mod tests;
 
@@ -2124,5 +2268,34 @@ impl TaskManager {
     #[cfg(test)]
     pub fn promote_command_for_call(&self, call_id: &str) -> Result<u64, String> {
         tests::promote_command_for_call(self, call_id)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod secure_workspace_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn secure_task_defaults_and_relative_directories_use_security_workspace() {
+        use crate::security::{SecurityConfig, SecurityManager};
+        let directory = std::env::temp_dir().join(format!("secure-task-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(directory.join("nested")).unwrap();
+        let mut configuration = SecurityConfig {
+            protect_file_changes: false,
+            ..SecurityConfig::default()
+        };
+        configuration.sandbox.enabled = false;
+        let security = SecurityManager::new(configuration, directory.clone()).unwrap();
+        let manager = TaskManager::default();
+        for (working_directory, marker) in [(None, "marker"), (Some("nested"), "nested/marker")] {
+            let id = manager
+                .spawn_command_secure("echo checked > marker", working_directory, None, &security)
+                .unwrap();
+            let (snapshot, timed_out) = manager.wait(id, Duration::from_secs(5)).await.unwrap();
+            assert!(!timed_out);
+            assert_eq!(snapshot.status, TaskStatus::Completed);
+            assert!(directory.join(marker).exists());
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

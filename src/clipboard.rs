@@ -19,31 +19,83 @@ use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
 #[derive(Debug)]
 pub struct ClipboardImage {
-    pub png: Vec<u8>,
+    /// Encoded image bytes: the original file for copied files, PNG otherwise.
+    pub bytes: Vec<u8>,
     pub width: usize,
     pub height: usize,
 }
 
-/// Reads an image from the system clipboard and encodes its RGBA pixels as PNG.
+/// Reads images from the system clipboard.
 ///
-/// `Ok(None)` means the clipboard currently contains no image. Other clipboard
-/// or image-encoding failures are returned so the TUI can surface them.
-pub fn read_image() -> Result<Option<ClipboardImage>, String> {
+/// Copied image files win over pixel data: Finder (and other file managers)
+/// put the file's *icon* on the clipboard next to its URL, so reading pixels
+/// first would attach a generic "PNG" icon instead of the file. Raw pixel data
+/// (screenshots, "Copy Image") is encoded as PNG.
+///
+/// An empty vector means the clipboard holds no image. Other clipboard or
+/// image failures are returned so the TUI can surface them.
+pub fn read_images() -> Result<Vec<ClipboardImage>, String> {
     let mut clipboard =
         arboard::Clipboard::new().map_err(|error| format!("failed to open clipboard: {error}"))?;
+    if let Ok(paths) = clipboard.get().file_list()
+        && !paths.is_empty()
+    {
+        return read_image_files(&paths);
+    }
     let image = match clipboard.get_image() {
         Ok(image) => image,
-        Err(arboard::Error::ContentNotAvailable) => return Ok(None),
+        Err(arboard::Error::ContentNotAvailable) => return Ok(Vec::new()),
         Err(error) => return Err(format!("failed to read clipboard image: {error}")),
     };
 
     let png = encode_rgba(image.width, image.height, &image.bytes)?;
 
-    Ok(Some(ClipboardImage {
-        png,
+    Ok(vec![ClipboardImage {
+        bytes: png,
         width: image.width,
         height: image.height,
-    }))
+    }])
+}
+
+/// Loads the image files among `paths` as-is (no re-encoding, so a JPEG stays
+/// a compact JPEG). Non-image files are skipped; if none are images, that is
+/// an error rather than a silent fallback to the clipboard's icon pixels.
+fn read_image_files(paths: &[std::path::PathBuf]) -> Result<Vec<ClipboardImage>, String> {
+    let mut images = Vec::new();
+    for path in paths {
+        let Ok(reader) =
+            image::ImageReader::open(path).and_then(|reader| reader.with_guessed_format())
+        else {
+            continue;
+        };
+        if reader.format().is_none() {
+            continue;
+        }
+        let Ok((width, height)) = reader.into_dimensions() else {
+            continue;
+        };
+        let size = std::fs::metadata(path)
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?
+            .len();
+        if size > crate::commands::MAX_IMAGE_BYTES {
+            return Err(format!(
+                "{} is {size} bytes; limit is {}",
+                path.display(),
+                crate::commands::MAX_IMAGE_BYTES
+            ));
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        images.push(ClipboardImage {
+            bytes,
+            width: width as usize,
+            height: height as usize,
+        });
+    }
+    if images.is_empty() {
+        return Err("the copied files are not images".to_string());
+    }
+    Ok(images)
 }
 
 fn encode_rgba(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, String> {
@@ -297,5 +349,29 @@ mod windows_tests {
             "native clipboard write should succeed"
         );
         assert_eq!(read_clipboard().as_deref(), Some(text));
+    }
+}
+
+#[cfg(test)]
+mod image_file_tests {
+    use super::*;
+
+    #[test]
+    fn copied_image_files_are_read_as_is_and_other_files_skipped() {
+        let dir = std::env::temp_dir().join(format!("programmer-clipboard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("shot.png");
+        let png = encode_rgba(3, 2, &[255; 3 * 2 * 4]).unwrap();
+        std::fs::write(&png_path, &png).unwrap();
+        let text_path = dir.join("notes.txt");
+        std::fs::write(&text_path, "not an image").unwrap();
+
+        let images = read_image_files(&[text_path.clone(), png_path]).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].bytes, png);
+        assert_eq!((images[0].width, images[0].height), (3, 2));
+
+        assert!(read_image_files(&[text_path]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

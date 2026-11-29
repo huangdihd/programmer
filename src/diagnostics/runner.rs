@@ -35,10 +35,35 @@ pub async fn run_checker(
     cwd: &Path,
     cancel: &crate::cancel::CancellationToken,
 ) -> Result<Vec<Diagnostic>, String> {
+    let security = crate::security::active();
+    run_checker_in(checker, cwd, cancel, security.as_deref()).await
+}
+
+pub(crate) async fn run_checker_with_security(
+    checker: &Checker,
+    cwd: &Path,
+    cancel: &crate::cancel::CancellationToken,
+    security: &crate::security::SecurityManager,
+) -> Result<Vec<Diagnostic>, String> {
+    let cwd = security.authorize_path(crate::security::AccessKind::Read, cwd)?;
+    run_checker_in(checker, &cwd, cancel, Some(security)).await
+}
+
+async fn run_checker_in(
+    checker: &Checker,
+    cwd: &Path,
+    cancel: &crate::cancel::CancellationToken,
+    security: Option<&crate::security::SecurityManager>,
+) -> Result<Vec<Diagnostic>, String> {
     if checker.kind == CheckerKind::Lsp {
         return Ok(apply_lint(
             checker,
-            super::lsp::collect_lsp(checker, cwd).await?,
+            match security {
+                Some(security) => {
+                    super::lsp::collect_lsp_with_security(checker, cwd, security).await?
+                }
+                None => super::lsp::collect_lsp(checker, cwd).await?,
+            },
         ));
     }
 
@@ -47,7 +72,7 @@ pub async fn run_checker(
     let parser = checker.resolve_parser()?;
 
     let (program, flag) = crate::tools::shell();
-    let sandbox = crate::security::active()
+    let sandbox = security
         .map(|security| {
             security.sandbox_program_invocation(
                 program,

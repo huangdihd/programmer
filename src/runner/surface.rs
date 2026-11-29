@@ -37,11 +37,22 @@ use async_openai::types::responses::FunctionToolCall;
 pub enum ReviewDecision {
     /// Run the call.
     Approve,
-    /// Block the call. The surface constructs the full denial output so each
-    /// front-end keeps its own wording (the headless surface reuses the
-    /// classifier phrasing verbatim; the TUI uses its "denied by user" text)
-    /// — the runner records it as the call's failed result either way.
+    /// Block the call, preserving whether the user declined, approval was
+    /// unavailable, or the approval wait was interrupted.
     Deny { output: crate::tools::ToolOutput },
+}
+
+/// Closing an approval channel is not a user denial or a policy decision.
+pub(crate) fn interrupted_review(
+    call: &FunctionToolCall,
+    reason: crate::tool_outcome::CallInterruption,
+) -> ReviewDecision {
+    let mut output = crate::tools::make_tool_output_for_call(
+        call,
+        Err(crate::tool_outcome::interrupted_call(call, &reason)),
+    );
+    output.approval_label = Some(reason.approval_label());
+    ReviewDecision::Deny { output }
 }
 
 /// What the runner reports to and asks of. Implemented once per front-end:
@@ -83,6 +94,11 @@ pub(crate) trait AgentSurface: Send + Sync {
         false
     }
 
+    /// Identifies why no interactive user is available for this surface.
+    fn approval_unavailable_context(&self) -> &'static str {
+        "non-interactive"
+    }
+
     /// The front-end's question endpoint. Without it, interactive tools are
     /// pre-denied unless resumable suspension is enabled.
     fn questions(&self) -> Option<QuestionHandler> {
@@ -120,8 +136,7 @@ pub(crate) trait AgentSurface: Send + Sync {
 
 /// The basic surface for non-interactive tests: progress events
 /// are dropped, and any `Ask` is denied because there is no one to ask. This
-/// preserves the pre-surface headless behaviour, where `Ask` verdicts folded
-/// straight into denials carrying the classifier's own reason.
+/// reports approval unavailability rather than inventing a classifier denial.
 #[allow(dead_code)]
 pub(crate) struct HeadlessSurface;
 
@@ -132,11 +147,11 @@ impl AgentSurface for HeadlessSurface {
     async fn review(
         &self,
         call: &FunctionToolCall,
-        reason: &str,
+        _reason: &str,
         _position: (usize, usize),
     ) -> ReviewDecision {
         ReviewDecision::Deny {
-            output: super::classify::classifier_denied_output(call, reason),
+            output: super::classify::approval_unavailable_output(call, "headless"),
         }
     }
 }

@@ -3050,6 +3050,41 @@ mod tests {
     }
 
     #[test]
+    fn rebuilt_paragraph_is_not_served_a_stale_scrolled_clone() {
+        // Live paragraphs are rebuilt as fresh Arcs while streaming. When the
+        // previous Arc was freed, the allocator commonly hands the same
+        // address to the replacement; a pointer-keyed cache must not then
+        // serve the old paragraph's scrolled clone.
+        let area = Rect::new(0, 0, 20, 2);
+        let mut cache = ViewportParagraphCache::default();
+        let rows = |label: &str| {
+            Arc::new(Paragraph::new(
+                (0..20)
+                    .map(|line| ratatui::text::Line::from(format!("{label} {line}")))
+                    .collect::<Vec<_>>(),
+            ))
+        };
+
+        for frame in 0..64 {
+            let label = format!("v{frame}");
+            let paragraph = rows(&label);
+            let mut buffer = Buffer::empty(area);
+            cache.begin_frame(10);
+            render_virtual_paragraph(&paragraph, 0, 20, 10, area, &mut buffer, &mut cache);
+            cache.finish_frame();
+            let text = buffer
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                text.contains(&format!("{label} 10")),
+                "frame {frame}: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn streaming_thought_is_absorbed_into_the_tool_group() {
         // A thought plus a single call arrive in the live stream. Before this
         // fix the thought rendered standalone until the whole response was
@@ -3372,10 +3407,10 @@ mod tests {
 
         panel.handle_click(2, header_row).unwrap();
         let mut expanded = render_text(&mut panel, area);
-        for _ in 0..100 {
-            if expanded.contains("cached reasoning") {
-                break;
-            }
+        // The background Markdown worker can be starved while the full suite
+        // runs in parallel; give it a generous deadline (the loop exits early).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !expanded.contains("cached reasoning") && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(2));
             expanded = render_text(&mut panel, area);
         }

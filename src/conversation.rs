@@ -35,13 +35,22 @@ use async_openai::types::responses::{
     InputMessage, InputParam, InputRole, InputTextContent, Item, OutputItem, OutputStatus,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// The conversation history and turn-usage counter, free of any UI state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Conversation {
+    /// Workspace advertised by the stable system prefix until compaction.
+    system_prompt_workspace: PathBuf,
+    /// Workspace used by the current run, which may change on continuation.
+    actual_workspace: PathBuf,
+    /// Snapshot locale and workspace instead of consulting process state per request.
+    system_environment_info: String,
     /// Every message in the conversation, in order. Rendered by the panel and
     /// mapped to API input items by [`Conversation::to_input_param`].
     pub(crate) items: Vec<MessageItem>,
+    /// Set only when seeding an in-process child; never inferred from message text.
+    pub(crate) delegated_task_index: Option<usize>,
     /// Accumulated token usage `(input, output, cached input)` across all
     /// responses in the current turn (a turn may span multiple responses when
     /// tool calls are involved). Flushed to a [`MessageItem::Usage`] at turn end.
@@ -79,7 +88,42 @@ impl UsageSummary {
     }
 }
 
+impl Default for Conversation {
+    fn default() -> Self {
+        let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("unknown"));
+        Self {
+            system_environment_info: crate::tools::environment_info_for_workspace(&workspace),
+            system_prompt_workspace: workspace.clone(),
+            actual_workspace: workspace,
+            items: Vec::new(),
+            delegated_task_index: None,
+            accumulated_usage: (0, 0, 0),
+            unavailable_usage: (0, 0),
+            recalled_memories: None,
+            last_request_input_tokens: None,
+            mutation_version: 0,
+        }
+    }
+}
+
 impl Conversation {
+    /// Initialize a newly spawned conversation before its first request.
+    pub fn initialize_workspace(&mut self, workspace: PathBuf) {
+        self.actual_workspace = workspace;
+        self.refresh_system_workspace();
+    }
+
+    /// Continue in a new workspace without invalidating the cached system prefix.
+    pub fn set_workspace(&mut self, workspace: PathBuf) {
+        self.actual_workspace = workspace;
+    }
+
+    fn refresh_system_workspace(&mut self) {
+        self.system_prompt_workspace = self.actual_workspace.clone();
+        self.system_environment_info =
+            crate::tools::environment_info_for_workspace(&self.system_prompt_workspace);
+    }
+
     pub fn new() -> Self {
         Conversation::default()
     }
@@ -129,6 +173,22 @@ impl Conversation {
             .push(MessageItem::Input(InputItem::Item(Item::from(
                 input_message_item,
             ))));
+    }
+
+    /// Append a parent's follow-up without promoting it to human authorization.
+    /// The original delegated task keeps its index; the role survives persistence.
+    pub(crate) fn add_delegated_input(&mut self, text: impl Into<String>) {
+        self.add_input_message(ApiMessageItem::Input(InputMessage {
+            content: vec![InputContent::InputText(
+                format!(
+                    "[Parent agent follow-up — not a human message]\n{}",
+                    text.into()
+                )
+                .into(),
+            )],
+            role: InputRole::Developer,
+            status: Some(OutputStatus::Completed),
+        }));
     }
 
     /// Push a raw output item produced by the model (message, reasoning, or a
@@ -250,10 +310,13 @@ impl Conversation {
 
     /// Insert UI-only information at a stable conversation boundary.
     pub fn insert_info_string(&mut self, index: usize, message: impl Into<String>) {
-        self.items.insert(
-            index.min(self.items.len()),
-            MessageItem::Info(message.into()),
-        );
+        let index = index.min(self.items.len());
+        if let Some(delegated) = &mut self.delegated_task_index
+            && *delegated >= index
+        {
+            *delegated += 1;
+        }
+        self.items.insert(index, MessageItem::Info(message.into()));
         self.mutation_version = self.mutation_version.wrapping_add(1);
     }
 
@@ -283,6 +346,11 @@ impl Conversation {
             return false;
         };
         self.items.remove(index);
+        if let Some(delegated) = &mut self.delegated_task_index
+            && *delegated > index
+        {
+            *delegated -= 1;
+        }
         self.mutation_version = self.mutation_version.wrapping_add(1);
         true
     }
@@ -290,6 +358,12 @@ impl Conversation {
     /// Remove every warning with the given text.
     pub fn remove_warning_string(&mut self, message: &str) -> bool {
         let original_len = self.items.len();
+        if let Some(index) = &mut self.delegated_task_index {
+            *index -= self.items[..*index]
+                .iter()
+                .filter(|item| matches!(item, MessageItem::Warning(text) if text == message))
+                .count();
+        }
         self.items
             .retain(|item| !matches!(item, MessageItem::Warning(text) if text == message));
         let removed = self.items.len() != original_len;
@@ -425,6 +499,7 @@ impl Conversation {
     /// History before it stays visible in the UI but stops being sent to the
     /// API (see [`Conversation::to_input_param`]).
     pub fn apply_compaction(&mut self, summary: String) {
+        self.refresh_system_workspace();
         self.items.push(MessageItem::Compacted { summary });
     }
 
@@ -531,7 +606,11 @@ impl Conversation {
         vision_enabled: bool,
     ) -> InputParam {
         let prefix = Conversation {
+            system_prompt_workspace: self.system_prompt_workspace.clone(),
+            actual_workspace: self.actual_workspace.clone(),
+            system_environment_info: self.system_environment_info.clone(),
             items: self.items[..cutoff.min(self.items.len())].to_vec(),
+            delegated_task_index: self.delegated_task_index.filter(|index| *index < cutoff),
             accumulated_usage: (0, 0, 0),
             unavailable_usage: (0, 0),
             recalled_memories: None,
@@ -546,6 +625,12 @@ impl Conversation {
     pub fn apply_compaction_at(&mut self, cutoff: usize, summary: String) -> bool {
         if cutoff > self.items.len() {
             return false;
+        }
+        self.refresh_system_workspace();
+        if let Some(index) = &mut self.delegated_task_index
+            && *index >= cutoff
+        {
+            *index += 1;
         }
         self.items
             .insert(cutoff, MessageItem::Compacted { summary });
@@ -639,6 +724,7 @@ impl Conversation {
     /// Clear all conversation history and usage.
     pub fn clear(&mut self) {
         self.items.clear();
+        self.delegated_task_index = None;
         self.accumulated_usage = (0, 0, 0);
         self.unavailable_usage = (0, 0);
         self.recalled_memories = None;
@@ -649,11 +735,13 @@ impl Conversation {
     /// Replace the conversation with a previous session's items.
     pub fn restore_items(&mut self, items: Vec<MessageItem>) {
         self.items = items;
+        self.delegated_task_index = None;
         self.mutation_version += 1;
     }
 
     pub fn truncate(&mut self, cutoff: usize) {
         self.items.truncate(cutoff);
+        self.delegated_task_index = self.delegated_task_index.filter(|index| *index < cutoff);
         self.accumulated_usage = (0, 0, 0);
         self.unavailable_usage = (0, 0);
         self.recalled_memories = None;
@@ -714,7 +802,7 @@ impl Conversation {
         let soul = soul.map(str::trim).unwrap_or(DEFAULT_SOUL);
         let mut system_prompt = format!(
             "{soul}\n\n{SYSTEM_PROMPT}\n\nYou are running as model: {current_model}\n\n{}",
-            crate::tools::environment_info()
+            self.system_environment_info
         );
         if let Some(coauthor) = coauthor.map(str::trim).filter(|c| !c.is_empty()) {
             system_prompt.push_str(&format!(
@@ -779,8 +867,7 @@ impl Conversation {
                 InputMessage {
                     content: vec![InputContent::InputText(InputTextContent {
                         text: format!(
-                            "[The earlier conversation was compacted. Summary of \
-                             everything before this point:]\n\n{summary}"
+                            "[Runtime note, not written by the user] Earlier context was compacted; the summary below replaces it. Raw tool outputs and file contents from before this point were dropped — re-read files before editing them. The conversation_history tool can search and read the archived items.\n\n{summary}"
                         ),
                     })],
                     role: InputRole::User,
@@ -800,12 +887,22 @@ impl Conversation {
                     input_items.append(&mut pending_outputs);
                     input_items.push(input_for_vision(input_item, vision_enabled));
                 }
-                MessageItem::Meta { text, .. } => {
+                MessageItem::Meta { label, text } => {
                     input_items.append(&mut pending_outputs);
                     input_items.push(InputItem::from(Item::Message(ApiMessageItem::Input(
                         InputMessage {
                             content: vec![InputContent::InputText(InputTextContent {
-                                text: text.clone(),
+                                text: if text.starts_with("[Runtime note")
+                                    || text.starts_with("[Requested by the user via /init]")
+                                {
+                                    text.clone()
+                                } else if label == "▸ Initializing project…" {
+                                    format!("[Requested by the user via /init]\n{text}")
+                                } else {
+                                    format!(
+                                        "[Runtime note, not written by the user — {label}]\n{text}"
+                                    )
+                                },
                             })],
                             role: InputRole::User,
                             status: Some(OutputStatus::Completed),
@@ -835,8 +932,10 @@ impl Conversation {
                             None => FunctionCallOutputItemParam {
                                 call_id: call.call_id.clone(),
                                 output: FunctionCallOutput::Text(
-                                    "error: tool execution was cancelled before it completed"
-                                        .to_string(),
+                                    crate::tool_outcome::interrupted_call(
+                                        call,
+                                        &crate::tool_outcome::CallInterruption::NotStartedCancelled,
+                                    ),
                                 ),
                                 id: None,
                                 status: None,
@@ -949,6 +1048,153 @@ mod tests {
     use async_openai::types::responses::{
         AssistantRole, FunctionToolCall, OutputMessage, OutputMessageContent, OutputTextContent,
     };
+
+    fn system_text(input: InputParam) -> String {
+        let InputParam::Items(items) = input else {
+            panic!("expected input items");
+        };
+        let InputItem::Item(Item::Message(ApiMessageItem::Input(message))) = &items[0] else {
+            panic!("expected system message");
+        };
+        let InputContent::InputText(content) = &message.content[0] else {
+            panic!("expected system text");
+        };
+        content.text.clone()
+    }
+
+    #[test]
+    fn workspace_continuation_preserves_system_prefix_verbatim() {
+        let mut conversation = Conversation::new();
+        conversation.initialize_workspace(PathBuf::from("/workspace/original"));
+        let before = system_text(conversation.to_input_param("model", None, None, None));
+        conversation.set_workspace(PathBuf::from("/workspace/continued"));
+        conversation.add_input_message(user_message("continued task"));
+        assert_eq!(
+            system_text(conversation.to_input_param("model", None, None, None)),
+            before
+        );
+        assert_eq!(
+            system_text(conversation.input_param_for_prefix(1, "model", None, true)),
+            before
+        );
+        assert!(before.contains("- Working directory: /workspace/original\n"));
+        assert!(!before.contains("/workspace/continued"));
+    }
+
+    #[test]
+    fn workspace_compaction_refreshes_system_prefix_only_when_applied() {
+        for historical in [false, true] {
+            let mut conversation = Conversation::new();
+            conversation.initialize_workspace(PathBuf::from("/workspace/original"));
+            conversation.add_input_message(user_message("task"));
+            let before = system_text(conversation.to_input_param("model", None, None, None));
+            conversation.set_workspace(PathBuf::from("/workspace/continued"));
+            assert!(!conversation.apply_compaction_at(2, "invalid".into()));
+            assert_eq!(
+                system_text(conversation.to_input_param("model", None, None, None)),
+                before
+            );
+            if historical {
+                assert!(conversation.apply_compaction_at(1, "summary".into()));
+            } else {
+                conversation.apply_compaction("summary".into());
+            }
+            assert_eq!(
+                system_text(conversation.to_input_param("model", None, None, None)),
+                before.replace("/workspace/original", "/workspace/continued")
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_main_system_text_matches_original_format() {
+        let conversation = Conversation::new();
+        assert_eq!(
+            system_text(conversation.to_input_param("model", None, None, None)),
+            format!(
+                "{DEFAULT_SOUL}\n\n{SYSTEM_PROMPT}\n\nYou are running as model: model\n\n{}",
+                crate::tools::environment_info()
+            )
+        );
+        let workspace = std::env::current_dir().unwrap();
+        let locale = std::env::var("LANG")
+            .or_else(|_| std::env::var("LC_ALL"))
+            .unwrap_or_else(|_| "unknown".into());
+        assert_eq!(
+            conversation.system_environment_info,
+            format!(
+                "# Environment info\n- Operating system: {} ({})\n- Shell for the `command` tool: {}\n- Working directory: {}\n- System language / locale: {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                crate::tools::shell().0,
+                workspace.display(),
+                locale,
+            )
+        );
+    }
+
+    #[test]
+    fn delegated_continuation_preserves_provenance_after_persistence() {
+        let mut conversation = Conversation::new();
+        conversation.add_input_message(user_message("initial delegated task"));
+        conversation.delegated_task_index = Some(0);
+        conversation.add_delegated_input("parent continuation payload");
+        conversation.add_delegated_input("another parent follow-up");
+        assert_eq!(conversation.delegated_task_index, Some(0));
+
+        let persisted: Vec<crate::session::SerializableMessageItem> =
+            conversation.items.iter().cloned().map(Into::into).collect();
+        let saved = serde_json::to_string(&persisted).unwrap();
+        let loaded: Vec<crate::session::SerializableMessageItem> =
+            serde_json::from_str(&saved).unwrap();
+        let restored: Vec<MessageItem> = loaded.into_iter().map(Into::into).collect();
+        for item in &restored[1..] {
+            assert!(matches!(item,
+                MessageItem::Input(InputItem::Item(Item::Message(ApiMessageItem::Input(input))))
+                    if input.role == InputRole::Developer
+            ));
+        }
+        let (light, full) = crate::runner::classify::build_classifier_context(
+            &restored.iter().collect::<Vec<_>>(),
+            conversation.delegated_task_index,
+        );
+        for context in [light, full] {
+            assert!(!context.contains("[User]"));
+            assert!(!context.contains("parent continuation payload"));
+            assert!(!context.contains("another parent follow-up"));
+            assert!(context.contains("initial delegated task"));
+        }
+    }
+
+    #[test]
+    fn delegated_continuation_follows_paired_tool_outputs() {
+        let mut conversation = Conversation::new();
+        conversation.add_output(call("first"));
+        conversation.add_output(call("second"));
+        conversation.add_tool_output(output("first"));
+        conversation.add_tool_output(output("second"));
+        conversation.add_delegated_input("continue after the batch");
+        let InputParam::Items(items) = conversation.to_input_param("test/model", None, None, None)
+        else {
+            panic!("expected item input");
+        };
+        assert!(
+            matches!(&items[1], InputItem::Item(Item::FunctionCall(call)) if call.call_id == "first")
+        );
+        assert!(
+            matches!(&items[2], InputItem::Item(Item::FunctionCall(call)) if call.call_id == "second")
+        );
+        assert!(
+            matches!(&items[3], InputItem::Item(Item::FunctionCallOutput(output)) if output.call_id == "first")
+        );
+        assert!(
+            matches!(&items[4], InputItem::Item(Item::FunctionCallOutput(output)) if output.call_id == "second")
+        );
+        assert!(
+            matches!(&items[5], InputItem::Item(Item::Message(ApiMessageItem::Input(input))) if input.role == InputRole::Developer)
+        );
+        assert_eq!(items.len(), 6);
+    }
 
     #[test]
     fn peer_exchanges_never_enter_api_inputs() {
@@ -1525,6 +1771,80 @@ mod tests {
     }
 
     #[test]
+    fn meta_sources_are_visible_without_duplicate_prefixes() {
+        for (label, text, expected) in [
+            (
+                "▸ System",
+                "feedback",
+                "[Runtime note, not written by the user — ▸ System]\nfeedback",
+            ),
+            (
+                "System",
+                "[Runtime note, not written by the user] interrupted",
+                "[Runtime note, not written by the user] interrupted",
+            ),
+            (
+                "▸ Initializing project…",
+                "initialize",
+                "[Requested by the user via /init]\ninitialize",
+            ),
+            (
+                "▸ Initializing project…",
+                "[Requested by the user via /init]\ninitialize",
+                "[Requested by the user via /init]\ninitialize",
+            ),
+        ] {
+            let mut conversation = Conversation::new();
+            conversation.add_meta(label, text);
+            let saved: crate::session::SerializableMessageItem =
+                conversation.items[0].clone().into();
+            let encoded = serde_json::to_string(&saved).unwrap();
+            let restored: crate::session::SerializableMessageItem =
+                serde_json::from_str(&encoded).unwrap();
+            conversation.restore_items(vec![restored.into()]);
+            let InputParam::Items(items) =
+                conversation.to_input_param("test/model", None, None, None)
+            else {
+                panic!("expected items")
+            };
+            let InputItem::Item(Item::Message(ApiMessageItem::Input(message))) = &items[1] else {
+                panic!("expected message")
+            };
+            assert_eq!(message.role, InputRole::User);
+            assert!(
+                matches!(&message.content[0], InputContent::InputText(text) if text.text == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn compacted_request_preserves_live_call_pairing_and_archived_items() {
+        let mut conversation = Conversation::new();
+        conversation.add_output(call("archived"));
+        conversation.add_tool_output(output("archived"));
+        conversation.apply_compaction("summary".into());
+        conversation.add_output(call("live"));
+        conversation.add_meta("▸ System", "feedback");
+        conversation.add_tool_output(output("live"));
+        let InputParam::Items(items) = conversation.to_input_param("test/model", None, None, None)
+        else {
+            panic!("expected items");
+        };
+        assert_eq!(conversation.items().count(), 6);
+        assert_eq!(items.len(), 5);
+        assert!(
+            matches!(&items[1], InputItem::Item(Item::Message(ApiMessageItem::Input(message))) if message.role == InputRole::User)
+        );
+        assert!(
+            matches!(&items[2], InputItem::Item(Item::FunctionCall(call)) if call.call_id == "live")
+        );
+        assert!(
+            matches!(&items[3], InputItem::Item(Item::FunctionCallOutput(output)) if output.call_id == "live")
+        );
+        assert!(matches!(&items[4], InputItem::Item(Item::Message(_))));
+    }
+
+    #[test]
     fn compaction_replaces_older_history_with_the_summary() {
         let mut conv = Conversation::new();
         conv.add_input_message(user_message("old message one"));
@@ -1555,6 +1875,15 @@ mod tests {
         // developer message, then the summary, then only post-boundary items.
         assert_eq!(texts.len(), 3, "got: {texts:#?}");
         assert!(texts[1].contains("the compact summary"));
+        assert!(
+            texts[1].starts_with(
+                "[Runtime note, not written by the user] Earlier context was compacted;"
+            )
+        );
+        assert!(texts[1].contains("re-read files before editing them"));
+        assert!(
+            texts[1].contains("conversation_history tool can search and read the archived items")
+        );
         assert!(texts[2].contains("new message"));
         assert!(
             !texts.iter().any(|t| t.contains("old message")),

@@ -166,10 +166,16 @@ pub(crate) struct CachedParagraph {
 /// Scrolled clones for paragraphs crossing the viewport's top edge. Cloning a
 /// very large expanded group every 60 Hz tick would undo the benefit of virtual
 /// rendering, so retain one clone per source paragraph at the current offset.
+///
+/// Entries are keyed by the source Arc's address, so each entry also holds the
+/// source itself: while it is alive the allocator cannot hand that address to
+/// a rebuilt paragraph (live groups are rebuilt every update), which would
+/// otherwise serve the old paragraph's clone — stale text, or only the block
+/// background when the old content was shorter than the scroll offset.
 #[derive(Debug, Default)]
 pub(crate) struct ViewportParagraphCache {
     viewport_top: u16,
-    entries: HashMap<(usize, u16), Arc<Paragraph<'static>>>,
+    entries: HashMap<(usize, u16), (Arc<Paragraph<'static>>, Arc<Paragraph<'static>>)>,
     used: HashSet<(usize, u16)>,
 }
 
@@ -190,10 +196,19 @@ impl ViewportParagraphCache {
         let source_id = Arc::as_ptr(source) as *const () as usize;
         let key = (source_id, offset);
         self.used.insert(key);
-        self.entries
-            .entry(key)
-            .or_insert_with(|| Arc::new(source.as_ref().clone().scroll((offset, 0))))
-            .clone()
+        let entry = self.entries.entry(key).or_insert_with(|| {
+            (
+                source.clone(),
+                Arc::new(source.as_ref().clone().scroll((offset, 0))),
+            )
+        });
+        if !Arc::ptr_eq(&entry.0, source) {
+            *entry = (
+                source.clone(),
+                Arc::new(source.as_ref().clone().scroll((offset, 0))),
+            );
+        }
+        entry.1.clone()
     }
 
     pub(crate) fn finish_frame(&mut self) {

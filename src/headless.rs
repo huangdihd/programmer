@@ -384,6 +384,17 @@ async fn execute(
     let mut result = run_with_timeout(operation, timeout, &cancel).await;
     if let Some(agent) = &agent {
         pending_output = agent.pending.lock().unwrap().clone();
+        let outcome = match &result {
+            Ok(outcome) => *outcome,
+            Err(error) => HeadlessOutcome::from_error(error),
+        };
+        if let Some(note) = interrupted_run_note(outcome) {
+            agent
+                .conversation
+                .lock()
+                .unwrap()
+                .add_meta("▸ System", note);
+        }
         if let Err(error) = agent.save_session() {
             eprintln!("cannot save session: {error}");
             result = Err(error);
@@ -472,6 +483,18 @@ pub(crate) async fn diagnostics(args: DiagnosticsArgs) -> color_eyre::Result<Hea
     } else {
         HeadlessOutcome::CheckFailed
     })
+}
+
+fn interrupted_run_note(outcome: HeadlessOutcome) -> Option<&'static str> {
+    match outcome {
+        HeadlessOutcome::Timeout => Some(
+            "[Runtime note, not written by the user] The previous headless run did not finish normally: its runtime timeout was reached. Tool calls may have partially executed; verify files and external effects before retrying.",
+        ),
+        HeadlessOutcome::Interrupted => Some(
+            "[Runtime note, not written by the user] The previous headless run did not finish normally: it was interrupted. Tool calls may have partially executed; verify files and external effects before retrying.",
+        ),
+        _ => None,
+    }
 }
 
 fn mode_label(mode: WorkMode) -> String {
@@ -577,6 +600,15 @@ impl HeadlessAgent {
             let mut conv = conversation.lock().unwrap();
             conv.restore_items(crate::session::SessionManager::into_items(saved.clone()));
             conv.last_request_input_tokens = saved.last_request_input_tokens;
+            // A suspended approval still owns its unresolved call and will resume it.
+            if saved.headless_pending.is_none() {
+                crate::tool_outcome::restore_unfinished_calls(&mut conv);
+            }
+            if let Some(note) =
+                crate::tool_outcome::restored_workers_note(&saved.tasks, &saved.agents)
+            {
+                conv.add_meta("▸ System", note);
+            }
         }
         let diagnostics_state = Arc::new(Mutex::new(DiagnosticsState::default()));
         let tasks = crate::tasks::TaskManager::default();
@@ -680,6 +712,7 @@ impl HeadlessAgent {
             max_steps: args.max_steps,
         }
         .build();
+        runner.team_inbox = Some((agents.clone(), None));
         for pattern in runner.set_tool_filter(tool_filter) {
             eprintln!("warning: tool pattern '{pattern}' matches no available tools");
         }
@@ -776,6 +809,7 @@ impl HeadlessAgent {
                 self.mode.label()
             ),
         };
+        self.agents.parent_started();
         let result = if let Some((checkpoint, answer)) = resume {
             self.runner
                 .run_turn_from(
@@ -791,6 +825,8 @@ impl HeadlessAgent {
                 .run_turn(&self.conversation, &self.cancel, &surface)
                 .await
         };
+        // Headless has no idle event loop to answer children after this turn.
+        self.agents.parent_finished();
         if let Err(crate::runner::RunnerError::InputRequired { checkpoint }) = &result {
             *self.pending.lock().unwrap() = Some(pending::Pending::tool(
                 (**checkpoint).clone(),
@@ -825,7 +861,10 @@ impl HeadlessAgent {
         session.snapshot.headless_pending =
             pending.as_ref().map(serde_json::to_value).transpose()?;
         if pending.is_none() {
-            crate::runner::ensure_tool_output_pairing(&self.conversation);
+            crate::runner::ensure_tool_output_pairing(
+                &self.conversation,
+                &crate::tool_outcome::CallInterruption::ApplicationClosed,
+            );
         }
         let conversation = self.conversation.lock().unwrap();
         let items: Vec<_> = conversation.items().cloned().collect();
@@ -1009,12 +1048,16 @@ impl AgentSurface for CliSurface {
     async fn review(
         &self,
         call: &FunctionToolCall,
-        reason: &str,
+        _reason: &str,
         _position: (usize, usize),
     ) -> ReviewDecision {
         ReviewDecision::Deny {
-            output: crate::runner::classify::classifier_denied_output(call, reason),
+            output: crate::runner::classify::approval_unavailable_output(call, "headless"),
         }
+    }
+
+    fn approval_unavailable_context(&self) -> &'static str {
+        "headless"
     }
 
     fn plan_prompt(&self) -> Option<&str> {
@@ -1498,6 +1541,107 @@ fn normalize_answer(pending: &crate::runner::Pending, answer: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn ended_headless_turn_releases_live_child_question() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut configuration = crate::config::programmer_config::ProgrammerConfig::default();
+        configuration.providers.clear();
+        configuration.providers.insert(
+            "test".into(),
+            crate::config::programmer_config::ProviderConfig {
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                api_key: "unused".into(),
+                models: Some(vec!["test".into()]),
+                default_model: Some("test".into()),
+            },
+        );
+        configuration.default_provider = "test".into();
+        configuration.memory.enabled = false;
+        configuration.mcp_servers.clear();
+        let cancel = crate::cancel::CancellationToken::new();
+        let agent = super::HeadlessAgent::build(
+            &agent_args(&["--model", "test/test"]),
+            configuration,
+            cancel.clone(),
+            std::sync::Arc::new(std::sync::Mutex::new(super::Progress::default())),
+            super::AgentOutputFormat::Json,
+            None,
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+            false,
+        )
+        .await
+        .unwrap();
+        let questions = crate::tools::ask_user::QuestionHandler::default();
+        let context = crate::tools::provider::ToolCtx {
+            questions: &questions,
+            cancel: &cancel,
+            operation_id: crate::cancel::OperationId::UNTAGGED,
+        };
+        let call = serde_json::from_value(serde_json::json!({
+            "type": "function_call", "name": "agent", "call_id": "spawn-child",
+            "arguments": r#"{"action":"spawn","prompt":"wait for instructions"}"#
+        }))
+        .unwrap();
+        agent.runner.tools.call(&call, &context).await.unwrap();
+        let child = agent.agents.snapshot_all().pop().unwrap();
+        let question = agent.agents.ask_parent(child.id, "which file?".into());
+        tokio::pin!(question);
+        assert!(futures::poll!(&mut question).is_pending());
+        // Cancellation gives a deterministic main-turn exit without provider I/O.
+        cancel.cancel();
+        assert!(
+            agent
+                .run_turn(
+                    "stop".into(),
+                    super::InputRole::User,
+                    super::AgentOutputFormat::Json
+                )
+                .await
+                .is_err()
+        );
+        let answer = futures::poll!(&mut question);
+        let std::task::Poll::Ready(Err(error)) = answer else {
+            panic!("ended parent must release the child question: {answer:?}");
+        };
+        assert!(error.contains("parent turn ended"));
+        assert!(
+            agent
+                .agents
+                .snapshot(child.id)
+                .unwrap()
+                .pending_question
+                .is_none()
+        );
+        agent.agents.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn abnormal_run_notes_persist_the_known_reason_only() {
+        for (outcome, expected) in [
+            (super::HeadlessOutcome::Timeout, "timeout was reached"),
+            (super::HeadlessOutcome::Interrupted, "it was interrupted"),
+        ] {
+            let mut conversation = crate::conversation::Conversation::new();
+            conversation.add_meta("▸ System", super::interrupted_run_note(outcome).unwrap());
+            let restored = crate::tool_outcome::tests::persisted(&conversation);
+            let request =
+                serde_json::to_string(&restored.to_input_param("test/model", None, None, None))
+                    .unwrap();
+            assert!(request.contains(expected));
+            assert!(request.contains("may have partially executed"));
+            let note = super::interrupted_run_note(outcome).unwrap();
+            assert!(!note.contains("Esc"));
+            assert!(!note.contains("user cancelled"));
+        }
+        for outcome in [
+            super::HeadlessOutcome::Completed,
+            super::HeadlessOutcome::Error,
+            super::HeadlessOutcome::NeedsInput,
+        ] {
+            assert!(super::interrupted_run_note(outcome).is_none());
+        }
+    }
+
     #[test]
     fn pending_answers_are_validated_without_mutation() {
         let mut p =

@@ -38,6 +38,34 @@ const HANDSHAKE_TIMEOUT_SECS: u64 = 30;
 /// Timeout for MCP tool calls.
 const TOOL_CALL_TIMEOUT_SECS: u64 = 120;
 
+/// Dropping a transport future ends the local wait, not necessarily remote work.
+/// Only `tools/call` can have side effects worth warning about; handshake and
+/// listing timeouts just mean the server did not answer.
+fn call_timeout_message(method: &str, timeout_secs: u64) -> String {
+    if method != "tools/call" {
+        return format!("MCP call to '{method}' timed out after {timeout_secs}s.");
+    }
+    format!(
+        "MCP call to '{method}' timed out after {timeout_secs}s. Only the local wait stopped; remote execution may still be running or may have completed. Remote cancellation was not confirmed. Verify the remote state before retrying."
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn only_tool_call_timeouts_warn_about_remote_execution() {
+    assert_eq!(
+        call_timeout_message("initialize", 30),
+        "MCP call to 'initialize' timed out after 30s."
+    );
+    assert!(
+        call_timeout_message("tools/call", 120).contains("remote execution may still be running")
+    );
+}
+
+fn server_cancelled_message() -> String {
+    "MCP call cancelled by server, not by the user or turn cancellation. The server ended this request; any partial execution or side effects are unknown. Verify the remote state before retrying.".into()
+}
+
 /// A server connection over either transport. Delegates the small surface
 /// the manager needs; the JSON-RPC semantics are identical on both sides.
 #[allow(clippy::large_enum_variant)]
@@ -47,6 +75,25 @@ enum McpConn {
 }
 
 impl McpConn {
+    async fn call_tool_with_timeout(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+        timeout_secs: u64,
+    ) -> Result<serde_json::Value, String> {
+        let params = Some(serde_json::json!({"name": tool, "arguments": arguments}));
+        let call = async {
+            match self {
+                Self::Stdio(client) => client.call("tools/call", params).await,
+                Self::Http(client) => client.call("tools/call", params).await,
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(timeout_secs), call)
+            .await
+            .map_err(|_| format!("MCP tool {server}/{tool} did not respond within {timeout_secs}s. The server may still be executing it; its effects are unknown. Verify before retrying a non-idempotent call."))?
+    }
+
     async fn call_with_timeout(
         &self,
         method: &str,
@@ -58,9 +105,7 @@ impl McpConn {
             McpConn::Http(c) => {
                 tokio::time::timeout(Duration::from_secs(timeout_secs), c.call(method, params))
                     .await
-                    .map_err(|_| {
-                        format!("MCP call to '{method}' timed out after {timeout_secs}s")
-                    })?
+                    .map_err(|_| call_timeout_message(method, timeout_secs))?
             }
         }
     }
@@ -442,14 +487,7 @@ impl McpManager {
 
         let raw = s
             .client
-            .call_with_timeout(
-                "tools/call",
-                Some(serde_json::json!({
-                    "name": tool_name,
-                    "arguments": arguments,
-                })),
-                TOOL_CALL_TIMEOUT_SECS,
-            )
+            .call_tool_with_timeout(server_name, tool_name, arguments, TOOL_CALL_TIMEOUT_SECS)
             .await?;
 
         s.refresh_if_stale().await;

@@ -311,14 +311,24 @@ impl ToolProvider for PeerSessionProvider {
         if call.name != NAME {
             return Err("Unknown peer tool".into());
         }
-        let args = serde_json::from_str(&call.arguments)
+        let args: Args = serde_json::from_str(&call.arguments)
             .map_err(|e| format!("Invalid peer_session arguments: {e}"))?;
+        let interruption = peer_interruption(&args.action);
         tokio::select! {
             biased;
-            _ = ctx.cancel.wait() => Err("Peer inquiry cancelled; any already queued delivery remains pending".into()),
+            _ = ctx.cancel.wait() => Err(interruption),
             result = self.run(args) => result.map(FunctionCallOutput::Text),
         }
     }
+}
+
+fn peer_interruption(action: &str) -> String {
+    if action == "delegate" {
+        return "Interrupted: the user interrupted peer_session delegate. The delegation may or may not already be queued at the target session. Use peer_session list or ask to verify before deciding whether to delegate again.".into();
+    }
+    format!(
+        "Interrupted: the user interrupted peer_session {action}. Any already queued delivery remains pending; this interruption does not undo it."
+    )
 }
 
 fn required_message(message: Option<String>) -> Result<String, String> {

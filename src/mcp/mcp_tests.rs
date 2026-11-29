@@ -502,3 +502,53 @@ async fn full_integration_stdio_and_http_with_roots() {
         "response should mention roots: {joined}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tool_timeout_identifies_server_and_tool_with_uncertain_effects() {
+    let client = McpClient::spawn(
+        "sh",
+        &[
+            "-c".into(),
+            "IFS= read -r request; IFS= read -r next".into(),
+        ],
+        &HashMap::new(),
+        ".",
+    )
+    .unwrap();
+    let connection = McpConn::Stdio(client);
+    let error = connection
+        .call_tool_with_timeout("files", "write", serde_json::json!({}), 0)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "MCP tool files/write did not respond within 0s. The server may still be executing it; its effects are unknown. Verify before retrying a non-idempotent call."
+    );
+}
+
+#[test]
+fn server_cancellation_is_not_user_or_turn_cancellation() {
+    let error = server_cancelled_message();
+    assert!(error.contains("cancelled by server"));
+    assert!(error.contains("not by the user or turn cancellation"));
+}
+
+#[tokio::test]
+async fn http_tool_timeout_identifies_server_and_tool() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = McpHttpClient::new(
+        &format!("http://{}/mcp", listener.local_addr().unwrap()),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let connection = McpConn::Http(client);
+    let error = connection
+        .call_tool_with_timeout("remote", "mutate", serde_json::json!({}), 0)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "MCP tool remote/mutate did not respond within 0s. The server may still be executing it; its effects are unknown. Verify before retrying a non-idempotent call."
+    );
+}

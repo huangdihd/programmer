@@ -1178,6 +1178,45 @@ and `--coauthor IDENTITY --no-coauthor` are usage errors (exit `2`). Tool
 filters support wildcard patterns, including MCP names such as
 `mcp__filesystem__*`, and are inherited by sub-agents.
 
+### Sub-agent workspace and scope
+
+`agent spawn` accepts optional `workspace`, `tools` (exact names or trailing-`*`
+patterns), and `filesystem: {read: [...], write: [...]}`. Relative workspace paths
+are resolved against the parent workspace; filesystem paths are relative to the
+child workspace. The workspace must already exist and be readable by the parent.
+Omitted filesystem operations inherit the parent; empty arrays permit nothing.
+Writes imply child read access but cannot override the parent's read policy.
+Every local file check intersects the live parent policy with the child scope.
+`team` remains available; `agent` and `peer_session` do not.
+
+A child `request_permission` waits for its parent, not a user approval dialog.
+The parent must first obtain any missing permission itself, then use
+`agent configure id=…` with `tools` and/or `filesystem`, then `agent reply`.
+Reply text alone grants nothing. Configure changes filesystem checks immediately
+and tools at the next step boundary. Scope widening is allowed while child tasks
+run; tightening is rejected with the running task IDs until they are killed.
+Existing processes retain their launch-time sandbox, including after the parent's
+own policy tightens; newly started processes use the updated scope. Children have private task tables, and their processes are stopped at
+turn completion. `continue` retains omitted settings and can replace model,
+thinking, workspace, tools, and filesystem; restored agents remain display-only.
+List/result and persisted records contain the latest settings. Project memory
+continues to belong to the parent project. A workspace change takes effect for
+tools immediately. The conversation's system `Working directory` remains fixed
+until its next successful compaction; a runtime note states the new workspace
+and overrides that stale line for relative-path resolution.
+
+With sandbox off, narrower filesystem scopes remove `command` and `task` unless
+those exact names were explicitly requested. Explicitly retaining them produces
+a warning: shell filesystem access is reviewed by the classifier but is **not
+OS-enforced**. Sandboxed child processes support directory scopes (including
+`directory/**`); other globs and exact-file scopes fail closed when the backend
+cannot represent them safely. Recursive scope validation is conservative in the
+presence of parent deny rules. Existing OS processes cannot have their policy
+retroactively replaced. Narrower child scopes omit MCP tools by default; explicit
+names or wildcard patterns in `tools` retain matching MCP tools with a warning
+in spawn/continue/configure results. MCP services are not constrained by these
+filesystem scopes. Project memory remains a separate capability boundary.
+
 For `run`, repeatable `--append-prompt TEXT` and `--append-prompt-file PATH`
 add instructions: all text values come first in their supplied order, followed
 by all UTF-8 file contents in their supplied order, regardless of flag interleaving.

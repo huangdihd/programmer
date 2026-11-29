@@ -39,11 +39,20 @@ pub(crate) struct SessionMemory {
     pub(crate) state: String,
     pub(crate) in_flight: String,
     pub(crate) next: String,
+    /// Decisions the user explicitly approved or implicitly accepted.
+    #[serde(default)]
+    pub(crate) agreed_decisions: String,
+    /// The agent's own judgment calls, marked as unconfirmed by the user.
+    #[serde(default)]
+    pub(crate) unconfirmed_assumptions: String,
+    /// Concepts, names and files the agent created but never introduced.
+    #[serde(default)]
+    pub(crate) private_artifacts: String,
 }
 
 impl SessionMemory {
     pub(crate) fn from_summary(summary: &str) -> Option<Self> {
-        let mut sections = [String::new(), String::new(), String::new(), String::new()];
+        let mut sections: [String; 7] = Default::default();
         let mut current = None;
         for line in summary.lines() {
             let heading = line
@@ -63,6 +72,9 @@ impl SessionMemory {
                 "STATE" => Some(1),
                 "IN FLIGHT" | "IN_FLIGHT" => Some(2),
                 "NEXT" => Some(3),
+                "AGREED DECISIONS" | "AGREED_DECISIONS" => Some(4),
+                "UNCONFIRMED ASSUMPTIONS" | "UNCONFIRMED_ASSUMPTIONS" => Some(5),
+                "PRIVATE ARTIFACTS" | "PRIVATE_ARTIFACTS" => Some(6),
                 _ => None,
             };
             if let Some(index) = section {
@@ -85,6 +97,9 @@ impl SessionMemory {
             state: sections[1].trim().to_string(),
             in_flight: sections[2].trim().to_string(),
             next: sections[3].trim().to_string(),
+            agreed_decisions: sections[4].trim().to_string(),
+            unconfirmed_assumptions: sections[5].trim().to_string(),
+            private_artifacts: sections[6].trim().to_string(),
         })
     }
 }
@@ -833,6 +848,39 @@ mod tests {
         assert_eq!(memory.state, "Store exists");
         assert_eq!(memory.in_flight, "Testing");
         assert_eq!(memory.next, "Run tests");
+        assert_eq!(memory.agreed_decisions, "");
+    }
+
+    #[test]
+    fn session_memory_parses_decision_provenance_sections() {
+        let memory = SessionMemory::from_summary(
+            "## INTENT\nShip it\n## NEXT\nNone.\n\
+             ## AGREED DECISIONS\n- Use LRU (explicit)\n\
+             ## UNCONFIRMED ASSUMPTIONS\n- [UNCONFIRMED BY USER] Kept 64 MiB\n\
+             ## PRIVATE ARTIFACTS\n- [NOT YET INTRODUCED TO USER] InlineEncoding",
+        )
+        .unwrap();
+
+        assert_eq!(memory.intent, "Ship it");
+        assert_eq!(memory.agreed_decisions, "- Use LRU (explicit)");
+        assert_eq!(
+            memory.unconfirmed_assumptions,
+            "- [UNCONFIRMED BY USER] Kept 64 MiB"
+        );
+        assert_eq!(
+            memory.private_artifacts,
+            "- [NOT YET INTRODUCED TO USER] InlineEncoding"
+        );
+    }
+
+    #[test]
+    fn session_memory_saved_before_provenance_sections_still_loads() {
+        let memory: SessionMemory = serde_json::from_str(
+            r#"{"schema_version":1,"intent":"a","state":"b","in_flight":"c","next":"d"}"#,
+        )
+        .unwrap();
+        assert_eq!(memory.next, "d");
+        assert!(memory.private_artifacts.is_empty());
     }
 
     #[test]

@@ -247,8 +247,12 @@ pub(crate) struct PersistedFileSnapshot {
     pub(crate) hash: [u8; 32],
 }
 
+pub(super) type SandboxBoundary = (SandboxConfig, Vec<PathBuf>, Vec<PathBuf>);
+
 pub(crate) struct SecurityManager {
     workspace: PathBuf,
+    parent: Option<Arc<super::SecurityHandle>>,
+    filesystem: RwLock<Option<super::scope::CompiledScope>>,
     config: SecurityConfig,
     rules: Vec<CompiledRule>,
     session_grants: RwLock<HashSet<SessionGrant>>,
@@ -258,6 +262,291 @@ pub(crate) struct SecurityManager {
 }
 
 impl SecurityManager {
+    pub(crate) fn child_view(
+        parent: Arc<super::SecurityHandle>,
+        workspace: PathBuf,
+        filesystem: super::FilesystemScope,
+    ) -> Result<Self, String> {
+        let mut failures = Vec::new();
+        let resolved = match workspace.canonicalize() {
+            Ok(path) if path.is_dir() => path,
+            Ok(path) => {
+                failures.push(format!(
+                    "workspace '{}': must be a directory",
+                    workspace.display()
+                ));
+                path
+            }
+            Err(error) => {
+                failures.push(format!("workspace '{}': {error}", workspace.display()));
+                normalize_allow_missing(&workspace).unwrap_or(workspace)
+            }
+        };
+        // A validation-only manager permits collecting scope failures even if
+        // the requested working directory is absent or not a directory.
+        let configuration = SecurityConfig {
+            protect_file_changes: false,
+            ..SecurityConfig::default()
+        };
+        let mut validation = Self::new(configuration, parent.snapshot().workspace_path())?;
+        validation.workspace = resolved.clone();
+        if let Err(error) = parent
+            .snapshot()
+            .authorize_path(AccessKind::Read, &resolved)
+        {
+            failures.push(format!("workspace '{}': {error}", resolved.display()));
+        }
+        if let Err(error) = validation.update_scope_from(&parent.snapshot(), filesystem.clone()) {
+            failures.push(error);
+        }
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        let mut security = Self::new(SecurityConfig::default(), resolved)?;
+        security.update_scope_from(&parent.snapshot(), filesystem)?;
+        security.parent = Some(parent);
+        Ok(security)
+    }
+
+    pub(crate) fn is_child_view(&self) -> bool {
+        self.parent.is_some()
+    }
+
+    fn update_scope_from(
+        &self,
+        parent: &Self,
+        filesystem: super::FilesystemScope,
+    ) -> Result<(), String> {
+        let compiled = super::scope::CompiledScope::compile(filesystem, self, parent).map_err(|error| format!("{error}; ask the parent to call request_permission or narrow the filesystem scope"))?;
+        *self
+            .filesystem
+            .write()
+            .map_err(|_| "filesystem scope lock poisoned")? = Some(compiled);
+        Ok(())
+    }
+
+    pub(crate) fn update_filesystem_scope(
+        &self,
+        filesystem: super::FilesystemScope,
+    ) -> Result<(), String> {
+        let parent = self
+            .parent
+            .as_ref()
+            .ok_or("only child security has a filesystem scope")?;
+        self.update_scope_from(&parent.snapshot(), filesystem)
+    }
+
+    pub(crate) fn scope_change_only_broadens(
+        &self,
+        filesystem: super::FilesystemScope,
+    ) -> Result<bool, String> {
+        let parent = self
+            .parent
+            .as_ref()
+            .ok_or("only child security has a filesystem scope")?;
+        let compiled = super::scope::CompiledScope::compile(filesystem, self, &parent.snapshot())?;
+        Ok(self
+            .filesystem
+            .read()
+            .map_err(|_| "filesystem scope lock poisoned")?
+            .as_ref()
+            .is_some_and(|previous| compiled.is_provable_superset_of(previous)))
+    }
+
+    pub(crate) fn filesystem_scope(&self) -> Option<super::FilesystemScope> {
+        self.filesystem
+            .read()
+            .expect("filesystem scope lock poisoned")
+            .as_ref()
+            .map(|scope| scope.description.clone())
+    }
+
+    pub(crate) fn filesystem_scope_description(&self) -> String {
+        self.filesystem_scope().map_or_else(
+            || "parent filesystem policy".to_string(),
+            |scope| serde_json::to_string(&scope).expect("filesystem scope is serializable"),
+        )
+    }
+
+    /// Conservative proof over the entire subtree, never a single glob sample.
+    pub(super) fn authorize_subtree(
+        &self,
+        operation: AccessKind,
+        path: &Path,
+    ) -> Result<(), String> {
+        self.authorize_path(operation, path)?;
+        if let Some(parent) = &self.parent {
+            parent.snapshot().authorize_subtree(operation, path)?;
+            return if self
+                .filesystem
+                .read()
+                .map_err(|_| "filesystem scope lock poisoned")?
+                .as_ref()
+                .is_some_and(|scope| scope.covers(operation, path))
+            {
+                Ok(())
+            } else {
+                Err("cannot prove parent scope covers the entire requested subtree".to_string())
+            };
+        }
+        if !self.config.enabled {
+            return Ok(());
+        }
+        if self
+            .session_grants
+            .read()
+            .map_err(|_| "session permission store unavailable")?
+            .iter()
+            .any(|grant| {
+                grant.operation == operation && grant.recursive && path.starts_with(&grant.path)
+            })
+        {
+            return Ok(());
+        }
+        if self
+            .rules
+            .iter()
+            .any(|rule| rule.operation == operation && rule.effect == PermissionEffect::Deny)
+        {
+            return Err("cannot prove subtree coverage in the presence of parent deny rules; use exact paths or ask the parent for a recursive grant".to_string());
+        }
+        if path.starts_with(&self.workspace)
+            || operation == AccessKind::Read && self.config.allow_read_outside_workspace
+        {
+            return Ok(());
+        }
+        Err("cannot prove parent policy covers the entire requested subtree".to_string())
+    }
+
+    pub(super) fn child_sandbox_boundary(&self) -> Result<Option<SandboxBoundary>, String> {
+        let Some(parent) = &self.parent else {
+            return Ok(None);
+        };
+        let parent = parent.snapshot();
+        if parent.sandbox_mode() == SandboxMode::Off {
+            return Ok(Some((
+                parent.security_config().sandbox,
+                Vec::new(),
+                Vec::new(),
+            )));
+        }
+        let (mut config, parent_read, parent_write) =
+            if let Some(boundary) = parent.child_sandbox_boundary()? {
+                boundary
+            } else {
+                let config = parent.sandbox_config().clone();
+                let mut read = vec![parent.workspace.clone()];
+                let mut write = read.clone();
+                if !config.enabled {
+                    if !parent.config.enabled || parent.config.allow_read_outside_workspace {
+                        read = vec![PathBuf::from("/")];
+                    }
+                    if !parent.config.enabled {
+                        write = vec![PathBuf::from("/")];
+                    }
+                    read.extend(parent.session_granted_paths(AccessKind::Read));
+                    write.extend(parent.session_read_write_paths());
+                } else {
+                    for path in &config.readable_paths {
+                        read.push(parent.resolve_path(path)?);
+                    }
+                    for path in &config.writable_paths {
+                        let path = parent.resolve_path(path)?;
+                        read.push(path.clone());
+                        write.push(path);
+                    }
+                    read.extend(parent.session_granted_paths(AccessKind::Read));
+                    let granted = parent.session_read_write_paths();
+                    read.extend(granted.clone());
+                    write.extend(granted);
+                    if config.allow_temp_write {
+                        read.push(
+                            std::env::temp_dir()
+                                .canonicalize()
+                                .map_err(|error| error.to_string())?,
+                        );
+                        write.push(
+                            std::env::temp_dir()
+                                .canonicalize()
+                                .map_err(|error| error.to_string())?,
+                        );
+                    }
+                }
+                (config, read, write)
+            };
+        let scope = self
+            .filesystem
+            .read()
+            .map_err(|_| "filesystem scope lock poisoned")?;
+        let scope = scope.as_ref().ok_or("missing child scope")?;
+        let intersect = |operation, parent_roots: Vec<PathBuf>| -> Result<Vec<PathBuf>, String> {
+            let local = scope.sandbox_roots(operation)?;
+            let mut roots = match local {
+                None => parent_roots,
+                Some(local) => local
+                    .iter()
+                    .flat_map(|local| {
+                        parent_roots.iter().filter_map(move |parent| {
+                            if local.starts_with(parent) {
+                                Some(local.clone())
+                            } else if parent.starts_with(local) {
+                                Some(parent.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .collect(),
+            };
+            roots.sort();
+            roots.dedup();
+            for root in &roots {
+                parent.authorize_subtree(operation, root)?;
+            }
+            Ok(roots)
+        };
+        let read = intersect(AccessKind::Read, parent_read)?;
+        let write = intersect(AccessKind::Write, parent_write)?;
+        let write = write
+            .iter()
+            .flat_map(|write| {
+                read.iter().filter_map(move |read| {
+                    if write.starts_with(read) {
+                        Some(write.clone())
+                    } else if read.starts_with(write) {
+                        Some(read.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        config.enabled = true;
+        config.fail_closed = true;
+        // Backend system access is an implicit collection of subtrees, not a
+        // list we can prove against arbitrary policy globs. Never let it bypass
+        // a parent's explicit deny, even when grants cover the visible roots.
+        let parent_policy = parent.security_config();
+        let denies = |operation| {
+            parent_policy.enabled
+                && parent_policy.rules.iter().any(|rule| {
+                    rule.operation == operation && rule.effect == PermissionEffect::Deny
+                })
+        };
+        config.allow_system_read &= scope.description.read.is_none() && !denies(AccessKind::Read);
+        config.allow_temp_write &= scope.description.read.is_none()
+            && scope.description.write.is_none()
+            && !denies(AccessKind::Read)
+            && !denies(AccessKind::Write);
+        // Deny paths remain effective even when they contain the child workspace.
+        config.denied_read_paths = config
+            .denied_read_paths
+            .iter()
+            .map(|path| parent.resolve_path(path))
+            .collect::<Result<_, _>>()?;
+        Ok(Some((config, read, write)))
+    }
+
     pub(crate) fn new(config: SecurityConfig, workspace: PathBuf) -> Result<Self, String> {
         let workspace = normalize_existing(&workspace)?;
         let rules = config
@@ -300,6 +589,8 @@ impl SecurityManager {
         };
         Ok(Self {
             workspace,
+            parent: None,
+            filesystem: RwLock::new(None),
             config,
             rules,
             session_grants: RwLock::new(HashSet::new()),
@@ -352,6 +643,26 @@ impl SecurityManager {
         path: impl AsRef<Path>,
     ) -> Result<PathBuf, String> {
         let path = self.resolve_path(path)?;
+        if let Some(parent) = &self.parent {
+            parent
+                .snapshot()
+                .authorize_path(operation, &path)
+                .map_err(|error| format!("{error}; ask the parent to call request_permission"))?;
+            if !self
+                .filesystem
+                .read()
+                .map_err(|_| "filesystem scope lock poisoned")?
+                .as_ref()
+                .is_some_and(|scope| scope.allows(operation, &path))
+            {
+                return Err(format!(
+                    "child filesystem scope denied {} access to {}; ask the parent to update the scope or call request_permission",
+                    operation.label(),
+                    path.display()
+                ));
+            }
+            return Ok(path);
+        }
         if !self.config.enabled {
             return Ok(path);
         }
@@ -446,6 +757,12 @@ impl SecurityManager {
         path: PathBuf,
         recursive: bool,
     ) -> Result<PathBuf, String> {
+        if self.is_child_view() {
+            return Err(
+                "child security cannot grant access; ask the parent to call request_permission"
+                    .to_string(),
+            );
+        }
         if recursive && !path.is_dir() {
             return Err(format!(
                 "recursive filesystem grants require an existing directory: {}",
@@ -470,6 +787,12 @@ impl SecurityManager {
     }
 
     pub(crate) fn inherit_session_grants(&self, previous: &Self) -> Result<(), String> {
+        if self.is_child_view() || previous.is_child_view() {
+            return Err(
+                "child security cannot inherit grants; ask the parent to call request_permission"
+                    .to_string(),
+            );
+        }
         let previous = previous
             .session_grants
             .read()
@@ -654,10 +977,16 @@ impl SecurityManager {
     }
 
     pub(crate) fn sandbox_mode(&self) -> SandboxMode {
+        if let Some(parent) = &self.parent {
+            return parent.snapshot().sandbox_mode();
+        }
         SandboxMode::from_config(&self.config.sandbox)
     }
 
     pub(crate) fn security_config(&self) -> SecurityConfig {
+        if let Some(parent) = &self.parent {
+            return parent.snapshot().security_config();
+        }
         self.config.clone()
     }
 
@@ -670,6 +999,13 @@ impl SecurityManager {
     }
 
     pub(crate) fn status_text(&self) -> String {
+        if let Some(parent) = &self.parent {
+            return format!(
+                "Child dynamic filesystem intersection: {}\nParent: {}\nPermission changes must be requested from the parent via request_permission.",
+                self.filesystem_scope_description(),
+                parent.status_text()
+            );
+        }
         let report = skarn_sandbox::backend_report();
         let sandbox = &self.config.sandbox;
         format!(
