@@ -1,3 +1,54 @@
+### programmer v0.2.29
+
+- Give sub-agents their own workspace, tool allow-list and filesystem scope.
+  `agent spawn` and `agent continue` accept `workspace`, `tools` and
+  `filesystem: {read, write}`. A child's access is always the parent's current
+  access intersected with the child's scope, recomputed on every check, so a
+  parent that tightens its policy tightens every child at once. A child's
+  `request_permission` goes to the parent instead of the user; the parent
+  widens the child with `agent configure`, and asks the user first when it
+  lacks the access itself. grep, blob, diagnostics and the process sandbox all
+  enforce the child's scope.
+- Let sub-agents work as a team. Children get a `team` tool to list peers,
+  message each other and `ask_parent`, which blocks until the parent replies.
+  The parent's `agent` tool gains `models` (searchable), `continue` (resume a
+  finished child with its full context and, optionally, a different model,
+  thinking level, workspace, tools or scope), `reply`, `send` and `configure`.
+  The sidebar shows children that are waiting for their parent.
+- Keep the KV cache warm when a child's workspace changes: the system prompt's
+  working directory stays fixed until the next compaction, and the new
+  workspace is announced in a runtime note instead.
+- Tell the model who caused each tool outcome. Cancellations, denials and
+  timeouts say whether the user, policy or runtime was responsible, whether
+  work is still running, and what to do next; cancelling now kills the running
+  command. Rewinds, restored workers, peer delegation status and headless
+  timeouts or interrupts arrive as runtime notes that are never attributed to
+  the user.
+- Harden MCP calls: `isError` results are reported as failures, tool-call
+  timeouts warn that the remote side may already have acted, and arguments
+  that are not valid JSON are never sent.
+- Record decision provenance in compaction summaries and reports, and keep
+  command output and file contents out of the safety classifier's context.
+- Preserve CRLF line endings when editing CRLF files.
+- Fix stale content in scrolled copies of rebuilt live paragraphs, evict inline
+  image encodings and decoded pixels by least-recent use with real size
+  accounting, and paste copied image files from Finder instead of their icons.
+- Fix filesystem scopes given as canonical Windows paths: the `\\?\` prefix
+  was read as a glob wildcard and the scope root fell back to the child's
+  workspace.
+
+Upgrade note: when the process sandbox is off, a narrowed child loses
+`command`, `task` and MCP tools unless `tools` lists them explicitly; kept
+tools are not confined by the filesystem scope and rely on the safety
+classifier. Processes that are already running keep the access they started
+with after a scope is tightened, so narrowing a child with running tasks is
+refused until those tasks are killed. The native sandbox can express only
+directory and `dir/**` scopes; other globs make commands fail closed.
+
+**Full changelog:** https://github.com/huangdihd/programmer/compare/v0.2.28...v0.2.29
+
+---
+
 ### programmer v0.2.28
 
 - Redesign the terminal UI around a compact dark/light semantic palette, with
