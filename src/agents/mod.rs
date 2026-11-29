@@ -2902,7 +2902,12 @@ mod tests {
                 items.find("is outdated until").unwrap()
                     < items.find("continued unique task").unwrap()
             );
-            assert!(items.contains(&format!("effective workspace is now {}", next.display())));
+            // `items` is Debug-formatted, which escapes Windows backslashes.
+            let expected = format!(
+                "{:?}",
+                format!("effective workspace is now {}", next.display())
+            );
+            assert!(items.contains(expected.trim_matches('"')));
             assert!(items.contains("All relative tool paths resolve against this new workspace"));
             conversation.apply_compaction("summary".into());
             assert_eq!(
