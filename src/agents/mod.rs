@@ -2270,6 +2270,15 @@ mod tests {
 
     struct DefaultChildWorkspace(std::path::PathBuf);
 
+    /// `cmd` has no `pwd`; Git's `pwd` prints MSYS paths such as `/c/Users`.
+    const PRINT_CWD: &str = if cfg!(windows) { "cd" } else { "pwd -P" };
+
+    /// How a shell prints a canonical path: without Windows' `\\?\` prefix.
+    fn printed_path(path: &std::path::Path) -> String {
+        let text = path.to_string_lossy();
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    }
+
     impl DefaultChildWorkspace {
         fn new() -> Self {
             let path = std::env::temp_dir()
@@ -2403,11 +2412,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(default, explicit);
-        let command = if cfg!(windows) { "cd" } else { "pwd -P" };
         default_child_call(
             &runner,
             "task",
-            serde_json::json!({"action": "create", "command": command}),
+            serde_json::json!({"action": "create", "command": PRINT_CWD}),
         )
         .await
         .unwrap();
@@ -2420,7 +2428,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(output.contains(current.to_str().unwrap()), "{output}");
+        assert!(output.contains(&printed_path(&current)), "{output}");
         runtime
             .tasks
             .shutdown(std::time::Duration::from_secs(5))
@@ -2866,7 +2874,7 @@ mod tests {
         default_child_call(
             &runner,
             "task",
-            serde_json::json!({"action":"create", "command":"pwd"}),
+            serde_json::json!({"action":"create", "command":PRINT_CWD}),
         )
         .await
         .unwrap();
@@ -2880,17 +2888,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            task_output.contains(&next.to_string_lossy().to_string()),
-            "{task_output}"
-        );
-        let output = default_child_call(&runner, "command", serde_json::json!({"command":"pwd"}))
-            .await
-            .unwrap();
-        assert!(
-            output.contains(&next.to_string_lossy().to_string()),
-            "{output}"
-        );
+        assert!(task_output.contains(&printed_path(&next)), "{task_output}");
+        let output =
+            default_child_call(&runner, "command", serde_json::json!({"command":PRINT_CWD}))
+                .await
+                .unwrap();
+        assert!(output.contains(&printed_path(&next)), "{output}");
         {
             let mut conversation = conversation.lock().unwrap();
             assert_eq!(system(&conversation), before);

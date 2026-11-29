@@ -25,6 +25,19 @@ struct ScopePath {
     recursive: bool,
 }
 
+/// Canonical Windows paths start with `\\?\`, whose `?` is not a wildcard.
+fn strip_verbatim_prefix(pattern: &str) -> String {
+    if cfg!(windows) {
+        if let Some(rest) = pattern.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = pattern.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    pattern.to_string()
+}
+
 impl CompiledScope {
     pub fn compile(
         scope: FilesystemScope,
@@ -40,23 +53,28 @@ impl CompiledScope {
                         if pattern.is_empty() {
                             return Err("filesystem scope paths must not be empty".to_string());
                         }
+                        let pattern = strip_verbatim_prefix(pattern);
+                        let pattern = pattern.as_str();
                         let wildcard = pattern.find(['*', '?', '[', '{']);
                         let (root, matcher, recursive) = if let Some(index) = wildcard {
                             let prefix = &pattern[..index];
                             let directory = prefix
-                                .rsplit_once('/')
-                                .map(
-                                    |(directory, _)| {
-                                        if directory.is_empty() { "/" } else { directory }
-                                    },
-                                )
+                                .rfind(std::path::is_separator)
+                                .map(|separator| {
+                                    // Keep the separator for a root such as `/` or `C:\`.
+                                    if separator == 0 || prefix[..separator].ends_with(':') {
+                                        &prefix[..=separator]
+                                    } else {
+                                        &prefix[..separator]
+                                    }
+                                })
                                 .unwrap_or(".");
                             let root = local.resolve_path(directory)?;
                             let suffix = &pattern[directory.len().min(pattern.len())..];
                             let expanded = if directory == "." && !pattern.starts_with("./") {
                                 root.join(pattern)
                             } else {
-                                root.join(suffix.trim_start_matches('/'))
+                                root.join(suffix.trim_start_matches(std::path::is_separator))
                             };
                             let matcher = GlobBuilder::new(&expanded.to_string_lossy())
                                 .literal_separator(true)
@@ -65,7 +83,10 @@ impl CompiledScope {
                                     format!("invalid filesystem scope glob '{pattern}': {error}")
                                 })?
                                 .compile_matcher();
-                            if pattern.ends_with("/**") && wildcard == Some(pattern.len() - 2) {
+                            if pattern.ends_with("**")
+                                && pattern[..pattern.len() - 2].ends_with(std::path::is_separator)
+                                && wildcard == Some(pattern.len() - 2)
+                            {
                                 (root, None, true)
                             } else {
                                 (root, Some(matcher), true)

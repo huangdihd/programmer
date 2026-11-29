@@ -121,6 +121,23 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// Unsecured runs consult the process-wide active security, which tests
+    /// running in parallel replace. Pin an explicit unsandboxed policy instead.
+    async fn run_isolated(
+        directory: &std::path::Path,
+        state: &Arc<Mutex<diagnostics::DiagnosticsState>>,
+        cancel: &crate::cancel::CancellationToken,
+    ) -> Result<String, String> {
+        let mut configuration = crate::security::SecurityConfig {
+            protect_file_changes: false,
+            ..crate::security::SecurityConfig::default()
+        };
+        configuration.sandbox.enabled = false;
+        let security =
+            crate::security::SecurityManager::new(configuration, directory.to_path_buf()).unwrap();
+        run_in_context(&security.workspace_path(), state, cancel, Some(&security)).await
+    }
+
     #[tokio::test]
     async fn secure_diagnostics_reads_only_callers_profile() {
         use crate::security::policy::{PermissionEffect, PermissionRule};
@@ -162,16 +179,16 @@ mod tests {
 
     #[tokio::test]
     async fn missing_failed_and_cancelled_diagnostics_never_report_clean() {
-        let directory = std::path::PathBuf::from(".programmer")
-            .join(format!("diagnostics-test-{}", uuid::Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("diagnostics-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(directory.join(".programmer")).unwrap();
         let state = Arc::new(Mutex::new(diagnostics::DiagnosticsState::default()));
         let cancel = crate::cancel::CancellationToken::new();
-        let missing = run_in(&directory, &state, &cancel).await.unwrap();
+        let missing = run_isolated(&directory, &state, &cancel).await.unwrap();
         assert!(missing.contains("No diagnostics profile"));
         assert!(state.lock().unwrap().baseline.is_none());
         std::fs::write(directory.join(diagnostics::PROFILE_PATH), "invalid toml").unwrap();
-        let failed = run_in(&directory, &state, &cancel).await.unwrap();
+        let failed = run_isolated(&directory, &state, &cancel).await.unwrap();
         assert!(failed.contains("checker failed"));
         assert!(!failed.contains("project is clean"));
         assert!(state.lock().unwrap().baseline.is_none());
@@ -184,7 +201,7 @@ mod tests {
         let (result, ()) = tokio::join!(
             tokio::time::timeout(
                 std::time::Duration::from_secs(1),
-                run_in(&directory, &state, &cancel)
+                run_isolated(&directory, &state, &cancel)
             ),
             async move {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -193,12 +210,13 @@ mod tests {
         );
         assert!(result.unwrap().unwrap_err().contains("cancelled"));
         assert!(state.lock().unwrap().baseline.is_none());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]
     async fn tool_clean_snapshot_replaces_sidebar_four_warnings_six_lints_once() {
-        let directory = std::path::PathBuf::from(".programmer")
-            .join(format!("diagnostics-test-{}", uuid::Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("diagnostics-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(directory.join(".programmer")).unwrap();
         std::fs::write(
             directory.join(diagnostics::PROFILE_PATH),
@@ -221,7 +239,7 @@ mod tests {
             .collect();
         let state = Arc::new(Mutex::new(crate::runner::DiagnosticsState::default()));
         state.lock().unwrap().baseline = Some(old);
-        let output = run_in(
+        let output = run_isolated(
             directory.as_path(),
             &state,
             &crate::cancel::CancellationToken::new(),
@@ -234,5 +252,6 @@ mod tests {
             "run\n"
         );
         assert_eq!(state.lock().unwrap().baseline, Some(Vec::new()));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
