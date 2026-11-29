@@ -836,6 +836,27 @@ impl App<'_> {
                 .map_or(self.config.default_provider.as_str(), |(provider, _)| {
                     provider
                 });
+            let sidebar = self.ui.sidebar.as_mut().unwrap();
+            sidebar
+                .session_title
+                .clone_from(&self.agent_loop.session.title);
+            sidebar
+                .model
+                .clone_from(&self.agent_loop.session.current_model);
+            if sidebar.page == crate::ui::components::sidebar::SidebarPage::Details {
+                let shared = &self.agent_loop.session.conversation;
+                let conversation = shared.lock().unwrap();
+                let key = (
+                    std::sync::Arc::as_ptr(shared) as usize,
+                    conversation.mutation_version,
+                    conversation.items.len(),
+                );
+                if sidebar.turns_key != Some(key) {
+                    sidebar.turns =
+                        crate::ui::components::sidebar::turns::summarize_turns(&conversation.items);
+                    sidebar.turns_key = Some(key);
+                }
+            }
             let diagnostics_state = self.agent_loop.session.diagnostics_state.lock().unwrap();
             self.ui.sidebar.as_mut().unwrap().render(
                 horiz[1],

@@ -1179,6 +1179,35 @@ impl ConversationPanel {
         Ok(())
     }
 
+    /// Resolves usage and recalled-memory clicks without changing disclosure state.
+    pub(crate) fn details_turn_at_buffer(&self, column: u16, row: u16) -> Option<usize> {
+        let &(index, top, _) = self
+            .item_layout
+            .iter()
+            .find(|&&(_, top, bottom)| row >= top && row < bottom)?;
+        if self.render_cache.entries.get(index).is_some_and(|entry| {
+            entry
+                .paragraph
+                .copy_button(&entry.copy_buttons, row - top, column)
+                .is_some()
+        }) {
+            return None;
+        }
+        let conversation = self.conversation.try_lock().ok()?;
+        let shows_details = match conversation.items.get(index)? {
+            MessageItem::Usage(..) => true,
+            MessageItem::Input(input) => {
+                crate::ui::components::messages::recall_message::RecallMessage::from_input(input)
+                    .is_some()
+            }
+            _ => false,
+        };
+        if !shows_details {
+            return None;
+        }
+        crate::ui::components::sidebar::turns::turn_index_for_entry(&conversation.items, index)
+    }
+
     /// Handles a click already mapped into scroll-buffer coordinates. Mouse
     /// releases use the position captured on button-down so a render between
     /// down and up cannot redirect the click to a different item.
@@ -2391,6 +2420,68 @@ mod tests {
             role: InputRole::User,
             status: Some(OutputStatus::Completed),
         })
+    }
+
+    #[test]
+    fn details_clicks_resolve_historical_turns_and_ignore_leading_entries() {
+        let mut panel = ConversationPanel::new();
+        {
+            let mut conversation = panel.conversation.lock().unwrap();
+            conversation.restore_items(Vec::new());
+            for prompt in [None, Some("first turn"), Some("second turn")] {
+                if let Some(prompt) = prompt {
+                    conversation.add_input_message(user_message(prompt));
+                }
+                conversation.add_input_message(ApiMessageItem::Input(InputMessage {
+                    content: vec![InputContent::InputText(
+                        "Relevant memories from previous sessions:\n- [preference] (saved) text"
+                            .into(),
+                    )],
+                    role: InputRole::Developer,
+                    status: Some(OutputStatus::Completed),
+                }));
+                conversation.items.push(MessageItem::Usage(13, 7, 5, None));
+            }
+        }
+        let area = Rect::new(0, 0, 80, 30);
+        (&mut panel).render(area, &mut Buffer::empty(area));
+        for (index, expected) in [
+            (0, None),
+            (1, None),
+            (2, None),
+            (3, Some(0)),
+            (4, Some(0)),
+            (5, None),
+            (6, Some(1)),
+            (7, Some(1)),
+        ] {
+            let &(_, top, bottom) = panel
+                .item_layout
+                .iter()
+                .find(|&&(entry, _, _)| entry == index)
+                .unwrap();
+            assert_eq!(panel.details_turn_at_buffer(0, top), expected);
+            assert_eq!(panel.details_turn_at_buffer(20, bottom - 1), expected);
+        }
+        assert_eq!(panel.details_turn_at_buffer(0, u16::MAX), None);
+        assert!(panel.expanded_items.is_empty());
+
+        let &(_, top, _) = panel
+            .item_layout
+            .iter()
+            .find(|&&(index, _, _)| index == 4)
+            .unwrap();
+        panel.render_cache.entries[4].copy_buttons = Arc::new(vec![CodeCopyButton {
+            row: 0,
+            x_start: 8,
+            x_end: 14,
+            content: "code".into(),
+        }]);
+        assert_eq!(panel.details_turn_at_buffer(8, top), None);
+        assert_eq!(panel.details_turn_at_buffer(14, top), Some(0));
+        panel.handle_buffer_click(0, top).unwrap();
+        assert!(panel.expanded_items.contains(&4));
+        assert_eq!(panel.details_turn_at_buffer(0, top), Some(0));
     }
 
     #[test]

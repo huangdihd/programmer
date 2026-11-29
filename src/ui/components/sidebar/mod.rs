@@ -13,13 +13,21 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Right-hand sidebar panel showing provider, skill, MCP, diagnostics, and task state.
+//! Status and per-turn Details sidebar, toggled with `Ctrl+B`.
 //!
-//! The sidebar is toggled with `Ctrl+B`. Each section can be
-//! collapsed/expanded by clicking its title. Todo items can be toggled by
-//! clicking them. Scroll is handled with the mouse wheel.
+//! Operational sections retain their disclosure and item actions. The sidebar
+//! owns page/turn selection and the visible click map; wheel scrolling applies
+//! to the body between the navigation rows.
 
+pub(crate) mod turns;
 pub mod ui;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarPage {
+    #[default]
+    Status,
+    Details,
+}
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
@@ -30,9 +38,6 @@ use std::collections::HashSet;
 pub enum SidebarSection {
     Agents,
     Diagnostics,
-    Mcp,
-    Providers,
-    Skills,
     Todos,
     Tasks,
 }
@@ -45,8 +50,16 @@ pub(crate) struct SectionState {
 }
 
 /// What occupies a given line in the rendered sidebar.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickTarget {
+    Tabs,
+    Page(SidebarPage),
+    Model,
+    Providers,
+    Skills,
+    Mcp,
+    ManagementLinks,
+    Latest,
     /// Nothing actionable.
     None,
     /// Section title; click toggles collapse.
@@ -65,6 +78,15 @@ pub enum ClickTarget {
 /// The sidebar panel itself.
 #[derive(Debug)]
 pub struct Sidebar {
+    pub(crate) page: SidebarPage,
+    pub(crate) selected_turn: Option<usize>,
+    pub(crate) session_title: String,
+    pub(crate) model: String,
+    pub(crate) turns: Vec<turns::TurnSummary>,
+    /// Identity of the transcript `turns` was derived from: conversation
+    /// address, mutation version and item count. Re-deriving every frame
+    /// would rescan the whole history at the render rate.
+    pub(crate) turns_key: Option<(usize, u64, usize)>,
     area: Option<Rect>,
     /// Ordered list of sections (top → bottom).
     sections: Vec<SectionState>,
@@ -87,18 +109,6 @@ impl Sidebar {
     pub fn new() -> Self {
         let sections = vec![
             SectionState {
-                key: SidebarSection::Providers,
-                collapsed: false,
-            },
-            SectionState {
-                key: SidebarSection::Skills,
-                collapsed: false,
-            },
-            SectionState {
-                key: SidebarSection::Mcp,
-                collapsed: false,
-            },
-            SectionState {
                 key: SidebarSection::Todos,
                 collapsed: false,
             },
@@ -116,6 +126,12 @@ impl Sidebar {
             },
         ];
         Sidebar {
+            page: SidebarPage::Status,
+            selected_turn: None,
+            session_title: String::new(),
+            model: String::new(),
+            turns: Vec::new(),
+            turns_key: None,
             area: None,
             sections,
             scroll_offset: 0,
@@ -126,6 +142,39 @@ impl Sidebar {
             pointer_hover_background: crate::ui::markdown_theme::palette::SURFACE_HOVER,
             expanded_tasks: std::collections::HashSet::new(),
         }
+    }
+
+    pub(crate) fn target_at(&self, column: u16, row: u16) -> Option<ClickTarget> {
+        let area = self.area?;
+        if column <= area.x || column >= area.right() || row < area.y || row >= area.bottom() {
+            return None;
+        }
+        let target = self.click_map.get(usize::from(row - area.y))?;
+        let width = u32::from(area.width.saturating_sub(1));
+        let column = u32::from(column - area.x - 1);
+        Some(match target {
+            ClickTarget::Tabs => ClickTarget::Page(if ((column + 1) * 2 - 1) / width == 0 {
+                SidebarPage::Status
+            } else {
+                SidebarPage::Details
+            }),
+            ClickTarget::ManagementLinks => match ((column + 1) * 3 - 1) / width {
+                0 => ClickTarget::Providers,
+                1 => ClickTarget::Skills,
+                _ => ClickTarget::Mcp,
+            },
+            target => target.clone(),
+        })
+    }
+
+    pub(crate) fn select_page(&mut self, page: SidebarPage) {
+        self.page = page;
+        self.scroll_offset = 0;
+    }
+
+    pub(crate) fn select_turn(&mut self, turn: Option<usize>) {
+        self.selected_turn = turn;
+        self.select_page(SidebarPage::Details);
     }
 
     pub(crate) fn area(&self) -> Option<Rect> {
@@ -240,6 +289,39 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::from(code)
+    }
+
+    #[test]
+    fn navigation_targets_use_rendered_column_boundaries() {
+        let mut sidebar = Sidebar::new();
+        sidebar.area = Some(Rect::new(10, 5, 32, 4));
+        sidebar.click_map = vec![
+            ClickTarget::Tabs,
+            ClickTarget::None,
+            ClickTarget::None,
+            ClickTarget::ManagementLinks,
+        ];
+        assert_eq!(sidebar.page, SidebarPage::Status);
+        assert_eq!(
+            sidebar.target_at(25, 5),
+            Some(ClickTarget::Page(SidebarPage::Status))
+        );
+        assert_eq!(
+            sidebar.target_at(26, 5),
+            Some(ClickTarget::Page(SidebarPage::Details))
+        );
+        assert_eq!(sidebar.target_at(20, 8), Some(ClickTarget::Providers));
+        assert_eq!(sidebar.target_at(21, 8), Some(ClickTarget::Skills));
+        assert_eq!(sidebar.target_at(31, 8), Some(ClickTarget::Mcp));
+        assert_eq!(sidebar.target_at(10, 5), None);
+        assert_eq!(sidebar.target_at(42, 5), None);
+        sidebar.select_turn(Some(0));
+        assert_eq!(sidebar.page, SidebarPage::Details);
+        assert_eq!(sidebar.selected_turn, Some(0));
+        sidebar.scroll_by(10);
+        sidebar.select_turn(None);
+        assert_eq!(sidebar.selected_turn, None);
+        assert_eq!(sidebar.scroll_offset(), 0);
     }
 
     #[test]

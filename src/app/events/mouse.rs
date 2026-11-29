@@ -660,9 +660,7 @@ pub(crate) async fn handle_mouse(app: &mut App<'_>, mouse: MouseEvent) -> color_
                 }
                 let row = mouse.row - area.y;
                 sidebar
-                    .click_map
-                    .get(usize::from(row))
-                    .cloned()
+                    .target_at(mouse.column, mouse.row)
                     .map(|target| (target, row))
             });
             if app.ui.sidebar_click_target.is_some() {
@@ -754,7 +752,13 @@ pub(crate) async fn handle_mouse(app: &mut App<'_>, mouse: MouseEvent) -> color_
                     .as_ref()
                     .and_then(|sidebar| sidebar.area())
                     .is_some_and(|area| contains(area, mouse) && mouse.row - area.y == pressed_row);
-                if same_row {
+                let same_target = app
+                    .ui
+                    .sidebar
+                    .as_ref()
+                    .and_then(|sidebar| sidebar.target_at(mouse.column, mouse.row))
+                    .is_some_and(|released| released == target);
+                if same_row && same_target {
                     handle_sidebar_click(app, &target);
                 }
                 return Ok(());
@@ -782,6 +786,16 @@ pub(crate) async fn handle_mouse(app: &mut App<'_>, mouse: MouseEvent) -> color_
                 .pointer_up(mouse.column, mouse.row);
             match selection_end {
                 SelectionEnd::Click { column, row } => {
+                    if let Some(turn) = app
+                        .ui
+                        .conversation_panel
+                        .details_turn_at_buffer(column, row)
+                    {
+                        app.ui
+                            .sidebar
+                            .get_or_insert_with(crate::ui::components::sidebar::Sidebar::new)
+                            .select_turn(Some(turn));
+                    }
                     if let Err(error) = app.ui.conversation_panel.handle_buffer_click(column, row) {
                         app.agent_loop
                             .session
@@ -833,6 +847,28 @@ pub(crate) async fn handle_mouse(app: &mut App<'_>, mouse: MouseEvent) -> color_
 
 fn handle_sidebar_click(app: &mut App<'_>, target: &ClickTarget) {
     match target {
+        ClickTarget::Page(page) => {
+            if let Some(sidebar) = app.ui.sidebar.as_mut() {
+                sidebar.select_page(*page);
+            }
+        }
+        ClickTarget::Latest => {
+            if let Some(sidebar) = app.ui.sidebar.as_mut() {
+                sidebar.select_turn(None);
+            }
+        }
+        ClickTarget::Model => activate_footer(app, FooterTarget::Model),
+        ClickTarget::Providers => {
+            app.ui.provider_panel =
+                Some(crate::ui::components::provider_panel::ProviderPanel::new())
+        }
+        ClickTarget::Skills => {
+            app.ui.skills_panel = Some(crate::ui::components::skills_panel::SkillsPanel::new())
+        }
+        ClickTarget::Mcp => {
+            app.ui.mcp_panel = Some(crate::ui::components::mcp_panel::McpPanel::new())
+        }
+        ClickTarget::Tabs | ClickTarget::ManagementLinks => {}
         ClickTarget::Section(key) => {
             if let Some(ref mut s) = app.ui.sidebar {
                 s.toggle_section(*key);
@@ -926,6 +962,34 @@ mod tests {
         assert_eq!(sidebar_width_for_column(120, 110), 20);
         assert_eq!(sidebar_width_for_column(120, 0), 100);
         assert_eq!(sidebar_width_for_column(15, 0), 1);
+    }
+
+    #[tokio::test]
+    async fn sidebar_tabs_and_management_actions_preserve_existing_routes() {
+        use crate::ui::components::sidebar::SidebarPage;
+        let mut app = crate::app::commands::tests::command_test_app().await;
+        let area = ratatui::layout::Rect::new(0, 0, 120, 30);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(&mut app, area, &mut buffer);
+        let sidebar_area = app.ui.sidebar.as_ref().unwrap().area().unwrap();
+        let column = sidebar_area.right() - 2;
+        let row = sidebar_area.y;
+        handle_mouse(
+            &mut app,
+            mouse_with_kind(column, row, MouseEventKind::Down(MouseButton::Left)),
+        )
+        .await
+        .unwrap();
+        handle_mouse(&mut app, mouse(column, row)).await.unwrap();
+        assert_eq!(app.ui.sidebar.as_ref().unwrap().page, SidebarPage::Details);
+        handle_sidebar_click(&mut app, &ClickTarget::Model);
+        assert_eq!(app.ui.input_panel.get_content(), "/model ");
+        handle_sidebar_click(&mut app, &ClickTarget::Providers);
+        assert!(app.ui.provider_panel.is_some());
+        handle_sidebar_click(&mut app, &ClickTarget::Skills);
+        assert!(app.ui.skills_panel.is_some());
+        handle_sidebar_click(&mut app, &ClickTarget::Mcp);
+        assert!(app.ui.mcp_panel.is_some());
     }
 
     #[tokio::test]
