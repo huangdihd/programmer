@@ -673,7 +673,7 @@ Embedded task terminals retain their own ANSI colors.
 
 Management panels share a centered modal frame (full-area on small terminals).
 `/model` opens a picker: type to filter, use ↑/↓ to select, Enter to switch, and
-Esc to close. Providers whose model discovery failed are reported in a notice;
+Esc to close. With the mouse, click a model to switch, or scroll the list. Providers whose model discovery failed are reported in a notice;
 models from other providers remain selectable. `/model provider/model` still
 switches directly.
 

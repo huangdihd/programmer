@@ -487,6 +487,10 @@ impl UiState<'_> {
         self.pointer_animation.active()
             || self.conversation_panel.interaction_animation_active()
             || self
+                .model_panel
+                .as_ref()
+                .is_some_and(|panel| panel.interaction_animation_active())
+            || self
                 .question_panel
                 .as_ref()
                 .is_some_and(|panel| panel.interaction_animation_active())

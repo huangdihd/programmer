@@ -151,6 +151,12 @@ pub(crate) async fn handle_full_screen_panel_mouse(
     app: &mut App<'_>,
     mouse: MouseEvent,
 ) -> color_eyre::Result<()> {
+    if let Some(panel) = app.ui.model_panel.as_mut() {
+        let action = panel.handle_mouse(mouse);
+        super::keys::apply_model_action(app, action).await;
+        return Ok(());
+    }
+
     let area = app.ui.frame_area;
 
     if app.ui.provider_panel.is_some() {

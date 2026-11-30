@@ -58,16 +58,9 @@ pub(crate) async fn handle_key_events(
     }
 
     if let Some(panel) = app.ui.model_panel.as_mut() {
-        use crate::ui::components::model_panel::ModelAction;
         panel.refresh(&app.provider_manager);
-        match panel.handle_key(key_event) {
-            ModelAction::Close => app.ui.model_panel = None,
-            ModelAction::Select(model) => {
-                app.ui.model_panel = None;
-                commands::execute_command(app, &format!("/model {model}")).await;
-            }
-            ModelAction::None => {}
-        }
+        let action = panel.handle_key(key_event);
+        apply_model_action(app, action).await;
         return Ok(());
     }
 
@@ -1324,6 +1317,22 @@ fn propose_plan_changes(app: &mut App<'_>) {
         .add_info_string("Enter your feedback in the input panel.");
     app.ui.conversation_panel.scroll_to_bottom();
     session::save_session(app);
+}
+
+/// Apply picker actions identically for keyboard and pointer activation.
+pub(crate) async fn apply_model_action(
+    app: &mut App<'_>,
+    action: crate::ui::components::model_panel::ModelAction,
+) {
+    use crate::ui::components::model_panel::ModelAction;
+    match action {
+        ModelAction::Close => app.ui.model_panel = None,
+        ModelAction::Select(model) => {
+            app.ui.model_panel = None;
+            commands::execute_command(app, &format!("/model {model}")).await;
+        }
+        ModelAction::None => {}
+    }
 }
 
 #[cfg(test)]

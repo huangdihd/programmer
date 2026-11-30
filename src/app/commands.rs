@@ -2441,6 +2441,165 @@ pub(crate) mod tests {
         assert!(!app.agent_loop.cancel.active.is_cancelled());
     }
 
+    async fn model_mouse_test_app() -> crate::app::App<'static> {
+        use crate::config::programmer_config::ProviderConfig;
+        let mut app = command_test_app().await;
+        app.config.providers.insert(
+            "test".into(),
+            ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: String::new(),
+                models: Some(vec!["old".into(), "new".into()]),
+                default_model: None,
+            },
+        );
+        app.provider_manager = crate::providers::ProviderManager::from_config(&app.config);
+        app.agent_loop.session.current_model = "test/old".into();
+        app.agent_loop.cancel.active_id = Some(OperationId(42));
+        app
+    }
+
+    fn render_model_mouse_panel(app: &mut crate::app::App<'_>) -> ratatui::buffer::Buffer {
+        let area = ratatui::layout::Rect::new(0, 0, 120, 30);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        app.ui
+            .model_panel
+            .as_mut()
+            .unwrap()
+            .render(area, &mut buffer);
+        buffer
+    }
+
+    fn model_mouse_text_position(buffer: &ratatui::buffer::Buffer, text: &str) -> (u16, u16) {
+        // Search upward so Esc resolves to the footer rather than the title hint.
+        for row in (buffer.area.y..buffer.area.bottom()).rev() {
+            let line: String = (buffer.area.x..buffer.area.right())
+                .map(|column| buffer[(column, row)].symbol())
+                .collect();
+            if let Some(index) = line.find(text) {
+                let column = unicode_width::UnicodeWidthStr::width(&line[..index]);
+                return (buffer.area.x + column as u16, row);
+            }
+        }
+        panic!("missing rendered model picker text: {text}");
+    }
+
+    async fn model_mouse_event(
+        app: &mut crate::app::App<'_>,
+        kind: crossterm::event::MouseEventKind,
+        position: (u16, u16),
+    ) {
+        use crossterm::event::{KeyModifiers, MouseEvent};
+        crate::app::events::handle_event(
+            app,
+            Event::Crossterm(crossterm::event::Event::Mouse(MouseEvent {
+                kind,
+                column: position.0,
+                row: position.1,
+                modifiers: KeyModifiers::NONE,
+            })),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_picker_mouse_matches_direct_command_without_cancelling_turn() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut app = model_mouse_test_app().await;
+        execute_command(&mut app, "/model").await;
+        let buffer = render_model_mouse_panel(&mut app);
+        let target = model_mouse_text_position(&buffer, "test/new");
+        model_mouse_event(&mut app, MouseEventKind::Down(MouseButton::Left), target).await;
+        assert_eq!(app.agent_loop.session.current_model, "test/old");
+        assert!(app.ui.model_panel.is_some());
+        model_mouse_event(&mut app, MouseEventKind::Up(MouseButton::Left), target).await;
+
+        let mut direct = model_mouse_test_app().await;
+        execute_command(&mut direct, "/model test/new").await;
+        assert!(app.ui.model_panel.is_none());
+        assert_eq!(app.agent_loop.session.current_model, "test/new");
+        assert_eq!(
+            app.agent_loop.session.current_model,
+            direct.agent_loop.session.current_model
+        );
+        assert_eq!(
+            format!("{:?}", app.ui.conversation_panel.items_snapshot().last()),
+            format!("{:?}", direct.ui.conversation_panel.items_snapshot().last())
+        );
+        assert_eq!(app.agent_loop.cancel.active_id, Some(OperationId(42)));
+        assert!(!app.agent_loop.cancel.active.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn model_picker_mouse_cancels_mismatched_release_and_footer_closes_only_picker() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut app = model_mouse_test_app().await;
+        execute_command(&mut app, "/model").await;
+        let buffer = render_model_mouse_panel(&mut app);
+        let target = model_mouse_text_position(&buffer, "test/new");
+        let footer = model_mouse_text_position(&buffer, "Esc");
+        let before = app.ui.conversation_panel.items_snapshot().len();
+        model_mouse_event(&mut app, MouseEventKind::Down(MouseButton::Left), target).await;
+        model_mouse_event(&mut app, MouseEventKind::Up(MouseButton::Left), footer).await;
+        assert!(app.ui.model_panel.is_some());
+        assert_eq!(app.agent_loop.session.current_model, "test/old");
+        // A cancelled press must not survive until a later release on its original row.
+        model_mouse_event(&mut app, MouseEventKind::Up(MouseButton::Left), target).await;
+        assert!(app.ui.model_panel.is_some());
+        assert_eq!(app.agent_loop.session.current_model, "test/old");
+
+        model_mouse_event(&mut app, MouseEventKind::Down(MouseButton::Left), footer).await;
+        assert!(app.ui.model_panel.is_some());
+        model_mouse_event(&mut app, MouseEventKind::Up(MouseButton::Left), footer).await;
+        assert!(app.ui.model_panel.is_none());
+        assert_eq!(app.agent_loop.session.current_model, "test/old");
+        assert_eq!(app.ui.conversation_panel.items_snapshot().len(), before);
+        assert_eq!(app.agent_loop.cancel.active_id, Some(OperationId(42)));
+        assert!(!app.agent_loop.cancel.active.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn model_picker_mouse_overlay_blocks_conversation_and_sidebar() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut app = model_mouse_test_app().await;
+        let area = ratatui::layout::Rect::new(0, 0, 120, 30);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(&mut app, area, &mut buffer);
+        let sidebar_area = app.ui.sidebar.as_ref().unwrap().area().unwrap();
+        let sidebar_page = app.ui.sidebar.as_ref().unwrap().page;
+        let sidebar_width = app.ui.sidebar_width;
+        let offset = app.ui.conversation_panel.scroll_view_state.offset();
+        execute_command(&mut app, "/model").await;
+        app.ui.input_panel.set_content("preserve draft");
+        render_model_mouse_panel(&mut app);
+
+        for position in [
+            (2, 5),
+            (sidebar_area.right() - 2, sidebar_area.y),
+            (area.right() - sidebar_width, 5),
+        ] {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Drag(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+                MouseEventKind::ScrollUp,
+                MouseEventKind::ScrollDown,
+            ] {
+                model_mouse_event(&mut app, kind, position).await;
+            }
+        }
+        assert!(app.ui.model_panel.is_some());
+        assert_eq!(app.agent_loop.session.current_model, "test/old");
+        assert_eq!(app.ui.sidebar.as_ref().unwrap().page, sidebar_page);
+        assert_eq!(app.ui.sidebar_width, sidebar_width);
+        assert!(!app.ui.sidebar_resizing);
+        assert!(app.ui.sidebar_click_target.is_none());
+        assert_eq!(app.ui.conversation_panel.scroll_view_state.offset(), offset);
+        assert!(app.ui.conversation_panel.selection.is_none());
+        assert_eq!(app.ui.input_panel.get_content(), "preserve draft");
+    }
+
     #[tokio::test]
     async fn every_registered_command_has_an_observable_effect() {
         let cases = [

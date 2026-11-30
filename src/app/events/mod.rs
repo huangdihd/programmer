@@ -111,6 +111,9 @@ async fn handle_crossterm(
             if let Some(page) = app.ui.activity_page.as_mut() {
                 page.panel.cancel_pointer_gesture();
             }
+            if let Some(panel) = app.ui.model_panel.as_mut() {
+                panel.cancel_pointer_gesture();
+            }
             if let Some(panel) = app.ui.provider_panel.as_mut() {
                 panel.cancel_pointer_gesture();
             }
@@ -137,9 +140,9 @@ async fn handle_crossterm(
             handle_key_events(app, key_event).await?
         }
         crossterm::event::Event::Paste(data) => keys::handle_paste(app, data),
-        crossterm::event::Event::Mouse(_) if app.ui.model_panel.is_some() => {}
         crossterm::event::Event::Mouse(mouse)
-            if app.ui.provider_panel.is_some()
+            if app.ui.model_panel.is_some()
+                || app.ui.provider_panel.is_some()
                 || app.ui.skills_panel.is_some()
                 || app.ui.mcp_panel.is_some()
                 || app.ui.diagnostics_panel.is_some()
