@@ -638,6 +638,7 @@ impl App<'_> {
             panel.render(
                 &self.config,
                 self.mcp_runtime.connections().map(AsRef::as_ref),
+                self.mcp_runtime.statuses(),
                 area,
                 buf,
             );

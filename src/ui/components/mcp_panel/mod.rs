@@ -21,8 +21,8 @@
 //! and re-spawn the servers.
 
 use crate::config::programmer_config::ProgrammerConfig;
-use crate::mcp::McpManager;
 use crate::mcp::types::McpServerConfig;
+use crate::mcp::{McpConnectionState, McpManager, McpServerStatus};
 use crate::ui::components::modal::{LIST_MARKER, Modal, form_row, selected_style};
 use crate::ui::components::panel_search::{PanelSearch, SearchKey};
 use crate::ui::interaction::InteractionAnimation;
@@ -512,10 +512,11 @@ impl McpPanel {
         (modal, hints)
     }
 
-    pub fn render(
+    pub(crate) fn render(
         &self,
         config: &ProgrammerConfig,
         mcp: Option<&McpManager>,
+        statuses: &[McpServerStatus],
         area: Rect,
         buf: &mut Buffer,
     ) {
@@ -617,39 +618,56 @@ impl McpPanel {
                 .iter()
                 .enumerate()
                 .map(|(index, s)| {
-                    // Runtime status: connected + tool count, if the manager is up.
-                    let tool_count = mcp
-                        .map(|m| {
-                            m.all_tools()
-                                .iter()
-                                .filter(|(fqn, _)| {
-                                    fqn.strip_prefix("mcp__")
-                                        .and_then(|r| r.split_once("__"))
-                                        .map(|(srv, _)| srv == s.name)
-                                        .unwrap_or(false)
-                                })
-                                .count()
-                        })
-                        .unwrap_or(0);
-                    let (status, status_style) = if mcp.is_none() {
-                        ("(restart to apply)", Style::default().fg(palette::FAINT))
-                    } else if tool_count > 0 {
-                        ("● connected", Style::default().fg(palette::GREEN))
-                    } else {
-                        ("○ not connected", Style::default().fg(palette::RED))
-                    };
-
-                    let first = Line::from(vec![
-                        Span::styled(s.name.clone(), Style::default().fg(palette::TEXT).bold()),
-                        Span::raw("  "),
-                        Span::styled(status, status_style),
-                        Span::styled(
-                            format!("  · {tool_count} tools"),
+                    // Live per-server state. The connection manager only
+                    // exists once every server has settled, so it cannot tell
+                    // a ready server from one still waiting on its neighbours.
+                    let state = statuses
+                        .iter()
+                        .find(|status| status.name == s.name)
+                        .map(|status| &status.state);
+                    let (glyph, glyph_color, detail, detail_style) = match state {
+                        Some(McpConnectionState::Connected { tool_count }) => (
+                            "\u{25cf} ",
+                            palette::GREEN,
+                            format!(
+                                "ready \u{b7} {tool_count} tool{}",
+                                if *tool_count == 1 { "" } else { "s" }
+                            ),
                             Style::default().fg(palette::FAINT),
                         ),
+                        Some(McpConnectionState::Connecting) => (
+                            "\u{25cc} ",
+                            palette::YELLOW,
+                            "connecting\u{2026}".to_string(),
+                            Style::default().fg(palette::YELLOW),
+                        ),
+                        Some(McpConnectionState::Failed { error }) => (
+                            "\u{2717} ",
+                            palette::RED,
+                            format!(
+                                "failed \u{2014} {}",
+                                error.lines().next().unwrap_or_default()
+                            ),
+                            Style::default().fg(palette::RED_MUTED),
+                        ),
+                        // Added or edited after startup: not loaded yet.
+                        None => (
+                            "\u{25cb} ",
+                            palette::FAINT,
+                            "restart to apply".to_string(),
+                            Style::default().fg(palette::FAINT),
+                        ),
+                    };
+                    let name_width = unicode_width::UnicodeWidthStr::width(s.name.as_str()) + 2;
+                    let room = usize::from(list_area.width).saturating_sub(name_width + 4 + 2);
+                    let first = Line::from(vec![
+                        Span::styled(glyph, Style::default().fg(glyph_color)),
+                        Span::styled(s.name.clone(), Style::default().fg(palette::TEXT).bold()),
+                        Span::raw("  "),
+                        Span::styled(truncate_to_width(&detail, room), detail_style),
                     ]);
                     let second = Line::from(Span::styled(
-                        format!("  {}", truncate_to_width(&Self::cmdline(s), 90)),
+                        format!("    {}", truncate_to_width(&Self::cmdline(s), 90)),
                         Style::default().fg(palette::MUTED),
                     ));
                     ListItem::new(vec![first, second])
@@ -809,7 +827,7 @@ mod tests {
     fn render(panel: &McpPanel, config: &ProgrammerConfig) {
         let area = Rect::new(0, 0, 100, 20);
         let mut buffer = Buffer::empty(area);
-        panel.render(config, None, area, &mut buffer);
+        panel.render(config, None, &[], area, &mut buffer);
     }
 
     fn target_point(panel: &McpPanel, target: MouseTarget) -> (u16, u16) {
@@ -868,7 +886,7 @@ mod tests {
             panel.mode = mode;
             for area in [Rect::new(0, 0, 120, 32), Rect::new(3, 2, 65, 24)] {
                 let mut buffer = Buffer::empty(area);
-                panel.render(&config, None, area, &mut buffer);
+                panel.render(&config, None, &[], area, &mut buffer);
                 let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
                 assert!(text.contains(title), "{title}: {text}");
                 assert!(text.contains(detail), "{detail}: {text}");
@@ -901,6 +919,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn list_shows_each_servers_live_state_without_the_settled_manager() {
+        let panel = McpPanel::new();
+        let config = ProgrammerConfig {
+            mcp_servers: vec![
+                server("ready"),
+                server("pending"),
+                server("broken"),
+                server("added-later"),
+            ],
+            ..ProgrammerConfig::default()
+        };
+        let statuses = vec![
+            McpServerStatus {
+                name: "ready".into(),
+                state: McpConnectionState::Connected { tool_count: 1 },
+            },
+            McpServerStatus::connecting("pending"),
+            McpServerStatus {
+                name: "broken".into(),
+                state: McpConnectionState::Failed {
+                    error: "cannot spawn\nsecond line".into(),
+                },
+            },
+        ];
+        let area = Rect::new(0, 0, 100, 24);
+        let mut buffer = Buffer::empty(area);
+        // No connection manager yet: one server is still connecting.
+        panel.render(&config, None, &statuses, area, &mut buffer);
+        let text: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+
+        for expected in [
+            "● ready  ready · 1 tool",
+            "◌ pending  connecting…",
+            "✗ broken  failed — cannot spawn",
+            "○ added-later  restart to apply",
+        ] {
+            assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+        assert!(!text.contains("second line"));
     }
 
     #[test]
