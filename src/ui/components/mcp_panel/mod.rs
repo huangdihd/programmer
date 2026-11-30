@@ -23,6 +23,7 @@
 use crate::config::programmer_config::ProgrammerConfig;
 use crate::mcp::McpManager;
 use crate::mcp::types::McpServerConfig;
+use crate::ui::components::modal::{LIST_MARKER, Modal, form_row, selected_style};
 use crate::ui::components::panel_search::{PanelSearch, SearchKey};
 use crate::ui::interaction::InteractionAnimation;
 use crate::ui::markdown_theme::palette;
@@ -30,12 +31,11 @@ use crate::ui::text::truncate_to_width;
 use crate::ui::theme::role;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Widget};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph, Widget};
 use std::cell::{Cell, RefCell};
-use unicode_width::UnicodeWidthStr;
 
 /// What the app should do after the panel handled a key.
 #[derive(Debug, PartialEq)]
@@ -87,6 +87,8 @@ enum MouseTarget {
     FormSave,
     FormCancel,
 }
+
+type ModalHint = (&'static str, &'static str, Option<MouseTarget>);
 
 #[derive(Debug, Clone, Copy)]
 struct HitRegion {
@@ -288,20 +290,6 @@ impl McpPanel {
         }
     }
 
-    fn push_hit_region(&self, x: u16, y: u16, width: u16, target: MouseTarget) {
-        if width > 0 {
-            self.hit_regions.borrow_mut().push(HitRegion {
-                area: Rect {
-                    x,
-                    y,
-                    width,
-                    height: 1,
-                },
-                target,
-            });
-        }
-    }
-
     fn handle_list_key(&mut self, key: KeyEvent, config: &mut ProgrammerConfig) -> PanelAction {
         if let SearchKey::Consumed { changed } = self.search.handle_key(key) {
             if changed {
@@ -466,6 +454,64 @@ impl McpPanel {
         PanelAction::Saved
     }
 
+    fn modal(&self, config: &ProgrammerConfig) -> (Modal, Vec<ModalHint>) {
+        let (title, hints) = match &self.mode {
+            Mode::List => (
+                "MCP servers",
+                vec![
+                    ("↑↓", "navigate", None),
+                    ("a", "add", Some(MouseTarget::Add)),
+                    ("e", "edit", Some(MouseTarget::Edit)),
+                    ("/", "search", Some(MouseTarget::Search)),
+                    ("d", "delete", Some(MouseTarget::Delete)),
+                    ("q/Esc", "close", Some(MouseTarget::Close)),
+                ],
+            ),
+            Mode::ConfirmDelete(_) => (
+                "MCP servers",
+                vec![
+                    ("y", "yes", Some(MouseTarget::ConfirmDelete(true))),
+                    ("n/Esc", "cancel", Some(MouseTarget::ConfirmDelete(false))),
+                ],
+            ),
+            Mode::Form(form) => (
+                if form.original.is_some() {
+                    "Edit MCP server"
+                } else {
+                    "Add MCP server"
+                },
+                vec![
+                    ("Tab/↑↓", "next field", None),
+                    ("Enter", "save", Some(MouseTarget::FormSave)),
+                    ("Esc", "cancel", Some(MouseTarget::FormCancel)),
+                ],
+            ),
+        };
+        let mut modal =
+            Modal::new(title).hints(hints.iter().map(|(key, action, _)| (*key, *action)));
+        modal = match &self.mode {
+            Mode::List => modal
+                .subtitle(format!("{} configured", config.mcp_servers.len()))
+                .close_hint("q/Esc close"),
+            Mode::ConfirmDelete(name) => modal
+                .notice(Line::styled(
+                    format!("Delete MCP server '{name}'?"),
+                    Style::default().fg(palette::YELLOW),
+                ))
+                .close_hint("Esc cancel"),
+            Mode::Form(form) => {
+                if let Some(error) = &form.error {
+                    modal = modal.notice(Line::styled(
+                        format!("! {error}"),
+                        Style::default().fg(palette::RED),
+                    ));
+                }
+                modal.close_hint("Esc cancel")
+            }
+        };
+        (modal, hints)
+    }
+
     pub fn render(
         &self,
         config: &ProgrammerConfig,
@@ -473,65 +519,74 @@ impl McpPanel {
         area: Rect,
         buf: &mut Buffer,
     ) {
-        Clear.render(area, buf);
-        self.hit_regions.borrow_mut().clear();
+        let (modal, hints) = self.modal(config);
+        let layout = modal.render(area, buf);
+        *self.hit_regions.borrow_mut() = footer_hits(&modal, area, &hints);
         self.list_area.set(None);
+        if let Mode::Form(form) = &self.mode {
+            let lines = FORM_LABELS
+                .iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    let value = if form.fields[index].is_empty() {
+                        "(empty)"
+                    } else {
+                        &form.fields[index]
+                    };
+                    form_row(label, value, index == form.focus, 22)
+                        .style(self.pointer_style(MouseTarget::FormField(index)))
+                })
+                .collect::<Vec<_>>();
+            Paragraph::new(lines).render(layout.body, buf);
+            for index in 0..FORM_LABELS.len().min(usize::from(layout.body.height)) {
+                self.hit_regions.borrow_mut().push(HitRegion {
+                    area: Rect::new(
+                        layout.body.x,
+                        layout.body.y + index as u16,
+                        layout.body.width,
+                        1,
+                    ),
+                    target: MouseTarget::FormField(index),
+                });
+            }
+            return;
+        }
         let filtered: Vec<&McpServerConfig> = config
             .mcp_servers
             .iter()
-            .filter(|s| self.search.matches(&[s.name.as_str(), &Self::cmdline(s)]))
+            .filter(|server| {
+                self.search
+                    .matches(&[server.name.as_str(), &Self::cmdline(server)])
+            })
             .collect();
-        // In list mode, connected servers get a stderr log pane for the
-        // selected entry (useful when a server misbehaves).
-        let show_logs = matches!(self.mode, Mode::List)
-            && !filtered.is_empty()
-            && mcp.is_some()
-            && area.height > 16;
-        let constraints: Vec<Constraint> = if show_logs {
-            vec![
-                Constraint::Length(2),
-                Constraint::Min(3),
-                Constraint::Length(8),
-                Constraint::Length(2),
-            ]
-        } else {
-            vec![
-                Constraint::Length(2),
-                Constraint::Min(3),
-                Constraint::Length(2),
-            ]
-        };
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints(constraints)
-            .split(area);
-        let bottom = chunks[chunks.len() - 1];
-        if matches!(self.mode, Mode::List) {
-            self.list_area.set(Some(
-                Block::default().borders(Borders::ALL).inner(chunks[1]),
-            ));
-        }
-
-        // -- Title --
-        Paragraph::new(Line::from(vec![
-            Span::styled("MCP servers", Style::default().fg(role::SECTION_MCP).bold()),
-            Span::styled(
-                format!("  ({} configured)", config.mcp_servers.len()),
-                Style::default().fg(palette::MUTED).italic(),
-            ),
-        ]))
-        .render(chunks[0], buf);
-
-        let mut list_block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(role::BORDER));
-        if let Some(title) = self
+        let mut body = layout.body;
+        if let Some(search) = self
             .search
             .block_title(filtered.len(), config.mcp_servers.len())
         {
-            list_block = list_block.title(title);
+            Paragraph::new(search).render(
+                Rect {
+                    height: body.height.min(1),
+                    ..body
+                },
+                buf,
+            );
+            body.y = body.y.saturating_add(1);
+            body.height = body.height.saturating_sub(1);
         }
-
+        let show_logs = matches!(self.mode, Mode::List)
+            && !filtered.is_empty()
+            && mcp.is_some()
+            && body.height > 10;
+        let log_height = if show_logs { 8 } else { 0 };
+        let list_area = Rect {
+            height: body.height.saturating_sub(log_height),
+            ..body
+        };
+        let log_area = Rect::new(body.x, list_area.bottom(), body.width, log_height);
+        if matches!(self.mode, Mode::List) {
+            self.list_area.set(Some(list_area));
+        }
         // -- Server list --
         if filtered.is_empty() {
             let message = if config.mcp_servers.is_empty() {
@@ -556,9 +611,7 @@ impl McpPanel {
                     )),
                 ]
             };
-            Paragraph::new(message)
-                .block(list_block)
-                .render(chunks[1], buf);
+            Paragraph::new(message).render(list_area, buf);
         } else {
             let items: Vec<ListItem> = filtered
                 .iter()
@@ -612,27 +665,16 @@ impl McpPanel {
             } else if self.hovered.get() == Some(selected_target) {
                 self.interaction_animation.hover_background()
             } else {
-                role::SELECTION_BG
+                palette::SURFACE_HOVER
             };
             let list = List::new(items)
-                .block(list_block)
-                .highlight_style(
-                    Style::default()
-                        .fg(role::SELECTION_TEXT)
-                        .bg(selected_background)
-                        .add_modifier(Modifier::BOLD),
-                )
-                .highlight_symbol("❯ ");
+                .highlight_style(selected_style().bg(selected_background))
+                .highlight_symbol(LIST_MARKER);
             let mut list_state = ListState::default();
             list_state.select(Some(selected));
-            ratatui::widgets::StatefulWidget::render(list, chunks[1], buf, &mut list_state);
+            ratatui::widgets::StatefulWidget::render(list, list_area, buf, &mut list_state);
 
-            let inner = Rect {
-                x: chunks[1].x.saturating_add(1),
-                y: chunks[1].y.saturating_add(1),
-                width: chunks[1].width.saturating_sub(2),
-                height: chunks[1].height.saturating_sub(2),
-            };
+            let inner = list_area;
             let offset = list_state.offset();
             let mut regions = self.hit_regions.borrow_mut();
             for index in offset..filtered.len() {
@@ -661,8 +703,21 @@ impl McpPanel {
             let stderr = mcp
                 .and_then(|m| m.server_stderr(&selected_name))
                 .unwrap_or_default();
-            let log_area = chunks[2];
-            let visible = log_area.height.saturating_sub(2) as usize;
+            Paragraph::new(format!("{selected_name} · stderr"))
+                .style(Style::default().fg(palette::FAINT))
+                .render(
+                    Rect {
+                        height: log_area.height.min(1),
+                        ..log_area
+                    },
+                    buf,
+                );
+            let log_area = Rect {
+                y: log_area.y.saturating_add(1),
+                height: log_area.height.saturating_sub(1),
+                ..log_area
+            };
+            let visible = usize::from(log_area.height);
             let log_lines: Vec<Line> = if stderr.is_empty() {
                 vec![Line::from(Span::styled(
                     "  (no stderr output)",
@@ -676,297 +731,49 @@ impl McpPanel {
                     .rev()
                     .map(|l| {
                         Line::from(Span::styled(
-                            truncate_to_width(l, (area.width.saturating_sub(4) as usize).max(8)),
+                            truncate_to_width(l, usize::from(log_area.width)),
                             Style::default().fg(palette::MUTED),
                         ))
                     })
                     .collect()
             };
-            Paragraph::new(log_lines)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(role::BORDER))
-                        .title(format!(" {selected_name} · stderr ")),
-                )
-                .render(log_area, buf);
+            Paragraph::new(log_lines).render(log_area, buf);
         }
 
-        // -- Bottom bar: help, confirmation, or form --
-        match &self.mode {
-            Mode::List => {
-                let mut help = vec![
-                    Span::styled(" ↑↓", Style::default().fg(palette::BLUE).bold()),
-                    Span::styled(" navigate  ", Style::default().fg(palette::MUTED)),
-                    Span::styled(
-                        "a",
-                        Style::default()
-                            .fg(palette::BLUE)
-                            .bold()
-                            .patch(self.pointer_style(MouseTarget::Add)),
-                    ),
-                    Span::styled(
-                        " add  ",
-                        Style::default()
-                            .fg(palette::MUTED)
-                            .patch(self.pointer_style(MouseTarget::Add)),
-                    ),
-                    Span::styled(
-                        "e",
-                        Style::default()
-                            .fg(palette::BLUE)
-                            .bold()
-                            .patch(self.pointer_style(MouseTarget::Edit)),
-                    ),
-                    Span::styled(
-                        " edit  ",
-                        Style::default()
-                            .fg(palette::MUTED)
-                            .patch(self.pointer_style(MouseTarget::Edit)),
-                    ),
-                ];
-                help.extend([
-                    Span::styled(
-                        "/",
-                        Style::default()
-                            .fg(palette::BLUE)
-                            .bold()
-                            .patch(self.pointer_style(MouseTarget::Search)),
-                    ),
-                    Span::styled(
-                        " search  ",
-                        Style::default()
-                            .fg(palette::MUTED)
-                            .patch(self.pointer_style(MouseTarget::Search)),
-                    ),
-                ]);
-                help.extend([
-                    Span::styled(
-                        "d",
-                        Style::default()
-                            .fg(palette::RED)
-                            .bold()
-                            .patch(self.pointer_style(MouseTarget::Delete)),
-                    ),
-                    Span::styled(
-                        " delete  ",
-                        Style::default()
-                            .fg(palette::MUTED)
-                            .patch(self.pointer_style(MouseTarget::Delete)),
-                    ),
-                    Span::styled(
-                        "q/Esc",
-                        Style::default()
-                            .fg(palette::BLUE)
-                            .bold()
-                            .patch(self.pointer_style(MouseTarget::Close)),
-                    ),
-                    Span::styled(
-                        " close",
-                        Style::default()
-                            .fg(palette::MUTED)
-                            .patch(self.pointer_style(MouseTarget::Close)),
-                    ),
-                ]);
-                Paragraph::new(Line::from(help)).render(bottom, buf);
-                let mut x = bottom.x.saturating_add(" ↑↓ navigate  ".width() as u16);
-                self.push_hit_region(x, bottom.y, "a add  ".width() as u16, MouseTarget::Add);
-                x = x.saturating_add("a add  ".width() as u16);
-                self.push_hit_region(x, bottom.y, "e edit  ".width() as u16, MouseTarget::Edit);
-                x = x.saturating_add("e edit  ".width() as u16);
-                self.push_hit_region(
-                    x,
-                    bottom.y,
-                    "/ search  ".width() as u16,
-                    MouseTarget::Search,
-                );
-                x = x.saturating_add("/ search  ".width() as u16);
-                self.push_hit_region(
-                    x,
-                    bottom.y,
-                    "d delete  ".width() as u16,
-                    MouseTarget::Delete,
-                );
-                x = x.saturating_add("d delete  ".width() as u16);
-                self.push_hit_region(
-                    x,
-                    bottom.y,
-                    "q/Esc close".width() as u16,
-                    MouseTarget::Close,
-                );
-            }
-            Mode::ConfirmDelete(name) => {
-                let confirm = Line::from(vec![
-                    Span::styled(
-                        format!(" Delete MCP server '{name}'?  "),
-                        Style::default().fg(palette::YELLOW).bold(),
-                    ),
-                    Span::styled(
-                        "y",
-                        Style::default()
-                            .fg(palette::GREEN)
-                            .bold()
-                            .patch(self.pointer_style(MouseTarget::ConfirmDelete(true))),
-                    ),
-                    Span::styled(
-                        " yes  ",
-                        Style::default()
-                            .fg(palette::MUTED)
-                            .patch(self.pointer_style(MouseTarget::ConfirmDelete(true))),
-                    ),
-                    Span::styled(
-                        "n",
-                        Style::default()
-                            .fg(palette::RED)
-                            .bold()
-                            .patch(self.pointer_style(MouseTarget::ConfirmDelete(false))),
-                    ),
-                    Span::styled(
-                        " cancel",
-                        Style::default()
-                            .fg(palette::MUTED)
-                            .patch(self.pointer_style(MouseTarget::ConfirmDelete(false))),
-                    ),
-                ]);
-                Paragraph::new(confirm).render(bottom, buf);
-                let prefix = format!(" Delete MCP server '{name}'?  ");
-                let yes_x = bottom.x.saturating_add(prefix.width() as u16);
-                self.push_hit_region(
-                    yes_x,
-                    bottom.y,
-                    "y yes  ".width() as u16,
-                    MouseTarget::ConfirmDelete(true),
-                );
-                self.push_hit_region(
-                    yes_x.saturating_add("y yes  ".width() as u16),
-                    bottom.y,
-                    "n cancel".width() as u16,
-                    MouseTarget::ConfirmDelete(false),
-                );
-            }
-            Mode::Form(form) => {
-                let title = if form.original.is_some() {
-                    " Edit MCP server "
-                } else {
-                    " Add MCP server "
-                };
-                let mut lines: Vec<Line> = FORM_LABELS
-                    .iter()
-                    .enumerate()
-                    .map(|(i, label)| {
-                        let focused = i == form.focus;
-                        let marker = if focused { "❯ " } else { "  " };
-                        let label_style = if focused {
-                            Style::default().fg(palette::BLUE).bold()
-                        } else {
-                            Style::default().fg(palette::MUTED)
-                        };
-                        let value = if form.fields[i].is_empty() {
-                            Span::styled("(empty)", Style::default().fg(palette::FAINT).italic())
-                        } else {
-                            Span::styled(form.fields[i].clone(), Style::default().fg(palette::TEXT))
-                        };
-                        let cursor = if focused { "▏" } else { "" };
-                        Line::from(vec![
-                            Span::styled(format!("{marker}{label:>22}: "), label_style),
-                            value,
-                            Span::styled(cursor, Style::default().fg(palette::BLUE)),
-                        ])
-                        .style(self.pointer_style(MouseTarget::FormField(i)))
-                    })
-                    .collect();
-                if let Some(err) = &form.error {
-                    lines.push(Line::from(Span::styled(
-                        format!("  ⚠ {err}"),
-                        Style::default().fg(palette::RED),
-                    )));
-                }
-                lines.push(Line::from(vec![
-                    Span::styled("  Tab/↑↓", Style::default().fg(palette::BLUE).bold()),
-                    Span::styled(" next field  ", Style::default().fg(palette::MUTED)),
-                    Span::styled(
-                        "Enter",
-                        Style::default()
-                            .fg(palette::BLUE)
-                            .bold()
-                            .patch(self.pointer_style(MouseTarget::FormSave)),
-                    ),
-                    Span::styled(
-                        " save  ",
-                        Style::default()
-                            .fg(palette::MUTED)
-                            .patch(self.pointer_style(MouseTarget::FormSave)),
-                    ),
-                    Span::styled(
-                        "Esc",
-                        Style::default()
-                            .fg(palette::BLUE)
-                            .bold()
-                            .patch(self.pointer_style(MouseTarget::FormCancel)),
-                    ),
-                    Span::styled(
-                        " cancel",
-                        Style::default()
-                            .fg(palette::MUTED)
-                            .patch(self.pointer_style(MouseTarget::FormCancel)),
-                    ),
-                ]));
-
-                // Float the form up from the bottom, sized to its content —
-                // the fixed 2-row help slot can't hold every field.
-                let height = (lines.len() as u16 + 2).min(area.height);
-                let form_area = Rect {
-                    x: area.x,
-                    y: area.bottom().saturating_sub(height),
-                    width: area.width,
-                    height,
-                };
-                Clear.render(form_area, buf);
-                Paragraph::new(lines.as_slice())
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(role::FOCUS))
-                            .title_style(Style::default().fg(role::FOCUS).bold())
-                            .title(title),
-                    )
-                    .render(form_area, buf);
-
-                let inner_x = form_area.x.saturating_add(1);
-                let inner_y = form_area.y.saturating_add(1);
-                let inner_width = form_area.width.saturating_sub(2);
-                let inner_height = form_area.height.saturating_sub(2);
-                for index in 0..FORM_LABELS.len().min(inner_height as usize) {
-                    self.hit_regions.borrow_mut().push(HitRegion {
-                        area: Rect {
-                            x: inner_x,
-                            y: inner_y.saturating_add(index as u16),
-                            width: inner_width,
-                            height: 1,
-                        },
-                        target: MouseTarget::FormField(index),
-                    });
-                }
-                let hint_row = (lines.len() - 1) as u16;
-                if hint_row < inner_height {
-                    let hint_y = inner_y.saturating_add(hint_row);
-                    let save_x = inner_x.saturating_add("  Tab/↑↓ next field  ".width() as u16);
-                    self.push_hit_region(
-                        save_x,
-                        hint_y,
-                        "Enter save  ".width() as u16,
-                        MouseTarget::FormSave,
-                    );
-                    self.push_hit_region(
-                        save_x.saturating_add("Enter save  ".width() as u16),
-                        hint_y,
-                        "Esc cancel".width() as u16,
-                        MouseTarget::FormCancel,
-                    );
+        if !matches!(self.mode, Mode::List) {
+            self.hit_regions
+                .borrow_mut()
+                .retain(|hit| !matches!(hit.target, MouseTarget::Server(_)));
+        }
+        // Footer feedback uses the same wrapped rectangles as its click targets.
+        for hit in self.hit_regions.borrow().iter() {
+            let style = self.pointer_style(hit.target);
+            for y in hit.area.y..hit.area.bottom() {
+                for x in hit.area.x..hit.area.right() {
+                    if let Some(cell) = buf.cell_mut((x, y)) {
+                        cell.set_style(style);
+                    }
                 }
             }
         }
     }
+}
+
+fn footer_hits(
+    modal: &Modal,
+    area: Rect,
+    hints: &[(&str, &str, Option<MouseTarget>)],
+) -> Vec<HitRegion> {
+    modal
+        .hint_areas(area)
+        .into_iter()
+        .zip(hints)
+        .filter_map(|(area, (_, _, target))| {
+            target
+                .filter(|_| area.width > 0 && area.height > 0)
+                .map(|target| HitRegion { area, target })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1033,6 +840,67 @@ mod tests {
             mouse(MouseEventKind::Up(MouseButton::Left), column, row),
             config,
         )
+    }
+
+    #[test]
+    fn every_mcp_page_uses_modal_chrome_and_matching_hits() {
+        let config = ProgrammerConfig::default();
+        let pages = [
+            (Mode::List, "MCP servers", "No MCP servers configured"),
+            (
+                Mode::ConfirmDelete("filesystem".into()),
+                "MCP servers",
+                "Delete MCP server 'filesystem'?",
+            ),
+            (Mode::Form(Form::default()), "Add MCP server", "next field"),
+            (
+                Mode::Form(Form {
+                    original: Some("filesystem".into()),
+                    error: Some("invalid command".into()),
+                    ..Form::default()
+                }),
+                "Edit MCP server",
+                "invalid command",
+            ),
+        ];
+        for (mode, title, detail) in pages {
+            let mut panel = McpPanel::new();
+            panel.mode = mode;
+            for area in [Rect::new(0, 0, 120, 32), Rect::new(3, 2, 65, 24)] {
+                let mut buffer = Buffer::empty(area);
+                panel.render(&config, None, area, &mut buffer);
+                let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+                assert!(text.contains(title), "{title}: {text}");
+                assert!(text.contains(detail), "{detail}: {text}");
+                let (modal, hints) = panel.modal(&config);
+                for (key, action, _) in &hints {
+                    assert!(
+                        text.contains(&format!("{key} {action}")),
+                        "missing {key} {action}: {text}"
+                    );
+                }
+                let layout = modal.layout(area);
+                for hit in panel.hit_regions.borrow().iter() {
+                    assert_eq!(hit.area.intersection(layout.frame), hit.area);
+                }
+                for (rectangle, (_, _, target)) in modal.hint_areas(area).into_iter().zip(hints) {
+                    if let Some(target) = target {
+                        assert!(
+                            panel
+                                .hit_regions
+                                .borrow()
+                                .iter()
+                                .any(|hit| hit.target == target && hit.area == rectangle)
+                        );
+                    }
+                }
+                if matches!(panel.mode, Mode::Form(_)) {
+                    assert!(text.contains(LIST_MARKER));
+                    assert!(text.contains('▏'));
+                    assert!(text.contains("env K=V (http: headers)"));
+                }
+            }
+        }
     }
 
     #[test]

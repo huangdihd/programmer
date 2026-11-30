@@ -15,6 +15,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap},
 };
 
+use super::modal::Modal;
 use super::panel_search::{PanelSearch, SearchKey};
 use crate::ui::{interaction::InteractionAnimation, theme::role};
 
@@ -746,10 +747,11 @@ mod tests {
             if mode == ActivityMode::SessionGraph {
                 press(&mut panel, KeyCode::Tab);
             }
-            render(&mut panel, 40, 12);
+            render(&mut panel, 40, 24);
             press(&mut panel, KeyCode::End);
             assert!(panel.details_scroll > 0);
-            assert!(render(&mut panel, 40, 12).contains("line 79"));
+            let screen = render(&mut panel, 40, 24);
+            assert!(screen.contains("line 79"), "{mode:?}\n{screen}");
             press(&mut panel, KeyCode::Home);
             assert_eq!(panel.details_scroll, 0);
         }

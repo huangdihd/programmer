@@ -219,8 +219,8 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         completion: CompletionKind::Model,
         help: &[HelpEntry {
             order: 0,
-            usage: "/model <provider/model>",
-            description: "Switch to a different model",
+            usage: "/model [provider/model]",
+            description: "Open the searchable model picker, or switch directly",
         }],
     },
     CommandSpec {
@@ -1836,7 +1836,10 @@ mod tests {
     #[test]
     fn command_catalog_preserves_help_order_and_text() {
         let expected = vec![
-            ("/model <provider/model>", "Switch to a different model"),
+            (
+                "/model [provider/model]",
+                "Open the searchable model picker, or switch directly",
+            ),
             (
                 "/mode <manual|auto|plan|yolo>",
                 "Set work mode (or cycle with Ctrl+T)",

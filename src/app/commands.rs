@@ -1767,6 +1767,7 @@ pub(crate) mod tests {
         ResetWithInfo,
         ClearedConversation,
         ProviderPanel,
+        ModelPanel,
         SkillsPanel,
         McpPanel,
         DiagnosticsPanel,
@@ -2379,9 +2380,71 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn model_picker_uses_command_switch_and_escape_does_not_cancel_turn() {
+        use crate::config::programmer_config::ProviderConfig;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = command_test_app().await;
+        app.config.providers.insert(
+            "test".into(),
+            ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: String::new(),
+                models: Some(vec!["old".into(), "new".into()]),
+                default_model: None,
+            },
+        );
+        app.provider_manager = crate::providers::ProviderManager::from_config(&app.config);
+        app.agent_loop.session.current_model = "test/old".into();
+        app.agent_loop.cancel.active_id = Some(OperationId(42));
+        let before = app.ui.conversation_panel.items_snapshot().len();
+        execute_command(&mut app, "/model").await;
+        assert!(app.ui.model_panel.is_some());
+        assert!(crate::app::events::has_blocking_surface(&app));
+        assert_eq!(app.ui.conversation_panel.items_snapshot().len(), before);
+        for code in [KeyCode::Char('n'), KeyCode::Enter] {
+            crate::app::events::handle_key_events(
+                &mut app,
+                KeyEvent::new(code, KeyModifiers::NONE),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(app.ui.model_panel.is_none());
+        assert_eq!(app.agent_loop.session.current_model, "test/new");
+        assert!(
+            format!("{:?}", app.ui.conversation_panel.items_snapshot().last())
+                .contains("switched to model: test/new")
+        );
+        let picker_message = format!("{:?}", app.ui.conversation_panel.items_snapshot().last());
+        let mut direct = command_test_app().await;
+        direct.config = app.config.clone();
+        direct.provider_manager = crate::providers::ProviderManager::from_config(&direct.config);
+        direct.agent_loop.session.current_model = "test/old".into();
+        execute_command(&mut direct, "/model test/new").await;
+        assert_eq!(
+            app.agent_loop.session.current_model,
+            direct.agent_loop.session.current_model
+        );
+        assert_eq!(
+            picker_message,
+            format!("{:?}", direct.ui.conversation_panel.items_snapshot().last())
+        );
+        execute_command(&mut app, "/m").await;
+        crate::app::events::handle_key_events(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        )
+        .await
+        .unwrap();
+        assert!(app.ui.model_panel.is_none());
+        assert_eq!(app.agent_loop.cancel.active_id, Some(OperationId(42)));
+        assert!(!app.agent_loop.cancel.active.is_cancelled());
+    }
+
+    #[tokio::test]
     async fn every_registered_command_has_an_observable_effect() {
         let cases = [
-            ("model", "/model", ExpectedCommandEffect::AppendedMessage),
+            ("model", "/model", ExpectedCommandEffect::ModelPanel),
             ("new", "/new", ExpectedCommandEffect::ResetWithInfo),
             (
                 "providers",
@@ -2480,6 +2543,7 @@ pub(crate) mod tests {
                     assert!(app.ui.conversation_panel.items_snapshot().is_empty())
                 }
                 ExpectedCommandEffect::ProviderPanel => assert!(app.ui.provider_panel.is_some()),
+                ExpectedCommandEffect::ModelPanel => assert!(app.ui.model_panel.is_some()),
                 ExpectedCommandEffect::SkillsPanel => assert!(app.ui.skills_panel.is_some()),
                 ExpectedCommandEffect::McpPanel => assert!(app.ui.mcp_panel.is_some()),
                 ExpectedCommandEffect::DiagnosticsPanel => {

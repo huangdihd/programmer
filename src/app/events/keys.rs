@@ -57,6 +57,20 @@ pub(crate) async fn handle_key_events(
         return Ok(());
     }
 
+    if let Some(panel) = app.ui.model_panel.as_mut() {
+        use crate::ui::components::model_panel::ModelAction;
+        panel.refresh(&app.provider_manager);
+        match panel.handle_key(key_event) {
+            ModelAction::Close => app.ui.model_panel = None,
+            ModelAction::Select(model) => {
+                app.ui.model_panel = None;
+                commands::execute_command(app, &format!("/model {model}")).await;
+            }
+            ModelAction::None => {}
+        }
+        return Ok(());
+    }
+
     // ---- Ctrl+Z while a command tool is running: keep its process alive as
     // a background task. Do this before modal routing so the foreground turn
     // can finish and the promoted task can appear in the sidebar immediately.
@@ -530,6 +544,7 @@ fn independent_overlay_owns_escape(app: &App<'_>) -> bool {
         || app.ui.rewind_panel.is_some()
         || app.ui.todo_panel.is_some()
         || app.ui.provider_panel.is_some()
+        || app.ui.model_panel.is_some()
         || app.ui.skills_panel.is_some()
         || app.ui.mcp_panel.is_some()
         || app.ui.diagnostics_panel.is_some()
@@ -1126,6 +1141,10 @@ pub(crate) fn handle_paste(app: &mut App<'_>, data: String) {
         return;
     }
     let data = data.replace("\r\n", "\n").replace('\r', "\n");
+    if let Some(panel) = app.ui.model_panel.as_mut() {
+        panel.handle_paste(&data);
+        return;
+    }
     if app.ui.agent_panel.is_some()
         || app.ui.rewind_panel.is_some()
         || app.ui.activity_page.is_some()

@@ -137,6 +137,7 @@ async fn handle_crossterm(
             handle_key_events(app, key_event).await?
         }
         crossterm::event::Event::Paste(data) => keys::handle_paste(app, data),
+        crossterm::event::Event::Mouse(_) if app.ui.model_panel.is_some() => {}
         crossterm::event::Event::Mouse(mouse)
             if app.ui.provider_panel.is_some()
                 || app.ui.skills_panel.is_some()
@@ -1073,6 +1074,7 @@ pub(crate) fn has_blocking_surface(app: &App<'_>) -> bool {
     app.agent_loop.pending_review.is_some()
         || app.ui.question_panel.is_some()
         || app.ui.provider_panel.is_some()
+        || app.ui.model_panel.is_some()
         || app.ui.skills_panel.is_some()
         || app.ui.mcp_panel.is_some()
         || app.ui.diagnostics_panel.is_some()
@@ -2102,12 +2104,15 @@ mod tests {
         ));
         app.agent_loop.cancel.active_id = Some(crate::cancel::OperationId(42));
         let original_input = app.ui.input_panel.get_content();
+        // The graph is drawn inside the centered modal; scroll over its first
+        // list row rather than a fixed screen corner.
+        let frame = crate::ui::components::modal::Modal::frame(area);
         super::handle_crossterm(
             &mut app,
             TerminalEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::ScrollDown,
-                column: 2,
-                row: 2,
+                column: frame.x + 3,
+                row: frame.y + 4,
                 modifiers: KeyModifiers::NONE,
             }),
         )

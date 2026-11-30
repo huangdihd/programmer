@@ -22,6 +22,8 @@ pub mod footer;
 pub mod input_panel;
 pub mod mcp_panel;
 pub mod messages;
+pub(crate) mod modal;
+pub(crate) mod model_panel;
 pub mod panel_search;
 pub mod provider_panel;
 pub mod question_panel;

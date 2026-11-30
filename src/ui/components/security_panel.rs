@@ -5,11 +5,12 @@
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 
-//! Full-screen security-profile management panel.
+//! Modal security-profile management panel.
 
 use crate::config::programmer_config::{ProgrammerConfig, validate_security_profile_name};
 use crate::security::policy::{AccessKind, PermissionEffect, PermissionRule};
 use crate::security::{SandboxMode, SecurityConfig};
+use crate::ui::components::modal::{LIST_MARKER, Modal, filter_line, form_row, selected_style};
 use crate::ui::components::panel_search::{PanelSearch, SearchKey};
 use crate::ui::interaction::InteractionAnimation;
 use crate::ui::markdown_theme::palette;
@@ -17,10 +18,10 @@ use crate::ui::theme::role;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use globset::Glob;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Widget};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph, Widget};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,10 +365,14 @@ impl SecurityPanel {
             }
         }
         match mouse.kind {
-            MouseEventKind::ScrollUp if self.pointer_over_list(mouse.column, mouse.row, area) => {
+            MouseEventKind::ScrollUp
+                if self.pointer_over_list(mouse.column, mouse.row, area, config) =>
+            {
                 return self.handle_key(KeyEvent::new(KeyCode::Up, mouse.modifiers), config);
             }
-            MouseEventKind::ScrollDown if self.pointer_over_list(mouse.column, mouse.row, area) => {
+            MouseEventKind::ScrollDown
+                if self.pointer_over_list(mouse.column, mouse.row, area, config) =>
+            {
                 return self.handle_key(KeyEvent::new(KeyCode::Down, mouse.modifiers), config);
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -464,85 +469,25 @@ impl SecurityPanel {
             return None;
         }
 
-        match &self.mode {
-            Mode::Name { error, .. } => {
-                let overlay = security_overlay(area, 2 + usize::from(error.is_some()));
-                let action_row = overlay.y + 2;
-                return (row == action_row).then(|| {
-                    hit_horizontal_target(
-                        column,
-                        overlay.x.saturating_add(1),
-                        &[
-                            ("Enter save  ", Some(MouseTarget::Save)),
-                            ("Esc cancel", Some(MouseTarget::Cancel)),
-                        ],
-                    )
-                })?;
-            }
-            Mode::ValueForm { error, .. } => {
-                let overlay = security_overlay(area, 2 + usize::from(error.is_some()));
-                let action_row = overlay.y + 2 + u16::from(error.is_some());
-                return (row == action_row).then(|| {
-                    hit_horizontal_target(
-                        column,
-                        overlay.x.saturating_add(1),
-                        &[
-                            ("Enter save  ", Some(MouseTarget::Save)),
-                            ("Esc cancel", Some(MouseTarget::Cancel)),
-                        ],
-                    )
-                })?;
-            }
-            Mode::RuleForm { error, .. } => {
-                let line_count = 4 + usize::from(error.is_some());
-                let overlay = security_overlay(area, line_count);
-                let inner = Block::default().borders(Borders::ALL).inner(overlay);
-                if inner.contains((column, row).into()) && row < inner.y.saturating_add(3) {
-                    return Some(MouseTarget::FormField(usize::from(row - inner.y)));
-                }
-                let action_row = inner.y + 3 + u16::from(error.is_some());
-                return (row == action_row).then(|| {
-                    hit_horizontal_target(
-                        column,
-                        inner.x,
-                        &[
-                            ("Tab/↑↓ field  ←→/Space change  ", None),
-                            ("Enter save  ", Some(MouseTarget::Save)),
-                            ("Esc cancel", Some(MouseTarget::Cancel)),
-                        ],
-                    )
-                })?;
-            }
-            Mode::ConfirmDelete(name) => {
-                let overlay = security_overlay(area, 2);
-                let action_row = overlay.y + 2;
-                if row != action_row {
-                    return None;
-                }
-                let blocked =
-                    config.security_profiles.len() == 1 || config.active_security_profile == *name;
-                return if blocked {
-                    hit_horizontal_target(
-                        column,
-                        overlay.x.saturating_add(1),
-                        &[("Esc back", Some(MouseTarget::Cancel))],
-                    )
-                } else {
-                    hit_horizontal_target(
-                        column,
-                        overlay.x.saturating_add(1),
-                        &[
-                            ("y yes  ", Some(MouseTarget::Save)),
-                            ("n no", Some(MouseTarget::Cancel)),
-                        ],
-                    )
-                };
-            }
-            _ => {}
+        let modal = self.modal(config);
+        let layout = modal.layout(area);
+        if let Some(index) = modal
+            .hint_areas(area)
+            .iter()
+            .position(|region| region.contains((column, row).into()))
+        {
+            return self.actions(config)[index].2;
         }
-
-        let chunks = panel_chunks(area);
-        let inner = Block::default().borders(Borders::ALL).inner(chunks[1]);
+        if layout.header.contains((column, row).into()) {
+            return Some(MouseTarget::Back);
+        }
+        let inner = layout.body;
+        if matches!(self.mode, Mode::RuleForm { .. })
+            && inner.contains((column, row).into())
+            && row < inner.y.saturating_add(3)
+        {
+            return Some(MouseTarget::FormField(usize::from(row - inner.y)));
+        }
         if inner.contains((column, row).into()) {
             let visible = usize::from(inner.height);
             if visible == 0 {
@@ -574,54 +519,23 @@ impl SecurityPanel {
                 _ => None,
             };
         }
-        if row != chunks[2].y {
-            return None;
-        }
-        match self.mode {
-            Mode::List => hit_horizontal_target(
-                column,
-                chunks[2].x,
-                &[
-                    ("Enter activate  ", Some(MouseTarget::Activate)),
-                    ("a clone  ", Some(MouseTarget::Primary)),
-                    ("e edit  ", Some(MouseTarget::Secondary)),
-                    ("r rename  ", Some(MouseTarget::Quaternary)),
-                    ("d delete  ", Some(MouseTarget::Tertiary)),
-                    ("/ search  ", Some(MouseTarget::Search)),
-                    ("q/Esc close", Some(MouseTarget::Back)),
-                ],
-            ),
-            Mode::Edit { .. } => hit_horizontal_target(
-                column,
-                chunks[2].x,
-                &[
-                    ("↑↓ select  ", None),
-                    ("←→/Space/Enter change/open  ", Some(MouseTarget::Primary)),
-                    ("Esc back", Some(MouseTarget::Back)),
-                ],
-            ),
-            Mode::Collection { .. } => hit_horizontal_target(
-                column,
-                chunks[2].x,
-                &[
-                    ("↑↓ select  ", None),
-                    ("a add  ", Some(MouseTarget::Primary)),
-                    ("e/Enter edit  ", Some(MouseTarget::Secondary)),
-                    ("d delete  ", Some(MouseTarget::Tertiary)),
-                    ("Esc back", Some(MouseTarget::Back)),
-                ],
-            ),
-            _ => None,
-        }
+        None
     }
 
-    fn pointer_over_list(&self, column: u16, row: u16, area: Rect) -> bool {
+    fn pointer_over_list(
+        &self,
+        column: u16,
+        row: u16,
+        area: Rect,
+        config: &ProgrammerConfig,
+    ) -> bool {
         matches!(
             self.mode,
             Mode::List | Mode::Edit { .. } | Mode::Collection { .. }
-        ) && Block::default()
-            .borders(Borders::ALL)
-            .inner(panel_chunks(area)[1])
+        ) && self
+            .modal(config)
+            .layout(area)
+            .body
             .contains((column, row).into())
     }
 
@@ -643,25 +557,6 @@ impl SecurityPanel {
         } else {
             None
         }
-    }
-
-    fn action_key(&self, label: &'static str, target: MouseTarget) -> Span<'static> {
-        Span::styled(
-            label,
-            Style::default()
-                .fg(palette::BLUE)
-                .bold()
-                .patch(self.mouse_style(target).unwrap_or_default()),
-        )
-    }
-
-    fn action_hint(&self, label: &'static str, target: MouseTarget) -> Span<'static> {
-        Span::styled(
-            label,
-            Style::default()
-                .fg(palette::MUTED)
-                .patch(self.mouse_style(target).unwrap_or_default()),
-        )
     }
 
     fn filtered_names(&self, config: &ProgrammerConfig) -> Vec<String> {
@@ -1177,54 +1072,180 @@ impl SecurityPanel {
         }
     }
 
-    pub fn render(&self, config: &ProgrammerConfig, area: Rect, buf: &mut Buffer) {
-        Clear.render(area, buf);
-        let chunks = panel_chunks(area);
-
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                " Security profiles ",
-                Style::default().fg(role::HEADING).bold(),
-            ),
-            Span::styled(
-                format!(
-                    "{} configured · active: {}",
-                    config.security_profiles.len(),
-                    config.active_security_profile
-                ),
-                Style::default().fg(palette::FAINT),
-            ),
-        ]))
-        .render(chunks[0], buf);
-
+    fn actions(
+        &self,
+        config: &ProgrammerConfig,
+    ) -> Vec<(&'static str, &'static str, Option<MouseTarget>)> {
+        use MouseTarget::*;
         match &self.mode {
-            Mode::List | Mode::Name { .. } | Mode::ConfirmDelete(_) => {
-                self.render_list(config, chunks[1], buf)
+            Mode::List => vec![
+                ("Enter", "activate", Some(Activate)),
+                ("a", "clone", Some(Primary)),
+                ("e", "edit", Some(Secondary)),
+                ("r", "rename", Some(Quaternary)),
+                ("d", "delete", Some(Tertiary)),
+                ("/", "search", Some(Search)),
+                ("q/Esc", "close", Some(Back)),
+            ],
+            Mode::Edit { .. } => vec![
+                ("↑↓", "select", None),
+                ("←→/Space/Enter", "change/open", Some(Primary)),
+                ("Esc", "back", Some(Back)),
+            ],
+            Mode::Collection { .. } => vec![
+                ("↑↓", "select", None),
+                ("a", "add", Some(Primary)),
+                ("e/Enter", "edit", Some(Secondary)),
+                ("d", "delete", Some(Tertiary)),
+                ("Esc", "back", Some(Back)),
+            ],
+            Mode::ConfirmDelete(name)
+                if config.security_profiles.len() == 1
+                    || config.active_security_profile == *name =>
+            {
+                vec![("Esc", "back", Some(Cancel))]
             }
-            Mode::Edit { name, selected } => {
-                self.render_editor(config, name, *selected, chunks[1], buf)
+            Mode::ConfirmDelete(_) => vec![("y", "yes", Some(Save)), ("n", "no", Some(Cancel))],
+            Mode::RuleForm { .. } => vec![
+                ("Tab/↑↓", "field", None),
+                ("←→/Space", "change", None),
+                ("Enter", "save", Some(Save)),
+                ("Esc", "cancel", Some(Cancel)),
+            ],
+            _ => vec![
+                ("Enter", "save", Some(Save)),
+                ("Esc", "cancel", Some(Cancel)),
+            ],
+        }
+    }
+
+    fn modal(&self, config: &ProgrammerConfig) -> Modal {
+        let title = match &self.mode {
+            Mode::List => "Security profiles".to_string(),
+            Mode::Edit { name, .. } => format!("Edit {name}"),
+            Mode::Collection { name, kind, .. } => format!("{} · {name}", kind.title()),
+            Mode::Name {
+                action: NameAction::Create { .. },
+                ..
+            } => "Clone security profile".into(),
+            Mode::Name { .. } => "Rename security profile".into(),
+            Mode::ConfirmDelete(_) => "Delete security profile".into(),
+            Mode::ValueForm { kind, original, .. } => format!(
+                "{} {}",
+                if original.is_some() { "Edit" } else { "Add" },
+                kind.singular()
+            ),
+            Mode::RuleForm { original, .. } => format!(
+                "{} permission rule",
+                if original.is_some() { "Edit" } else { "Add" }
+            ),
+        };
+        let mut modal = Modal::new(title)
+            .close_hint(if matches!(self.mode, Mode::List) {
+                "Esc close"
+            } else {
+                "Esc back"
+            })
+            .hints(
+                self.actions(config)
+                    .into_iter()
+                    .map(|(key, action, _)| (key, action)),
+            );
+        if matches!(self.mode, Mode::List) {
+            modal = modal.subtitle(format!(
+                "{} configured · active: {}",
+                config.security_profiles.len(),
+                config.active_security_profile
+            ));
+            if self.search.is_active() || !self.search.query().is_empty() {
+                modal = modal.notice(filter_line(
+                    self.search.query(),
+                    self.filtered_names(config).len(),
+                    config.security_profiles.len(),
+                ));
             }
+        }
+        let error = match &self.mode {
+            Mode::Name { error, .. }
+            | Mode::ValueForm { error, .. }
+            | Mode::RuleForm { error, .. } => error.as_ref(),
+            _ => None,
+        };
+        if let Some(error) = error {
+            modal = modal.notice(Line::from(Span::styled(
+                error.clone(),
+                Style::default().fg(palette::RED),
+            )));
+        }
+        modal
+    }
+
+    pub fn render(&self, config: &ProgrammerConfig, area: Rect, buf: &mut Buffer) {
+        let modal = self.modal(config);
+        let body = modal.render(area, buf).body;
+        for ((key, action, target), region) in
+            self.actions(config).into_iter().zip(modal.hint_areas(area))
+        {
+            if let Some(style) = target.and_then(|target| self.mouse_style(target)) {
+                Paragraph::new(format!("{key} {action}"))
+                    .style(style)
+                    .render(region, buf);
+            }
+        }
+        match &self.mode {
+            Mode::List => self.render_list(config, body, buf),
+            Mode::Edit { name, selected } => self.render_editor(config, name, *selected, body, buf),
             Mode::Collection {
                 name,
                 kind,
                 selected,
-            } => self.render_collection(config, name, *kind, *selected, chunks[1], buf),
-            Mode::ValueForm {
-                name,
-                kind,
-                original,
+            } => self.render_collection(config, name, *kind, *selected, body, buf),
+            Mode::Name { value, .. } => {
+                Paragraph::new(form_row("Name", value, true, 10)).render(body, buf)
+            }
+            Mode::ValueForm { kind, value, .. } => {
+                Paragraph::new(form_row(&capitalize(kind.singular()), value, true, 10))
+                    .render(body, buf)
+            }
+            Mode::RuleForm {
+                operation,
+                effect,
+                pattern,
+                focus,
                 ..
-            } => self.render_collection(config, name, *kind, original.unwrap_or(0), chunks[1], buf),
-            Mode::RuleForm { name, original, .. } => self.render_collection(
-                config,
-                name,
-                CollectionKind::Rules,
-                original.unwrap_or(0),
-                chunks[1],
-                buf,
-            ),
+            } => {
+                let fields = [
+                    ("Operation", access_label(*operation)),
+                    ("Effect", effect_label(*effect)),
+                    ("Pattern", pattern.as_str()),
+                ];
+                let lines: Vec<_> = fields
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, value))| {
+                        let line = form_row(label, value, index == *focus, 10);
+                        if let Some(style) = self.mouse_style(MouseTarget::FormField(index)) {
+                            line.style(style)
+                        } else {
+                            line
+                        }
+                    })
+                    .collect();
+                Paragraph::new(lines).render(body, buf);
+            }
+            Mode::ConfirmDelete(name) => {
+                let message = if config.security_profiles.len() == 1 {
+                    "The last profile cannot be deleted.".to_string()
+                } else if config.active_security_profile == *name {
+                    "Activate another profile before deleting this one.".to_string()
+                } else {
+                    format!("Delete security profile '{name}'?")
+                };
+                Paragraph::new(message)
+                    .style(Style::default().fg(palette::YELLOW))
+                    .render(body, buf);
+            }
         }
-        self.render_help(config, chunks[2], area, buf);
     }
 
     fn render_list(&self, config: &ProgrammerConfig, area: Rect, buf: &mut Buffer) {
@@ -1270,18 +1291,8 @@ impl SecurityPanel {
         }
         ratatui::widgets::StatefulWidget::render(
             List::new(items)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(role::BORDER)),
-                )
-                .highlight_symbol("❯")
-                .highlight_style(
-                    Style::default()
-                        .fg(role::SELECTION_TEXT)
-                        .bg(role::SELECTION_BG)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                .highlight_symbol(LIST_MARKER)
+                .highlight_style(selected_style()),
             area,
             buf,
             &mut state,
@@ -1327,19 +1338,8 @@ impl SecurityPanel {
         state.select(Some(selected));
         ratatui::widgets::StatefulWidget::render(
             List::new(items)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(role::BORDER))
-                        .title(format!(" Edit {name} ")),
-                )
-                .highlight_symbol("❯")
-                .highlight_style(
-                    Style::default()
-                        .fg(role::SELECTION_TEXT)
-                        .bg(role::SELECTION_BG)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                .highlight_symbol(LIST_MARKER)
+                .highlight_style(selected_style()),
             area,
             buf,
             &mut state,
@@ -1385,288 +1385,12 @@ impl SecurityPanel {
         }
         ratatui::widgets::StatefulWidget::render(
             List::new(items)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(role::BORDER))
-                        .title(format!(" {} · {name} ", kind.title())),
-                )
-                .highlight_symbol("❯")
-                .highlight_style(
-                    Style::default()
-                        .fg(role::SELECTION_TEXT)
-                        .bg(role::SELECTION_BG)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                .highlight_symbol(LIST_MARKER)
+                .highlight_style(selected_style()),
             area,
             buf,
             &mut state,
         );
-    }
-
-    fn render_help(
-        &self,
-        config: &ProgrammerConfig,
-        bottom: Rect,
-        full_area: Rect,
-        buf: &mut Buffer,
-    ) {
-        match &self.mode {
-            Mode::List => {
-                Paragraph::new(Line::from(vec![
-                    self.action_key("Enter", MouseTarget::Activate),
-                    self.action_hint(" activate  ", MouseTarget::Activate),
-                    self.action_key("a", MouseTarget::Primary),
-                    self.action_hint(" clone  ", MouseTarget::Primary),
-                    self.action_key("e", MouseTarget::Secondary),
-                    self.action_hint(" edit  ", MouseTarget::Secondary),
-                    self.action_key("r", MouseTarget::Quaternary),
-                    self.action_hint(" rename  ", MouseTarget::Quaternary),
-                    self.action_key("d", MouseTarget::Tertiary),
-                    self.action_hint(" delete  ", MouseTarget::Tertiary),
-                    self.action_key("/", MouseTarget::Search),
-                    self.action_hint(" search  ", MouseTarget::Search),
-                    self.action_key("q/Esc", MouseTarget::Back),
-                    self.action_hint(" close", MouseTarget::Back),
-                ]))
-                .render(bottom, buf);
-            }
-            Mode::Edit { .. } => {
-                Paragraph::new(Line::from(vec![
-                    key("↑↓"),
-                    hint(" select  "),
-                    self.action_key("←→/Space/Enter", MouseTarget::Primary),
-                    self.action_hint(" change/open  ", MouseTarget::Primary),
-                    self.action_key("Esc", MouseTarget::Back),
-                    self.action_hint(" back", MouseTarget::Back),
-                ]))
-                .render(bottom, buf);
-            }
-            Mode::Collection { .. } => {
-                Paragraph::new(Line::from(vec![
-                    key("↑↓"),
-                    hint(" select  "),
-                    self.action_key("a", MouseTarget::Primary),
-                    self.action_hint(" add  ", MouseTarget::Primary),
-                    self.action_key("e/Enter", MouseTarget::Secondary),
-                    self.action_hint(" edit  ", MouseTarget::Secondary),
-                    self.action_key("d", MouseTarget::Tertiary),
-                    self.action_hint(" delete  ", MouseTarget::Tertiary),
-                    self.action_key("Esc", MouseTarget::Back),
-                    self.action_hint(" back", MouseTarget::Back),
-                ]))
-                .render(bottom, buf);
-            }
-            Mode::ValueForm {
-                kind,
-                original,
-                value,
-                error,
-                ..
-            } => {
-                let action = if original.is_some() { "Edit" } else { "Add" };
-                let mut lines = vec![Line::from(vec![
-                    Span::styled(
-                        format!(" {}: ", capitalize(kind.singular())),
-                        Style::default().fg(palette::MUTED),
-                    ),
-                    Span::styled(value, Style::default().fg(palette::TEXT)),
-                    Span::styled("▏", Style::default().fg(palette::BLUE)),
-                ])];
-                if let Some(error) = error {
-                    lines.push(Line::from(Span::styled(
-                        format!(" {error}"),
-                        Style::default().fg(palette::RED),
-                    )));
-                }
-                lines.push(Line::from(vec![
-                    self.action_key("Enter", MouseTarget::Save),
-                    self.action_hint(" save  ", MouseTarget::Save),
-                    self.action_key("Esc", MouseTarget::Cancel),
-                    self.action_hint(" cancel", MouseTarget::Cancel),
-                ]));
-                render_overlay(
-                    &format!(" {action} {} ", kind.singular()),
-                    lines,
-                    full_area,
-                    buf,
-                );
-            }
-            Mode::RuleForm {
-                original,
-                operation,
-                effect,
-                pattern,
-                focus,
-                error,
-                ..
-            } => {
-                let action = if original.is_some() { "Edit" } else { "Add" };
-                let fields = [
-                    ("Operation", access_label(*operation).to_string()),
-                    ("Effect", effect_label(*effect).to_string()),
-                    ("Pattern", pattern.clone()),
-                ];
-                let mut lines = fields
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (label, value))| {
-                        let selected = index == *focus;
-                        let line = Line::from(vec![
-                            Span::styled(
-                                if selected { "❯ " } else { "  " },
-                                Style::default().fg(palette::BLUE),
-                            ),
-                            Span::styled(
-                                format!("{label:<10}: "),
-                                if selected {
-                                    Style::default().fg(palette::BLUE).bold()
-                                } else {
-                                    Style::default().fg(palette::MUTED)
-                                },
-                            ),
-                            Span::styled(
-                                if value.is_empty() {
-                                    "(empty)".to_string()
-                                } else {
-                                    value
-                                },
-                                Style::default().fg(palette::TEXT),
-                            ),
-                            Span::styled(
-                                if selected && index == 2 { "▏" } else { "" },
-                                Style::default().fg(palette::BLUE),
-                            ),
-                        ]);
-                        if let Some(style) = self.mouse_style(MouseTarget::FormField(index)) {
-                            line.style(style)
-                        } else {
-                            line
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(error) = error {
-                    lines.push(Line::from(Span::styled(
-                        format!(" {error}"),
-                        Style::default().fg(palette::RED),
-                    )));
-                }
-                lines.push(Line::from(vec![
-                    key("Tab/↑↓"),
-                    hint(" field  "),
-                    key("←→/Space"),
-                    hint(" change  "),
-                    self.action_key("Enter", MouseTarget::Save),
-                    self.action_hint(" save  ", MouseTarget::Save),
-                    self.action_key("Esc", MouseTarget::Cancel),
-                    self.action_hint(" cancel", MouseTarget::Cancel),
-                ]));
-                render_overlay(
-                    &format!(" {action} permission rule "),
-                    lines,
-                    full_area,
-                    buf,
-                );
-            }
-            Mode::Name {
-                action,
-                value,
-                error,
-            } => {
-                let title = match action {
-                    NameAction::Create { .. } => " Clone security profile ",
-                    NameAction::Rename { .. } => " Rename security profile ",
-                };
-                let mut lines = vec![
-                    Line::from(vec![
-                        Span::styled(" Name: ", Style::default().fg(palette::MUTED)),
-                        Span::styled(value, Style::default().fg(palette::TEXT)),
-                        Span::styled("▏", Style::default().fg(palette::BLUE)),
-                    ]),
-                    Line::from(vec![
-                        self.action_key("Enter", MouseTarget::Save),
-                        self.action_hint(" save  ", MouseTarget::Save),
-                        self.action_key("Esc", MouseTarget::Cancel),
-                        self.action_hint(" cancel", MouseTarget::Cancel),
-                    ]),
-                ];
-                if let Some(error) = error {
-                    lines.push(Line::from(Span::styled(
-                        format!(" {error}"),
-                        Style::default().fg(palette::RED),
-                    )));
-                }
-                render_overlay(title, lines, full_area, buf);
-            }
-            Mode::ConfirmDelete(name) => {
-                let blocked =
-                    config.security_profiles.len() == 1 || config.active_security_profile == *name;
-                let message = if config.security_profiles.len() == 1 {
-                    "The last profile cannot be deleted.".to_string()
-                } else if config.active_security_profile == *name {
-                    "Activate another profile before deleting this one.".to_string()
-                } else {
-                    format!("Delete security profile '{name}'?")
-                };
-                let mut lines = vec![Line::from(Span::styled(
-                    message,
-                    Style::default().fg(palette::YELLOW).bold(),
-                ))];
-                if !blocked {
-                    lines.push(Line::from(vec![
-                        self.action_key("y", MouseTarget::Save),
-                        self.action_hint(" yes  ", MouseTarget::Save),
-                        self.action_key("n", MouseTarget::Cancel),
-                        self.action_hint(" no", MouseTarget::Cancel),
-                    ]));
-                } else {
-                    lines.push(Line::from(vec![
-                        self.action_key("Esc", MouseTarget::Cancel),
-                        self.action_hint(" back", MouseTarget::Cancel),
-                    ]));
-                }
-                render_overlay(" Delete security profile ", lines, full_area, buf);
-            }
-        }
-    }
-}
-
-fn hit_horizontal_target(
-    column: u16,
-    start: u16,
-    spans: &[(&str, Option<MouseTarget>)],
-) -> Option<MouseTarget> {
-    let x = column.checked_sub(start)?;
-    let mut offset = 0_u16;
-    for (text, target) in spans {
-        let width = Line::from(*text).width().min(usize::from(u16::MAX)) as u16;
-        if x >= offset && x < offset.saturating_add(width) {
-            return *target;
-        }
-        offset = offset.saturating_add(width);
-    }
-    None
-}
-
-fn panel_chunks(area: Rect) -> std::rc::Rc<[Rect]> {
-    Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(5),
-            Constraint::Length(2),
-        ])
-        .split(area)
-}
-
-fn security_overlay(area: Rect, line_count: usize) -> Rect {
-    let width = area.width.saturating_sub(4).min(64);
-    let height = (line_count as u16 + 2).min(area.height);
-    Rect {
-        x: area.x + area.width.saturating_sub(width) / 2,
-        y: area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
     }
 }
 
@@ -1739,28 +1463,6 @@ fn capitalize(value: &str) -> String {
     }
 }
 
-fn key(label: &'static str) -> Span<'static> {
-    Span::styled(label, Style::default().fg(palette::BLUE).bold())
-}
-
-fn hint(label: &'static str) -> Span<'static> {
-    Span::styled(label, Style::default().fg(palette::MUTED))
-}
-
-fn render_overlay(title: &str, lines: Vec<Line<'_>>, area: Rect, buf: &mut Buffer) {
-    let overlay = security_overlay(area, lines.len());
-    Clear.render(overlay, buf);
-    Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(role::FOCUS))
-                .title_style(Style::default().fg(role::FOCUS).bold())
-                .title(title),
-        )
-        .render(overlay, buf);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1783,14 +1485,15 @@ mod tests {
     #[test]
     fn mouse_requires_matching_release_and_scopes_wheel_to_list() {
         let area = Rect::new(0, 0, 120, 12);
-        let chunks = panel_chunks(area);
-        let list = Block::default().borders(Borders::ALL).inner(chunks[1]);
+
         let mut config = ProgrammerConfig::default();
         config.normalize_security_profiles();
         config
             .security_profiles
             .insert("network".to_string(), SecurityConfig::default());
         let mut panel = SecurityPanel::new();
+        let layout = panel.modal(&config).layout(area);
+        let list = layout.body;
 
         assert_eq!(
             panel.handle_mouse(mouse(MouseEventKind::ScrollDown, 0, 0), area, &mut config),
@@ -1807,7 +1510,7 @@ mod tests {
         );
         assert_eq!(panel.selected, 1);
 
-        let footer = chunks[2];
+        let footer = panel.modal(&config).layout(area).footer;
         let clone_x = footer.x + "Enter activate  ".width() as u16;
         let edit_x = clone_x + "a clone  ".width() as u16;
         panel.handle_mouse(
@@ -1829,13 +1532,6 @@ mod tests {
     #[test]
     fn mouse_delete_only_confirms_on_matching_button_release() {
         let area = Rect::new(0, 0, 120, 12);
-        let chunks = panel_chunks(area);
-        let footer = chunks[2];
-        let delete_x = footer.x
-            + ("Enter activate  ".width()
-                + "a clone  ".width()
-                + "e edit  ".width()
-                + "r rename  ".width()) as u16;
         let mut config = ProgrammerConfig::default();
         config.normalize_security_profiles();
         config
@@ -1843,6 +1539,8 @@ mod tests {
             .insert("network".to_string(), SecurityConfig::default());
         let mut panel = SecurityPanel::new();
         panel.selected = 1;
+        let footer = panel.modal(&config).layout(area).footer;
+        let delete_x = panel.modal(&config).hint_areas(area)[4].x;
 
         panel.handle_mouse(
             mouse(MouseEventKind::Down(MouseButton::Left), delete_x, footer.y),
@@ -1859,10 +1557,10 @@ mod tests {
         );
         assert!(matches!(panel.mode, Mode::ConfirmDelete(_)));
 
-        let overlay = security_overlay(area, 2);
-        let yes_x = overlay.x + 1;
-        let no_x = yes_x + "y yes  ".width() as u16;
-        let action_y = overlay.y + 2;
+        let regions = panel.modal(&config).hint_areas(area);
+        let yes_x = regions[0].x;
+        let no_x = regions[1].x;
+        let action_y = regions[0].y;
         panel.handle_mouse(
             mouse(MouseEventKind::Down(MouseButton::Left), yes_x, action_y),
             area,
@@ -1909,15 +1607,15 @@ mod tests {
             },
             ..SecurityPanel::new()
         };
-        let overlay = security_overlay(area, 3);
+        let footer = panel.modal(&config).layout(area).footer;
         assert_eq!(
-            panel.mouse_target(overlay.x + 1, overlay.y + 3, area, &config),
+            panel.mouse_target(footer.x, footer.y, area, &config),
             Some(MouseTarget::Save)
         );
         assert_eq!(
             panel.mouse_target(
-                overlay.x + 1 + "Enter save  ".width() as u16,
-                overlay.y + 3,
+                footer.x + "Enter save  ".width() as u16,
+                footer.y,
                 area,
                 &config,
             ),
@@ -2122,6 +1820,133 @@ mod tests {
             PanelAction::Apply
         );
         assert!(config.security.sandbox.writable_paths.is_empty());
+    }
+
+    #[test]
+    fn modal_subpages_render_and_keep_wrapped_footer_targets_aligned() {
+        let mut config = ProgrammerConfig::default();
+        config.normalize_security_profiles();
+        config
+            .security_profiles
+            .insert("other".into(), SecurityConfig::default());
+        let modes = vec![
+            Mode::List,
+            Mode::Edit {
+                name: "default".into(),
+                selected: 0,
+            },
+            Mode::Collection {
+                name: "default".into(),
+                kind: CollectionKind::Rules,
+                selected: 0,
+            },
+            Mode::Name {
+                action: NameAction::Create {
+                    template: SecurityConfig::default(),
+                },
+                value: "new".into(),
+                error: None,
+            },
+            Mode::Name {
+                action: NameAction::Rename {
+                    original: "default".into(),
+                },
+                value: "renamed".into(),
+                error: Some("invalid name".into()),
+            },
+            Mode::ValueForm {
+                name: "default".into(),
+                kind: CollectionKind::WritablePaths,
+                original: None,
+                value: "/tmp".into(),
+                error: Some("invalid path".into()),
+            },
+            Mode::RuleForm {
+                name: "default".into(),
+                original: None,
+                operation: AccessKind::Read,
+                effect: PermissionEffect::Allow,
+                pattern: "**".into(),
+                focus: 2,
+                error: Some("invalid glob".into()),
+            },
+            Mode::ConfirmDelete("default".into()),
+            Mode::ConfirmDelete("other".into()),
+        ];
+        for mode in modes {
+            let panel = SecurityPanel {
+                mode,
+                ..SecurityPanel::new()
+            };
+            for width in [36, 80, 160] {
+                let area = Rect::new(3, 2, width, 30);
+                let modal = panel.modal(&config);
+                let layout = modal.layout(area);
+                let mut buffer = Buffer::empty(area);
+                panel.render(&config, area, &mut buffer);
+                for ((key, _, target), region) in panel
+                    .actions(&config)
+                    .into_iter()
+                    .zip(modal.hint_areas(area))
+                {
+                    assert_eq!(
+                        panel.mouse_target(region.x, region.y, area, &config),
+                        target
+                    );
+                    assert_eq!(
+                        buffer[(region.x, region.y)].symbol(),
+                        key.chars().next().unwrap().to_string()
+                    );
+                }
+                assert_eq!(
+                    panel.mouse_target(area.right(), area.y, area, &config),
+                    None
+                );
+                if matches!(panel.mode, Mode::Name { .. } | Mode::ValueForm { .. }) {
+                    assert_eq!(buffer[(layout.body.x, layout.body.y)].symbol(), "›");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rule_field_click_changes_focus_and_filter_notice_keeps_list_hits_aligned() {
+        let mut config = ProgrammerConfig::default();
+        config.normalize_security_profiles();
+        let area = Rect::new(0, 0, 60, 24);
+        let mut panel = SecurityPanel {
+            mode: Mode::RuleForm {
+                name: "default".into(),
+                original: None,
+                operation: AccessKind::Read,
+                effect: PermissionEffect::Allow,
+                pattern: "**".into(),
+                focus: 0,
+                error: None,
+            },
+            ..SecurityPanel::new()
+        };
+        let body = panel.modal(&config).layout(area).body;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            panel.handle_mouse(mouse(kind, body.x, body.y + 2), area, &mut config);
+        }
+        assert!(matches!(panel.mode, Mode::RuleForm { focus: 2, .. }));
+        panel.mode = Mode::List;
+        panel.handle_key(key_event(KeyCode::Char('/')), &mut config);
+        panel.handle_key(key_event(KeyCode::Char('d')), &mut config);
+        let layout = panel.modal(&config).layout(area);
+        let mut buffer = Buffer::empty(area);
+        panel.render(&config, area, &mut buffer);
+        let notice = layout.notice.unwrap();
+        assert_eq!(buffer[(notice.x, notice.y)].symbol(), "f");
+        assert_eq!(
+            panel.mouse_target(layout.body.x, layout.body.y, area, &config),
+            Some(MouseTarget::Row(0))
+        );
+        assert_eq!(panel.mouse_target(notice.x, notice.y, area, &config), None);
     }
 
     #[test]

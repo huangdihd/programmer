@@ -48,6 +48,14 @@ pub struct PanelSearch {
 }
 
 impl PanelSearch {
+    pub(crate) fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
     /// Handle a key while the owning panel is in its list mode.
     pub fn handle_key(&mut self, key: KeyEvent) -> SearchKey {
         if self.active {
@@ -129,14 +137,6 @@ impl PanelSearch {
                 Style::default().fg(palette::FAINT),
             ),
         ]))
-    }
-
-    /// Help-bar spans advertising the search key.
-    pub fn help_spans() -> [Span<'static>; 2] {
-        [
-            Span::styled("/", Style::default().fg(palette::BLUE).bold()),
-            Span::styled(" search  ", Style::default().fg(palette::MUTED)),
-        ]
     }
 }
 

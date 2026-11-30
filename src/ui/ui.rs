@@ -601,7 +601,8 @@ impl App<'_> {
             self.ui.clear_pointer_feedback();
             self.ui.conversation_panel.clear_pointer_feedback();
         }
-        let full_screen_surface = self.ui.provider_panel.is_some()
+        let full_screen_surface = self.ui.model_panel.is_some()
+            || self.ui.provider_panel.is_some()
             || self.ui.rewind_panel.is_some()
             || self.ui.skills_panel.is_some()
             || self.ui.mcp_panel.is_some()
@@ -613,6 +614,11 @@ impl App<'_> {
         if full_screen_surface {
             self.ui.clear_pointer_feedback();
             self.ui.conversation_panel.clear_pointer_feedback();
+        }
+        if let Some(panel) = &mut self.ui.model_panel {
+            panel.refresh(&self.provider_manager);
+            panel.render(area, buf);
+            return;
         }
         if let Some(panel) = &self.ui.provider_panel {
             panel.render(&self.config, &self.provider_manager, area, buf);

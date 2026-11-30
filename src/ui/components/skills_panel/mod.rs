@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Full-screen skills management panel.
+//! Skills management modal.
 //!
 //! Opened with `/skill manage` inside the app. Lists every discovered skill
 //! and lets the user activate/deactivate them. Skills themselves are read-only
@@ -24,18 +24,18 @@
 
 use crate::skills::SkillRegistry;
 use crate::skills::skill::SkillSource;
+use crate::ui::components::modal::{LIST_MARKER, Modal, filter_line, selected_style};
 use crate::ui::components::panel_search::{PanelSearch, SearchKey};
 use crate::ui::interaction::InteractionAnimation;
 use crate::ui::markdown_theme::palette;
 use crate::ui::theme::role;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Widget};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph, Widget};
 use std::cell::{Cell, RefCell};
-use unicode_width::UnicodeWidthStr;
 
 /// What the app should do after the panel handled a key.
 #[derive(Debug, PartialEq)]
@@ -243,16 +243,6 @@ impl SkillsPanel {
     }
 
     pub fn render(&self, registry: &SkillRegistry, area: Rect, buf: &mut Buffer) {
-        Clear.render(area, buf);
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Min(3),
-                Constraint::Length(2),
-            ])
-            .split(area);
-
         let total = registry.names().len();
         let active_count = registry
             .names()
@@ -261,23 +251,24 @@ impl SkillsPanel {
             .count();
         let names = self.filtered_names(registry);
 
-        // -- Title --
-        Paragraph::new(Line::from(vec![
-            Span::styled("Skills", Style::default().fg(role::SECTION_SKILLS).bold()),
-            Span::styled(
-                format!("  ({total} installed, {active_count} active)"),
-                Style::default().fg(palette::MUTED).italic(),
-            ),
-        ]))
-        .render(chunks[0], buf);
+        let modal = Modal::new("Skills")
+            .subtitle(format!("{total} installed, {active_count} active"))
+            .hints([
+                ("↑↓", "navigate"),
+                ("Space/Enter", "toggle"),
+                ("/", "search"),
+                ("c", "clear all"),
+                ("q/Esc", "close"),
+            ]);
+        let modal = if self.search.is_active() || self.search.is_filtering() {
+            modal.notice(filter_line(self.search.query(), names.len(), total))
+        } else {
+            modal
+        };
+        let layout = modal.render(area, buf);
+        let chunks = [layout.header, layout.body, layout.footer];
 
-        let mut list_block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(role::BORDER));
-        if let Some(title) = self.search.block_title(names.len(), total) {
-            list_block = list_block.title(title);
-        }
-
+        let mut list_offset = 0;
         // -- Skill list --
         if names.is_empty() {
             let message = if total > 0 {
@@ -302,9 +293,7 @@ impl SkillsPanel {
                     )),
                 ]
             };
-            Paragraph::new(message)
-                .block(list_block)
-                .render(chunks[1], buf);
+            Paragraph::new(message).render(chunks[1], buf);
         } else {
             let items: Vec<ListItem> = names
                 .iter()
@@ -315,7 +304,7 @@ impl SkillsPanel {
                         .map(|s| (s.description.clone(), source_label(&s.source)))
                         .unwrap_or_default();
 
-                    let marker = if is_active { "◉ " } else { "○ " };
+                    let marker = if is_active { "● " } else { "○ " };
                     let name_style = if is_active {
                         Style::default().fg(palette::GREEN).bold()
                     } else {
@@ -323,90 +312,57 @@ impl SkillsPanel {
                     };
                     let mut first = vec![
                         Span::styled(marker, name_style),
-                        Span::styled((*name).clone(), name_style),
+                        Span::styled((*name).clone(), Style::default().fg(palette::TEXT)),
                     ];
-                    if is_active {
-                        first.push(Span::styled(
-                            "  [active]",
-                            Style::default().fg(palette::GREEN),
-                        ));
-                    }
                     first.push(Span::styled(
                         format!("  · {source}"),
                         Style::default().fg(palette::FAINT),
                     ));
                     let second = Line::from(Span::styled(
-                        format!("    {}", truncate(&desc, 90)),
+                        format!("  {}", truncate(&desc, 90)),
                         Style::default().fg(palette::MUTED),
                     ));
                     ListItem::new(vec![Line::from(first), second])
                 })
                 .collect();
             let list = List::new(items)
-                .block(list_block)
-                .highlight_style(
-                    Style::default()
-                        .fg(role::SELECTION_TEXT)
-                        .bg(role::SELECTION_BG)
-                        .add_modifier(Modifier::BOLD),
-                )
-                .highlight_symbol("❯ ");
+                .highlight_style(selected_style())
+                .highlight_symbol(LIST_MARKER);
             let mut list_state = ListState::default();
             list_state.select(Some(self.selected.min(names.len() - 1)));
             ratatui::widgets::StatefulWidget::render(list, chunks[1], buf, &mut list_state);
+            list_offset = list_state.offset();
         }
-
-        // -- Help bar --
-        let mut help = vec![
-            Span::styled(" ↑↓", Style::default().fg(palette::BLUE).bold()),
-            Span::styled(" navigate  ", Style::default().fg(palette::MUTED)),
-            Span::styled("Space/Enter", Style::default().fg(palette::BLUE).bold()),
-            Span::styled(" toggle  ", Style::default().fg(palette::MUTED)),
-        ];
-        help.extend(PanelSearch::help_spans());
-        help.extend([
-            Span::styled("c", Style::default().fg(palette::BLUE).bold()),
-            Span::styled(" clear all  ", Style::default().fg(palette::MUTED)),
-            Span::styled("q/Esc", Style::default().fg(palette::BLUE).bold()),
-            Span::styled(" close", Style::default().fg(palette::MUTED)),
-        ]);
-        Paragraph::new(Line::from(help)).render(chunks[2], buf);
 
         let mut hits = Vec::new();
         if !names.is_empty() {
-            let inner = Block::default().borders(Borders::ALL).inner(chunks[1]);
-            let visible = usize::from(inner.height / 2).max(1);
-            let offset = self.selected.saturating_add(1).saturating_sub(visible);
+            let inner = chunks[1];
+            let visible = usize::from(inner.height.div_ceil(2));
+            let offset = list_offset;
             for (row, index) in (offset..names.len()).take(visible).enumerate() {
                 hits.push(HitRegion {
-                    area: Rect::new(inner.x, inner.y + row as u16 * 2, inner.width, 2),
+                    area: Rect::new(
+                        inner.x,
+                        inner.y + row as u16 * 2,
+                        inner.width,
+                        (inner.height - row as u16 * 2).min(2),
+                    ),
                     target: MouseTarget::Skill(index),
                 });
             }
         }
-        let mut x = chunks[2]
-            .x
-            .saturating_add(UnicodeWidthStr::width(" ↑↓ navigate  Space/Enter toggle  ") as u16);
-        for (label, suffix, target) in [
-            ("/", " search  ", MouseTarget::Search),
-            ("c", " clear all  ", MouseTarget::Clear),
-            ("q/Esc", " close", MouseTarget::Close),
-        ] {
-            let width = UnicodeWidthStr::width(label) + UnicodeWidthStr::width(suffix);
-            hits.push(HitRegion {
-                area: Rect::new(
-                    x,
-                    chunks[2].y,
-                    (width as u16).min(chunks[2].right().saturating_sub(x)),
-                    1,
-                ),
-                target,
-            });
-            x = x.saturating_add(width as u16);
+        for (area, target) in modal.hint_areas(area).into_iter().zip([
+            None,
+            None,
+            Some(MouseTarget::Search),
+            Some(MouseTarget::Clear),
+            Some(MouseTarget::Close),
+        ]) {
+            if let Some(target) = target {
+                hits.push(HitRegion { area, target });
+            }
         }
-        self.scroll_area.set(Some(
-            Block::default().borders(Borders::ALL).inner(chunks[1]),
-        ));
+        self.scroll_area.set(Some(chunks[1]));
         paint_mouse_feedback(
             buf,
             &hits,
@@ -474,6 +430,44 @@ mod tests {
             row,
             modifiers: crossterm::event::KeyModifiers::NONE,
         }
+    }
+
+    #[test]
+    fn renders_modal_title_selection_and_original_hints() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let registry = SkillRegistry::load();
+        let mut panel = SkillsPanel::new();
+        let area = Rect::new(0, 0, 140, 30);
+        let mut buffer = Buffer::empty(area);
+        panel.render(&registry, area, &mut buffer);
+        let text = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for expected in [
+            "Skills",
+            "installed",
+            "active",
+            "›",
+            "↑↓ navigate",
+            "Space/Enter toggle",
+            "/ search",
+            "c clear all",
+            "q/Esc close",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        panel.search.focus();
+        panel.render(&registry, area, &mut buffer);
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains("filter")
+        );
     }
 
     #[test]

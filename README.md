@@ -671,11 +671,17 @@ mode; manual overrides are explicitly labeled and only auto reports the detected
 appearance notifications; restart after changing your terminal's theme.
 Embedded task terminals retain their own ANSI colors.
 
+Management panels share a centered modal frame (full-area on small terminals).
+`/model` opens a picker: type to filter, use ↑/↓ to select, Enter to switch, and
+Esc to close. Providers whose model discovery failed are reported in a notice;
+models from other providers remain selectable. `/model provider/model` still
+switches directly.
+
 ### Slash commands
 
 | Command | Action |
 |---|---|
-| `/model <provider/model>` | Switch to a different model |
+| `/model [provider/model]` | Open the searchable model picker, or switch directly to a model |
 | `/mode <manual\|auto\|plan>` | Set work mode (or cycle with `Ctrl+T`) |
 | `/mode yolo` | Enter YOLO mode (requires `allow_yolo = true`) |
 | `/plan <approve\|cancel>` | Approve or cancel the current Plan-mode proposal |

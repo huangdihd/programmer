@@ -385,6 +385,7 @@ pub struct UiState<'a> {
     pub footer: Footer,
     /// Full-screen provider management panel, when open.
     pub provider_panel: Option<ProviderPanel>,
+    pub(crate) model_panel: Option<crate::ui::components::model_panel::ModelPanel>,
     /// Full-screen skills management panel, when open.
     pub skills_panel: Option<SkillsPanel>,
     /// Full-screen MCP server management panel, when open.
@@ -744,6 +745,7 @@ impl App<'_> {
                 image_viewer: None,
                 footer: Footer::new(),
                 provider_panel: open_provider_panel.then(ProviderPanel::new),
+                model_panel: None,
                 skills_panel: None,
                 mcp_panel: None,
                 diagnostics_panel: None,

@@ -2252,7 +2252,7 @@ mod tests {
                 .position(|r| r.contains("Usage unavailable:"))
                 .unwrap();
             assert!(usage > reply);
-            assert!(rows[usage].contains("ℹ  Usage unavailable: 0 response(s) omitted usage; 1 response(s) reported all-zero token counts. No token estimate substituted."));
+            assert!(rows[usage].contains("·  Usage unavailable: 0 response(s) omitted usage; 1 response(s) reported all-zero token counts. No token estimate substituted."));
         }
     }
 

@@ -66,10 +66,11 @@ impl Sidebar {
         dream: bool,
     ) {
         self.hide();
+        // No fill: the sidebar is secondary and shares the transcript's
+        // background; the left rule alone separates it.
         let block = Block::default()
             .borders(Borders::LEFT)
-            .border_style(Style::default().fg(role::DIVIDER))
-            .style(Style::default().bg(palette::SURFACE));
+            .border_style(Style::default().fg(role::DIVIDER));
         let inner = block.inner(area);
         block.render(area, buf);
 

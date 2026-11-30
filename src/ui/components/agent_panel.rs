@@ -13,18 +13,17 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Full-screen, read-only view of a sub-agent's live conversation.
+//! Modal, read-only view of a sub-agent's live conversation.
 
 use crate::conversation::Conversation;
 use crate::ui::components::conversation_panel::conversation_panel::{
     ConversationPanel, SelectionEnd,
 };
-use crate::ui::markdown_theme::palette;
+use crate::ui::components::modal::Modal;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
-use ratatui::widgets::{Block, Borders, Clear, Widget};
+use ratatui::widgets::{Clear, Widget};
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct AgentPanel {
@@ -81,18 +80,18 @@ impl AgentPanel {
         false
     }
 
+    fn modal(id: u64, name: &str) -> Modal {
+        Modal::new(format!("Sub-agent #{id} › {name}")).hints([
+            ("↑↓/jk", "scroll"),
+            ("PgUp/PgDn", "page"),
+            ("Home/End", "top/bottom"),
+            ("q/Esc", "close"),
+        ])
+    }
+
     pub(crate) fn render(&mut self, area: Rect, buf: &mut Buffer) {
-        Clear.render(area, buf);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(palette::BLUE))
-            .title(format!(
-                " Sub-agent #{} — {}  [q/Esc close] ",
-                self.id, self.name
-            ));
-        let inner = block.inner(area);
-        block.render(area, buf);
-        self.conversation.render(inner, buf);
+        let layout = Self::modal(self.id, &self.name).render(area, buf);
+        self.conversation.render(layout.body, buf);
         if let Some(viewer) = self.image_viewer.as_mut() {
             if viewer.requires_exclusive_render() {
                 // Kitty upload chunks must not be interleaved with protocol
@@ -211,5 +210,35 @@ impl AgentPanel {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_modal_title_and_all_navigation_hints() {
+        let mut panel = AgentPanel::new(
+            crate::tasks::TaskManager::default(),
+            7,
+            "Reviewer".into(),
+            Arc::new(Mutex::new(Conversation::new())),
+        );
+        let area = Rect::new(0, 0, 140, 30);
+        let mut buffer = Buffer::empty(area);
+        panel.render(area, &mut buffer);
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        for expected in [
+            "Sub-agent #7 › Reviewer",
+            "↑↓/jk",
+            "PgUp/PgDn",
+            "Home/End",
+            "q/Esc",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+        let header = AgentPanel::modal(7, "Reviewer").layout(area).header;
+        assert_eq!(buffer[(header.x, header.y)].symbol(), "S");
     }
 }

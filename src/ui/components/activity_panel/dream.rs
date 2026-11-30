@@ -267,59 +267,38 @@ impl ActivityPanel {
         self.dream.metadata = Rect::default();
         self.dream.confirm = Rect::default();
         self.dream.cancel = Rect::default();
-        Clear.render(area, buffer);
         if area.is_empty() {
             return;
         }
-        let sections = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(u16::from(self.notice.is_some())),
-            Constraint::Min(0),
-            Constraint::Length(if area.height >= 8 { 2 } else { 1 }),
-        ])
-        .split(area);
-        Paragraph::new(format!(" {}", self.title))
-            .style(Style::default().fg(role::FOCUS))
-            .render(sections[0], buffer);
-        if let Some(notice) = &self.notice {
-            Paragraph::new(format!("Notice: {notice}"))
-                .style(Style::default().fg(palette::YELLOW))
-                .render(sections[1], buffer);
-        }
+        let modal = self.dream_modal();
+        let layout = modal.render(area, buffer);
+        // Keep graphical selection contrast independent of the modal chrome background.
+        Clear.render(layout.body, buffer);
         if let Some((id, details)) = &self.confirmation {
             let id = id.clone();
             let details = details.clone();
             let inner = region(
-                sections[2],
+                layout.body,
                 format!("Confirm rollback: {id}"),
                 true,
                 None,
                 buffer,
             );
             self.render_dream_text(inner, buffer, Text::from(details));
-            let buttons = Layout::horizontal([
-                Constraint::Length(32),
-                Constraint::Length(18),
-                Constraint::Min(0),
-            ])
-            .split(sections[3]);
+            let buttons = modal.hint_areas(area);
             self.dream.confirm = buttons[0];
             self.dream.cancel = buttons[1];
-            Paragraph::new("[y] Confirm whole-run rollback")
-                .style(
-                    self.mouse_style(ActivityMouseTarget::DreamConfirm)
-                        .unwrap_or_else(|| Style::default().fg(palette::YELLOW)),
-                )
-                .render(buttons[0], buffer);
-            Paragraph::new("[n] Cancel · ↑↓ scroll")
-                .style(
-                    self.mouse_style(ActivityMouseTarget::DreamCancel)
-                        .unwrap_or_else(|| Style::default().fg(palette::MUTED)),
-                )
-                .render(buttons[1], buffer);
+            for (target, button) in [
+                (ActivityMouseTarget::DreamConfirm, self.dream.confirm),
+                (ActivityMouseTarget::DreamCancel, self.dream.cancel),
+            ] {
+                if let Some(style) = self.mouse_style(target) {
+                    buffer.set_style(button, style);
+                }
+            }
             return;
         }
-        let content = sections[2];
+        let content = layout.body;
         if content.width < 80 {
             if self.details_focused {
                 self.render_dream_details(content, buffer);
@@ -333,13 +312,48 @@ impl ActivityPanel {
             self.render_dream_timeline(columns[0], buffer);
             self.render_dream_details(columns[1], buffer);
         }
-        let navigation = if self.details_focused {
-            "Details · ↑↓/jk scroll · Esc timeline"
+    }
+
+    fn dream_modal(&self) -> Modal {
+        let mut modal = Modal::new(self.title.clone());
+        if self.confirmation.is_some() {
+            modal = modal.close_hint("Esc cancel").hints([
+                ("y", "Confirm whole-run rollback"),
+                ("n", "Cancel"),
+                ("↑↓", "scroll"),
+            ]);
         } else {
-            "Timeline · ↑↓/jk select run · Enter details · Esc close"
-        };
-        Paragraph::new(format!("{navigation}\nTab focus · / search · R refresh · r rollback · s sources · m metadata · q close"))
-            .style(Style::default().fg(palette::MUTED)).render(sections[3], buffer);
+            let escape = if self.details_focused {
+                "timeline"
+            } else {
+                "close"
+            };
+            modal = modal.close_hint(format!("Esc {escape}")).hints([
+                (
+                    "↑↓/jk",
+                    if self.details_focused {
+                        "scroll"
+                    } else {
+                        "select run"
+                    },
+                ),
+                ("Enter", "details"),
+                ("Esc", escape),
+                ("Tab/⇧Tab", "focus"),
+                ("/", "search"),
+                ("R", "refresh"),
+                ("r", "rollback"),
+                ("s", "sources"),
+                ("m", "metadata"),
+                ("q", "close"),
+            ]);
+        }
+        if let Some(notice) = &self.notice {
+            modal = modal.notice(
+                Line::from(format!("Notice: {notice}")).style(Style::default().fg(palette::YELLOW)),
+            );
+        }
+        modal
     }
 
     fn render_dream_timeline(&mut self, area: Rect, buffer: &mut Buffer) {
@@ -654,6 +668,55 @@ mod tests {
             ActivityAction::None
         );
         mouse(panel, area, row, MouseEventKind::Up(MouseButton::Left))
+    }
+
+    #[test]
+    fn narrow_modal_keeps_all_navigation_and_action_hints() {
+        let mut panel = panel(ActivityMode::Dream);
+        let screen = render(&mut panel, 40, 24);
+        for hint in [
+            "↑↓/jk select run",
+            "Enter details",
+            "Esc close",
+            "Tab/⇧Tab focus",
+            "/ search",
+            "R refresh",
+            "r rollback",
+            "s sources",
+            "m metadata",
+            "q close",
+        ] {
+            assert!(screen.contains(hint), "missing {hint}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn modal_layout_matches_timeline_and_wrapped_confirmation_hits() {
+        let mut panel = panel(ActivityMode::Dream);
+        for area in [Rect::new(3, 2, 140, 36), Rect::new(3, 2, 40, 22)] {
+            panel.confirmation = None;
+            panel.notice = Some("Refresh failed".into());
+            let mut buffer = Buffer::empty(area);
+            panel.render(area, &mut buffer);
+            let layout = panel.dream_modal().layout(area);
+            assert_eq!(panel.dream.timeline.x, layout.body.x);
+            assert_eq!(panel.dream.timeline.y, layout.body.y);
+            assert_eq!(panel.dream.timeline.bottom(), layout.body.bottom());
+            assert_eq!(
+                panel.dream_mouse_target(Position::new(layout.header.x, layout.header.y)),
+                None
+            );
+            panel.confirmation = Some(("alpha".into(), "Rollback preview".into()));
+            panel.render(area, &mut buffer);
+            let buttons = panel.dream_modal().hint_areas(area);
+            assert_eq!(panel.dream.confirm, buttons[0]);
+            assert_eq!(panel.dream.cancel, buttons[1]);
+            assert_eq!(
+                panel.dream_mouse_target(Position::new(buttons[1].x, buttons[1].y)),
+                Some(ActivityMouseTarget::DreamCancel)
+            );
+            assert_eq!(buffer[(buttons[0].x, buttons[0].y)].symbol(), "y");
+        }
     }
 
     #[test]
@@ -1033,17 +1096,17 @@ mod tests {
         source.push_str("\n\n**ENDMARKER**");
         for width in [45, 24, 79, 120] {
             press(&mut panel, KeyCode::Home);
-            render(&mut panel, width, 16);
+            render(&mut panel, width, 30);
             assert_eq!(panel.details_scroll, 0);
             assert!(panel.details_limit > 0);
             press(&mut panel, KeyCode::End);
-            let screen = render(&mut panel, width, 16);
+            let screen = render(&mut panel, width, 30);
             assert_eq!(panel.details_scroll, panel.details_limit);
             assert!(screen.contains("ENDMARKER"));
             assert!(!screen.contains("**ENDMARKER**"));
         }
         for width in 0..8 {
-            render(&mut panel, width, 16);
+            render(&mut panel, width, 30);
         }
         press(&mut panel, KeyCode::Char('s'));
         render(&mut panel, 45, 30);
@@ -1102,7 +1165,9 @@ mod tests {
         assert!(!panel.search.is_filtering());
         assert_eq!(press(&mut panel, KeyCode::Esc), ActivityAction::Close);
         panel.replace_entries(Vec::new());
-        assert!(render(&mut panel, 120, 30).contains("Empty history does not mean empty memory"));
+        let screen = render(&mut panel, 160, 40);
+        assert!(screen.contains("Empty history does not mean"));
+        assert!(screen.contains("empty memory"));
         press(&mut panel, KeyCode::Enter);
         assert!(!panel.details_focused);
     }

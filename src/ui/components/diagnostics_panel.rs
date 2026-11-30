@@ -5,18 +5,20 @@
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 
-//! Full-screen editor for `.programmer/diagnostics.toml`.
+//! Modal editor for `.programmer/diagnostics.toml`.
 
 use crate::diagnostics::{Checker, CheckerKind, DiagnosticsProfile};
+use crate::ui::components::modal::{LIST_MARKER, Modal, form_row, selected_style};
 use crate::ui::interaction::InteractionAnimation;
 use crate::ui::markdown_theme::palette;
 use crate::ui::theme::role;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Widget};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Widget};
+use std::cell::Cell;
 
 const LABELS: [&str; 7] = [
     "name",
@@ -90,6 +92,7 @@ pub struct DiagnosticsPanel {
     mouse_hover: Option<MouseTarget>,
     mouse_pressed: Option<MouseTarget>,
     interaction_animation: InteractionAnimation,
+    list_offset: Cell<usize>,
 }
 
 impl DiagnosticsPanel {
@@ -106,6 +109,7 @@ impl DiagnosticsPanel {
             mouse_hover: None,
             mouse_pressed: None,
             interaction_animation: InteractionAnimation::default(),
+            list_offset: Cell::new(0),
         })
     }
 
@@ -213,17 +217,17 @@ impl DiagnosticsPanel {
         if !area.contains((column, row).into()) {
             return None;
         }
-        let chunks = panel_chunks(area);
-        let content = Block::default().borders(Borders::ALL).inner(chunks[1]);
+        let chunks = self.panel_chunks(area);
+        let content = Block::default().title(" ").inner(chunks[1]);
         if content.contains((column, row).into()) {
             let content_row = usize::from(row - content.y);
             return match &self.mode {
                 Mode::List | Mode::ConfirmDelete(_) => {
-                    let visible = usize::from(content.height) / 2;
+                    let visible = usize::from(content.height).div_ceil(2);
                     if visible == 0 {
                         return None;
                     }
-                    let offset = self.selected.saturating_add(1).saturating_sub(visible);
+                    let offset = self.list_offset.get();
                     let index = offset + content_row / 2;
                     (content_row / 2 < visible && index < self.profile.checkers.len())
                         .then_some(MouseTarget::Checker(index))
@@ -233,47 +237,19 @@ impl DiagnosticsPanel {
                 }
             };
         }
-        if row != chunks[2].y {
-            return None;
-        }
-        match self.mode {
-            Mode::List => hit_horizontal_target(
-                column,
-                chunks[2].x,
-                &[
-                    ("↑↓ navigate  ", None),
-                    ("a add  ", Some(MouseTarget::Add)),
-                    ("Enter/e edit  ", Some(MouseTarget::Edit)),
-                    ("d delete  ", Some(MouseTarget::Delete)),
-                    ("q/Esc close", Some(MouseTarget::Close)),
-                ],
-            ),
-            Mode::ConfirmDelete(_) => hit_horizontal_target(
-                column,
-                chunks[2].x,
-                &[
-                    ("Delete checker?  ", None),
-                    ("y yes  ", Some(MouseTarget::ConfirmDelete)),
-                    ("n/Esc cancel", Some(MouseTarget::Cancel)),
-                ],
-            ),
-            Mode::Form(_) => hit_horizontal_target(
-                column,
-                chunks[2].x,
-                &[
-                    ("Tab/↑↓ field  ", None),
-                    ("Enter save  ", Some(MouseTarget::Save)),
-                    ("Esc cancel", Some(MouseTarget::Cancel)),
-                ],
-            ),
-        }
+        self.modal()
+            .hint_areas(area)
+            .into_iter()
+            .zip(self.hints())
+            .find(|(hit, _)| hit.contains((column, row).into()))
+            .and_then(|(_, (_, _, target))| target)
     }
 
     fn pointer_over_list(&self, column: u16, row: u16, area: Rect) -> bool {
         matches!(self.mode, Mode::List)
             && Block::default()
-                .borders(Borders::ALL)
-                .inner(panel_chunks(area)[1])
+                .title(" ")
+                .inner(self.panel_chunks(area)[1])
                 .contains((column, row).into())
     }
 
@@ -393,20 +369,63 @@ impl DiagnosticsPanel {
         PanelAction::Saved(self.profile.clone())
     }
 
+    fn hints(&self) -> Vec<(&'static str, &'static str, Option<MouseTarget>)> {
+        match self.mode {
+            Mode::List => vec![
+                ("↑↓", "navigate", None),
+                ("a", "add", Some(MouseTarget::Add)),
+                ("Enter/e", "edit", Some(MouseTarget::Edit)),
+                ("d", "delete", Some(MouseTarget::Delete)),
+                ("q/Esc", "close", Some(MouseTarget::Close)),
+            ],
+            Mode::ConfirmDelete(_) => vec![
+                ("y", "yes", Some(MouseTarget::ConfirmDelete)),
+                ("n/Esc", "cancel", Some(MouseTarget::Cancel)),
+            ],
+            Mode::Form(_) => vec![
+                ("Tab/↑↓", "field", None),
+                ("Enter", "save", Some(MouseTarget::Save)),
+                ("Esc", "cancel", Some(MouseTarget::Cancel)),
+            ],
+        }
+    }
+
+    fn modal(&self) -> Modal {
+        let modal = Modal::new("Diagnostics")
+            .subtitle(format!("{} checkers", self.profile.checkers.len()))
+            .close_hint(if matches!(self.mode, Mode::List) {
+                "Esc close"
+            } else {
+                "Esc cancel"
+            })
+            .hints(
+                self.hints()
+                    .into_iter()
+                    .map(|(key, action, _)| (key, action)),
+            );
+        if matches!(self.mode, Mode::ConfirmDelete(_)) {
+            modal.notice(Line::from("Delete checker?"))
+        } else if let Mode::Form(form) = &self.mode {
+            match &form.error {
+                Some(error) => modal.notice(Line::styled(
+                    error.clone(),
+                    Style::default().fg(palette::RED),
+                )),
+                None => modal,
+            }
+        } else {
+            modal
+        }
+    }
+
+    fn panel_chunks(&self, area: Rect) -> [Rect; 3] {
+        let layout = self.modal().layout(area);
+        [layout.header, layout.body, layout.footer]
+    }
+
     pub(crate) fn render(&self, area: Rect, buf: &mut Buffer) {
-        Clear.render(area, buf);
-        let chunks = panel_chunks(area);
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "◇ Diagnostics",
-                Style::default().fg(role::SECTION_DIAGNOSTICS).bold(),
-            ),
-            Span::styled(
-                format!("  ({} checkers)", self.profile.checkers.len()),
-                Style::default().fg(palette::MUTED),
-            ),
-        ]))
-        .render(chunks[0], buf);
+        let layout = self.modal().render(area, buf);
+        let chunks = [layout.header, layout.body, layout.footer];
 
         match &self.mode {
             Mode::List | Mode::ConfirmDelete(_) => {
@@ -451,77 +470,23 @@ impl DiagnosticsPanel {
                 let list = List::new(items)
                     .block(
                         Block::default()
-                            .borders(Borders::ALL)
+                            .borders(Borders::NONE)
                             .border_style(Style::default().fg(role::BORDER))
                             .title(" .programmer/diagnostics.toml "),
                     )
-                    .highlight_style(
-                        Style::default()
-                            .fg(role::SELECTION_TEXT)
-                            .bg(role::SELECTION_BG)
-                            .bold(),
-                    )
-                    .highlight_symbol("› ");
+                    .highlight_style(selected_style())
+                    .highlight_symbol(LIST_MARKER);
                 let mut state = ListState::default()
                     .with_selected((!self.profile.checkers.is_empty()).then_some(self.selected));
                 ratatui::widgets::StatefulWidget::render(list, chunks[1], buf, &mut state);
-
-                let hint = if matches!(self.mode, Mode::ConfirmDelete(_)) {
-                    Line::from(vec![
-                        Span::styled("Delete checker?  ", Style::default().fg(palette::YELLOW)),
-                        Span::styled(
-                            "y yes  ",
-                            self.mouse_style(MouseTarget::ConfirmDelete)
-                                .unwrap_or_else(|| Style::default().fg(palette::GREEN).bold()),
-                        ),
-                        Span::styled(
-                            "n/Esc cancel",
-                            self.mouse_style(MouseTarget::Cancel)
-                                .unwrap_or_else(|| Style::default().fg(palette::RED).bold()),
-                        ),
-                    ])
-                } else {
-                    Line::from(vec![
-                        Span::raw("↑↓ navigate  "),
-                        Span::styled(
-                            "a add  ",
-                            self.mouse_style(MouseTarget::Add).unwrap_or_default(),
-                        ),
-                        Span::styled(
-                            "Enter/e edit  ",
-                            self.mouse_style(MouseTarget::Edit).unwrap_or_default(),
-                        ),
-                        Span::styled(
-                            "d delete  ",
-                            self.mouse_style(MouseTarget::Delete).unwrap_or_default(),
-                        ),
-                        Span::styled(
-                            "q/Esc close",
-                            self.mouse_style(MouseTarget::Close).unwrap_or_default(),
-                        ),
-                    ])
-                };
-                Paragraph::new(hint).render(chunks[2], buf);
+                self.list_offset.set(state.offset());
             }
             Mode::Form(form) => {
-                let mut lines = LABELS
+                let lines = LABELS
                     .iter()
                     .enumerate()
                     .map(|(index, label)| {
-                        let focused = index == form.focus;
-                        let style = if focused {
-                            Style::default().fg(palette::BLUE).bold()
-                        } else {
-                            Style::default().fg(palette::MUTED)
-                        };
-                        let line = Line::from(vec![
-                            Span::styled(format!("{label:>26}: "), style),
-                            Span::styled(&form.fields[index], Style::default().fg(palette::TEXT)),
-                            Span::styled(
-                                if focused { "▌" } else { "" },
-                                Style::default().fg(palette::BLUE),
-                            ),
-                        ]);
+                        let line = form_row(label, &form.fields[index], index == form.focus, 26);
                         if let Some(style) = self.mouse_style(MouseTarget::FormField(index)) {
                             line.style(style)
                         } else {
@@ -529,16 +494,10 @@ impl DiagnosticsPanel {
                         }
                     })
                     .collect::<Vec<_>>();
-                if let Some(error) = &form.error {
-                    lines.push(Line::from(Span::styled(
-                        error,
-                        Style::default().fg(palette::RED),
-                    )));
-                }
                 Paragraph::new(lines)
                     .block(
                         Block::default()
-                            .borders(Borders::ALL)
+                            .borders(Borders::NONE)
                             .border_style(Style::default().fg(role::FOCUS))
                             .title_style(Style::default().fg(role::FOCUS).bold())
                             .title(if form.original.is_some() {
@@ -548,49 +507,9 @@ impl DiagnosticsPanel {
                             }),
                     )
                     .render(chunks[1], buf);
-                Paragraph::new(Line::from(vec![
-                    Span::raw("Tab/↑↓ field  "),
-                    Span::styled(
-                        "Enter save  ",
-                        self.mouse_style(MouseTarget::Save).unwrap_or_default(),
-                    ),
-                    Span::styled(
-                        "Esc cancel",
-                        self.mouse_style(MouseTarget::Cancel).unwrap_or_default(),
-                    ),
-                ]))
-                .render(chunks[2], buf);
             }
         }
     }
-}
-
-fn hit_horizontal_target(
-    column: u16,
-    start: u16,
-    spans: &[(&str, Option<MouseTarget>)],
-) -> Option<MouseTarget> {
-    let x = column.checked_sub(start)?;
-    let mut offset = 0_u16;
-    for (text, target) in spans {
-        let width = Line::from(*text).width().min(usize::from(u16::MAX)) as u16;
-        if x >= offset && x < offset.saturating_add(width) {
-            return *target;
-        }
-        offset = offset.saturating_add(width);
-    }
-    None
-}
-
-fn panel_chunks(area: Rect) -> std::rc::Rc<[Rect]> {
-    Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(4),
-            Constraint::Length(2),
-        ])
-        .split(area)
 }
 
 fn checker_fields(checker: &Checker) -> [String; 7] {
@@ -642,7 +561,6 @@ fn checker_from_fields(fields: &[String; 7]) -> Result<Checker, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unicode_width::UnicodeWidthStr;
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
         MouseEvent {
@@ -677,14 +595,62 @@ mod tests {
             mouse_hover: None,
             mouse_pressed: None,
             interaction_animation: InteractionAnimation::default(),
+            list_offset: Cell::new(0),
+        }
+    }
+
+    #[test]
+    fn renders_modal_title_selection_and_original_hints() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let mut panel = panel_with_checkers(1);
+        let area = Rect::new(0, 0, 140, 30);
+        let mut buffer = Buffer::empty(area);
+        panel.render(area, &mut buffer);
+        let text = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for expected in [
+            "Diagnostics",
+            "checkers",
+            "›",
+            "↑↓ navigate",
+            "a add",
+            "Enter/e edit",
+            "d delete",
+            "q/Esc close",
+            ".programmer/diagnostics.toml",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        panel.mode = Mode::ConfirmDelete(0);
+        panel.render(area, &mut buffer);
+        let text = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for expected in ["Delete checker?", "y yes", "n/Esc cancel"] {
+            assert!(text.contains(expected));
+        }
+        panel.mode = Mode::Form(Box::default());
+        panel.render(area, &mut buffer);
+        let text = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for expected in ["Add checker", "Tab/↑↓ field", "Enter save", "Esc cancel"] {
+            assert!(text.contains(expected));
         }
     }
 
     #[test]
     fn mouse_requires_matching_release_and_scopes_wheel_to_list() {
         let area = Rect::new(0, 0, 80, 10);
-        let chunks = panel_chunks(area);
-        let list = Block::default().borders(Borders::ALL).inner(chunks[1]);
+        let chunks = panel_with_checkers(1).panel_chunks(area);
+        let list = Block::default().title(" ").inner(chunks[1]);
         let mut panel = panel_with_checkers(3);
 
         assert_eq!(
@@ -699,8 +665,8 @@ mod tests {
         assert_eq!(panel.selected, 1);
 
         let footer = chunks[2];
-        let add_x = footer.x + "↑↓ navigate  ".width() as u16;
-        let edit_x = add_x + "a add  ".width() as u16;
+        let add_x = panel.modal().hint_areas(area)[1].x;
+        let edit_x = panel.modal().hint_areas(area)[2].x;
         assert_eq!(
             panel.handle_mouse(
                 mouse(MouseEventKind::Down(MouseButton::Left), add_x, footer.y),
@@ -721,10 +687,9 @@ mod tests {
     #[test]
     fn mouse_delete_only_confirms_on_matching_button_release() {
         let area = Rect::new(0, 0, 100, 12);
-        let chunks = panel_chunks(area);
+        let chunks = panel_with_checkers(1).panel_chunks(area);
         let footer = chunks[2];
-        let delete_x = footer.x
-            + ("↑↓ navigate  ".width() + "a add  ".width() + "Enter/e edit  ".width()) as u16;
+        let delete_x = panel_with_checkers(1).modal().hint_areas(area)[3].x;
         let mut panel = panel_with_checkers(1);
 
         panel.handle_mouse(
@@ -740,8 +705,9 @@ mod tests {
         );
         assert!(matches!(panel.mode, Mode::ConfirmDelete(0)));
 
-        let yes_x = footer.x + "Delete checker?  ".width() as u16;
-        let cancel_x = yes_x + "y yes  ".width() as u16;
+        let footer = panel.modal().layout(area).footer;
+        let yes_x = footer.x;
+        let cancel_x = panel.modal().hint_areas(area)[1].x;
         panel.handle_mouse(
             mouse(MouseEventKind::Down(MouseButton::Left), yes_x, footer.y),
             area,
@@ -768,6 +734,68 @@ mod tests {
             PanelAction::Saved(_)
         ));
         assert!(panel.profile.checkers.is_empty());
+    }
+
+    #[test]
+    fn form_notice_and_pointer_rows_share_modal_layout() {
+        let mut panel = panel_with_checkers(1);
+        panel.mode = Mode::Form(Box::new(Form {
+            error: Some("invalid checker".into()),
+            ..Form::default()
+        }));
+        let area = Rect::new(3, 2, 100, 25);
+        let mut buffer = Buffer::empty(area);
+        panel.render(area, &mut buffer);
+        let layout = panel.modal().layout(area);
+        let notice = layout.notice.unwrap();
+        let text: String = (notice.x..notice.right())
+            .map(|x| buffer[(x, notice.y)].symbol())
+            .collect();
+        assert!(text.contains("invalid checker"));
+        let content = Block::default().title(" ").inner(layout.body);
+        assert_eq!(buffer[(content.x, content.y)].symbol(), "›");
+        for index in 0..LABELS.len() {
+            assert_eq!(
+                panel.mouse_target(content.x, content.y + index as u16, area),
+                Some(MouseTarget::FormField(index))
+            );
+        }
+        for (rectangle, (_, _, target)) in panel
+            .modal()
+            .hint_areas(area)
+            .into_iter()
+            .zip(panel.hints())
+        {
+            assert_eq!(panel.mouse_target(rectangle.x, rectangle.y, area), target);
+        }
+    }
+
+    #[test]
+    fn scrolled_checker_pointer_matches_rendered_rows() {
+        let mut panel = panel_with_checkers(30);
+        panel.selected = 29;
+        for area in [Rect::new(0, 0, 100, 20), Rect::new(3, 2, 65, 19)] {
+            let mut buffer = Buffer::empty(area);
+            panel.render(area, &mut buffer);
+            let content = Block::default()
+                .title(" ")
+                .inner(panel.modal().layout(area).body);
+            assert!(panel.list_offset.get() > 0);
+            for row in (0..content.height).step_by(2) {
+                let index = panel.list_offset.get() + usize::from(row / 2);
+                if index >= panel.profile.checkers.len() {
+                    break;
+                }
+                assert_eq!(
+                    panel.mouse_target(content.x, content.y + row, area),
+                    Some(MouseTarget::Checker(index))
+                );
+                let text: String = (content.x..content.right())
+                    .map(|x| buffer[(x, content.y + row)].symbol())
+                    .collect();
+                assert!(text.contains(&panel.profile.checkers[index].name), "{text}");
+            }
+        }
     }
 
     #[test]
