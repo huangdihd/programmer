@@ -13,34 +13,44 @@ use ratatui::{
     text::{Span, Text},
 };
 
-const ITEM_HEIGHT: u16 = 4;
+const ITEM_HEIGHT: u16 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DreamStatusTone {
-    Pending,
     Applied,
     Failed,
+    #[default]
     Neutral,
+    Running,
+    Preview,
+    Warning,
 }
 
 impl DreamStatusTone {
     fn color(self) -> Color {
         match self {
-            Self::Pending => palette::YELLOW,
             Self::Applied => palette::GREEN,
             Self::Failed => palette::RED,
             Self::Neutral => palette::MUTED,
+            Self::Running => palette::BLUE,
+            Self::Preview => palette::PURPLE,
+            Self::Warning => palette::YELLOW,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DreamPresentation {
     pub status: String,
     pub tone: DreamStatusTone,
     pub detail_lines: Vec<Line<'static>>,
     pub metadata: String,
     pub sources: String,
+    pub searchable_text: String,
+    pub raw_error: Option<String>,
+    pub session_count: usize,
+    pub relative_time: String,
+    pub undo_unavailable: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -48,6 +58,14 @@ pub(super) struct DreamState {
     presentations: BTreeMap<String, DreamPresentation>,
     pub(super) metadata_expanded: bool,
     pub(super) sources_expanded: bool,
+    pub(super) error_expanded: bool,
+    pub(super) diff_expanded: bool,
+    rollback_diff: String,
+    jump_to: Option<char>,
+    error: Rect,
+    diff: Rect,
+    hints: Vec<(Rect, KeyCode)>,
+    narrow: bool,
     offset: usize,
     timeline: Rect,
     rows: Rect,
@@ -67,6 +85,7 @@ struct DreamDetailsKey {
     width: u16,
     sources: bool,
     metadata: bool,
+    error: bool,
 }
 
 #[derive(Debug)]
@@ -76,6 +95,7 @@ struct DreamDetailsCache {
     // Prefix offsets let scrolling skip off-screen lines without reflowing them.
     paragraphs: Vec<(usize, u16, Paragraph<'static>)>,
     height: usize,
+    toggles: Vec<(char, usize)>,
 }
 
 impl DreamDetailsCache {
@@ -84,7 +104,7 @@ impl DreamDetailsCache {
         let paragraphs = lines
             .into_iter()
             .map(|line| {
-                let paragraph = Paragraph::new(line)
+                let paragraph = Paragraph::new(hanging_indent(line, key.width))
                     .style(Style::default().fg(palette::TEXT))
                     .wrap(Wrap { trim: false });
                 let line_height = paragraph.line_count(key.width).min(usize::from(u16::MAX)) as u16;
@@ -97,6 +117,7 @@ impl DreamDetailsCache {
             key,
             paragraphs,
             height,
+            toggles: Vec::new(),
         }
     }
 
@@ -128,10 +149,76 @@ impl DreamDetailsCache {
 }
 
 impl ActivityPanel {
+    pub fn set_dream_rollback_diff(&mut self, details: String) {
+        self.dream.rollback_diff = details;
+        self.dream.diff_expanded = false;
+    }
+
+    pub(super) fn dream_search_text(&self, id: &str) -> Option<&str> {
+        self.dream
+            .presentations
+            .get(id)
+            .map(|presentation| presentation.searchable_text.as_str())
+    }
+
+    pub(super) fn dream_undo_unavailable(&self) -> String {
+        self.selected_entry()
+            .and_then(|entry| self.dream.presentations.get(&entry.id))
+            .and_then(|presentation| presentation.undo_unavailable.clone())
+            .unwrap_or_else(|| "Nothing to undo: this run changed no memories.".into())
+    }
+
+    pub(super) fn reset_dream_error(&mut self) {
+        self.dream.error_expanded = false;
+        self.dream.diff_expanded = false;
+        self.dream.jump_to = None;
+    }
+
+    pub(super) fn toggle_dream_section(&mut self, key: KeyCode) {
+        let KeyCode::Char(section) = key else {
+            return;
+        };
+        if section == 'e'
+            && self
+                .selected_entry()
+                .and_then(|entry| self.dream.presentations.get(&entry.id))
+                .and_then(|presentation| presentation.raw_error.as_ref())
+                .is_none()
+        {
+            return;
+        }
+        if section != 'd' && self.selected_entry().is_none() {
+            return;
+        }
+        let expanded = match section {
+            'e' => &mut self.dream.error_expanded,
+            's' => &mut self.dream.sources_expanded,
+            'm' => &mut self.dream.metadata_expanded,
+            'd' if self.confirmation.is_some() => &mut self.dream.diff_expanded,
+            _ => return,
+        };
+        *expanded = !*expanded;
+        self.dream.jump_to = (*expanded).then_some(section);
+        self.details_focused = true;
+    }
+
     pub fn set_dream_presentations(&mut self, presentations: BTreeMap<String, DreamPresentation>) {
-        if self.dream.presentations != presentations {
-            self.invalidate_dream_details();
-            self.dream.presentations = presentations;
+        if self.dream.presentations == presentations {
+            return;
+        }
+        let selected_id = self.selected_entry().map(|entry| entry.id.clone());
+        self.invalidate_dream_details();
+        self.dream.presentations = presentations;
+        *self.dream_search_cache.get_mut() = None;
+        let selected = selected_id.and_then(|id| {
+            self.visible_entries()
+                .iter()
+                .position(|entry| entry.id == id)
+        });
+        self.selected = selected.unwrap_or(0);
+        if selected.is_none() {
+            self.reset_details();
+            self.reset_dream_error();
         }
     }
 
@@ -165,6 +252,7 @@ impl ActivityPanel {
                             | ActivityMouseTarget::DreamRun(_)
                             | ActivityMouseTarget::DreamDetails
                             | ActivityMouseTarget::DreamSources
+                            | ActivityMouseTarget::DreamRawError
                             | ActivityMouseTarget::DreamMetadata
                     )
                 ) {
@@ -175,6 +263,7 @@ impl ActivityPanel {
                         Some(
                             ActivityMouseTarget::DreamDetails
                                 | ActivityMouseTarget::DreamSources
+                                | ActivityMouseTarget::DreamRawError
                                 | ActivityMouseTarget::DreamMetadata
                         )
                     );
@@ -192,13 +281,24 @@ impl ActivityPanel {
     }
 
     fn dream_mouse_target(&self, position: Position) -> Option<ActivityMouseTarget> {
+        if self.dream.diff.contains(position) {
+            return Some(ActivityMouseTarget::DreamDiff);
+        }
+        if self.dream.confirm.contains(position) && self.confirmation.is_some() {
+            return Some(ActivityMouseTarget::DreamConfirm);
+        }
+        if self.dream.cancel.contains(position) && self.confirmation.is_some() {
+            return Some(ActivityMouseTarget::DreamCancel);
+        }
+        for (index, (area, _)) in self.dream.hints.iter().enumerate() {
+            if area.contains(position) {
+                return Some(ActivityMouseTarget::DreamHint(index));
+            }
+        }
+        if self.dream.error.contains(position) {
+            return Some(ActivityMouseTarget::DreamRawError);
+        }
         if self.confirmation.is_some() {
-            if self.dream.confirm.contains(position) {
-                return Some(ActivityMouseTarget::DreamConfirm);
-            }
-            if self.dream.cancel.contains(position) {
-                return Some(ActivityMouseTarget::DreamCancel);
-            }
             return None;
         }
         if self.dream.rows.contains(position) {
@@ -227,6 +327,19 @@ impl ActivityPanel {
         target: ActivityMouseTarget,
         modifiers: crossterm::event::KeyModifiers,
     ) -> ActivityAction {
+        if let ActivityMouseTarget::DreamHint(index) = target {
+            if self.search.is_active() && index == 0 {
+                return ActivityAction::None;
+            }
+            if let Some((_, code)) = self.dream.hints.get(index) {
+                return self.handle_key(KeyEvent::new(*code, modifiers));
+            }
+            return ActivityAction::None;
+        }
+        if target == ActivityMouseTarget::DreamDiff {
+            self.toggle_dream_section(KeyCode::Char('d'));
+            return ActivityAction::None;
+        }
         if matches!(target, ActivityMouseTarget::DreamConfirm) {
             return self.handle_key(KeyEvent::new(KeyCode::Char('y'), modifiers));
         }
@@ -242,16 +355,16 @@ impl ActivityPanel {
                     self.selected = index;
                     self.pending_rollback = None;
                     self.reset_details();
+                    self.reset_dream_error();
                 }
             }
             ActivityMouseTarget::DreamSources => {
-                self.details_focused = true;
-                self.dream.sources_expanded = !self.dream.sources_expanded;
+                self.toggle_dream_section(KeyCode::Char('s'));
             }
             ActivityMouseTarget::DreamMetadata => {
-                self.details_focused = true;
-                self.dream.metadata_expanded = !self.dream.metadata_expanded;
+                self.toggle_dream_section(KeyCode::Char('m'));
             }
+            ActivityMouseTarget::DreamRawError => self.toggle_dream_section(KeyCode::Char('e')),
             ActivityMouseTarget::DreamTimeline => self.details_focused = false,
             ActivityMouseTarget::DreamDetails => self.details_focused = true,
             _ => {}
@@ -260,6 +373,10 @@ impl ActivityPanel {
     }
 
     pub(super) fn render_dream(&mut self, area: Rect, buffer: &mut Buffer) {
+        self.dream.narrow = Modal::frame(area).width.saturating_sub(4) < 80;
+        self.dream.hints.clear();
+        self.dream.error = Rect::default();
+        self.dream.diff = Rect::default();
         self.dream.timeline = Rect::default();
         self.dream.rows = Rect::default();
         self.dream.details = Rect::default();
@@ -272,19 +389,55 @@ impl ActivityPanel {
         }
         let modal = self.dream_modal();
         let layout = modal.render(area, buffer);
+        self.dream.hints = modal
+            .hint_areas(area)
+            .into_iter()
+            .zip(self.dream_hints().into_iter().map(|(_, _, key)| key))
+            .collect();
+        for (index, (area, _)) in self.dream.hints.iter().enumerate() {
+            if let Some(style) = self.mouse_style(ActivityMouseTarget::DreamHint(index)) {
+                buffer.set_style(*area, style);
+            }
+        }
         // Keep graphical selection contrast independent of the modal chrome background.
         Clear.render(layout.body, buffer);
-        if let Some((id, details)) = &self.confirmation {
-            let id = id.clone();
+        if let Some((_, details)) = &self.confirmation {
             let details = details.clone();
-            let inner = region(
-                layout.body,
-                format!("Confirm rollback: {id}"),
-                true,
-                None,
-                buffer,
+            let inner = region(layout.body, "Details".into(), true, None, buffer);
+            let mut lines = vec![
+                Line::styled(
+                    "Undo this run?",
+                    Style::default()
+                        .fg(palette::YELLOW)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::default(),
+            ];
+            lines.extend(details.lines().map(|line| Line::from(line.to_owned())));
+            lines.push(Line::default());
+            let toggle = lines.len();
+            lines.push(disclosure(
+                'd',
+                "Before / after for each memory",
+                self.dream.diff_expanded,
+            ));
+            if self.dream.diff_expanded {
+                lines.extend(self.dream.rollback_diff.lines().map(|line| {
+                    Line::styled(line.to_owned(), Style::default().fg(palette::MUTED))
+                }));
+            }
+            let mut cache = DreamDetailsCache::new(
+                DreamDetailsKey {
+                    id: "confirmation".into(),
+                    width: inner.width.max(1),
+                    sources: false,
+                    metadata: false,
+                    error: false,
+                },
+                lines,
             );
-            self.render_dream_text(inner, buffer, Text::from(details));
+            cache.toggles.push(('d', cache.paragraphs[toggle].0));
+            self.render_dream_cache(inner, buffer, &cache);
             let buttons = modal.hint_areas(area);
             self.dream.confirm = buttons[0];
             self.dream.cancel = buttons[1];
@@ -308,50 +461,99 @@ impl ActivityPanel {
         } else {
             let columns =
                 Layout::horizontal([Constraint::Percentage(37), Constraint::Percentage(63)])
+                    .spacing(2)
                     .split(content);
             self.render_dream_timeline(columns[0], buffer);
             self.render_dream_details(columns[1], buffer);
         }
     }
 
-    fn dream_modal(&self) -> Modal {
-        let mut modal = Modal::new(self.title.clone());
+    fn dream_hints(&self) -> Vec<(&'static str, &'static str, KeyCode)> {
         if self.confirmation.is_some() {
-            modal = modal.close_hint("Esc cancel").hints([
-                ("y", "Confirm whole-run rollback"),
-                ("n", "Cancel"),
-                ("↑↓", "scroll"),
+            return vec![
+                ("y", "Undo run", KeyCode::Char('y')),
+                ("n", "Keep", KeyCode::Char('n')),
+                ("d", "before/after", KeyCode::Char('d')),
+                ("↑↓", "scroll", KeyCode::Down),
+            ];
+        }
+        if self.search.is_active() {
+            return vec![
+                ("type", "filter", KeyCode::Char('/')),
+                ("Enter", "keep filter", KeyCode::Enter),
+                ("Esc", "clear", KeyCode::Esc),
+            ];
+        }
+        let mut hints = if self.details_focused {
+            let mut hints = vec![("↑↓", "scroll", KeyCode::Down)];
+            if self
+                .selected_entry()
+                .and_then(|entry| self.dream.presentations.get(&entry.id))
+                .is_some_and(|presentation| presentation.raw_error.is_some())
+            {
+                hints.push(("e", "raw error", KeyCode::Char('e')));
+            }
+            hints.extend([
+                ("s", "sessions", KeyCode::Char('s')),
+                ("m", "plan", KeyCode::Char('m')),
             ]);
+            hints
         } else {
-            let escape = if self.details_focused {
-                "timeline"
+            vec![
+                ("↑↓", "select", KeyCode::Down),
+                (
+                    if self.dream.narrow {
+                        "Enter"
+                    } else {
+                        "Enter/Tab"
+                    },
+                    if self.dream.narrow { "open" } else { "details" },
+                    KeyCode::Enter,
+                ),
+                ("/", "search", KeyCode::Char('/')),
+            ]
+        };
+        if self
+            .selected_entry()
+            .is_some_and(|entry| entry.rollback_allowed)
+        {
+            hints.push(("r", "undo run", KeyCode::Char('r')));
+        }
+        hints.push((
+            "Esc",
+            if self.details_focused {
+                "back"
+            } else if self.search.is_filtering() {
+                "clear search"
             } else {
                 "close"
-            };
-            modal = modal.close_hint(format!("Esc {escape}")).hints([
-                (
-                    "↑↓/jk",
-                    if self.details_focused {
-                        "scroll"
-                    } else {
-                        "select run"
-                    },
-                ),
-                ("Enter", "details"),
-                ("Esc", escape),
-                ("Tab/⇧Tab", "focus"),
-                ("/", "search"),
-                ("R", "refresh"),
-                ("r", "rollback"),
-                ("s", "sources"),
-                ("m", "metadata"),
-                ("q", "close"),
-            ]);
-        }
-        if let Some(notice) = &self.notice {
-            modal = modal.notice(
-                Line::from(format!("Notice: {notice}")).style(Style::default().fg(palette::YELLOW)),
+            },
+            KeyCode::Esc,
+        ));
+        hints
+    }
+
+    fn dream_modal(&self) -> Modal {
+        let escape = if self.confirmation.is_some() {
+            "cancel"
+        } else if self.details_focused {
+            "back"
+        } else if self.search.is_filtering() || self.search.is_active() {
+            "clear search"
+        } else {
+            "close"
+        };
+        let mut modal = Modal::new(self.title.clone())
+            .subtitle(self.dream_subtitle.clone())
+            .close_hint(format!("Esc {escape}"))
+            .hints(
+                self.dream_hints()
+                    .into_iter()
+                    .map(|(key, action, _)| (key, action)),
             );
+        if let Some(notice) = self.active_dream_notice() {
+            modal = modal
+                .notice(Line::from(notice.to_owned()).style(Style::default().fg(palette::YELLOW)));
         }
         modal
     }
@@ -361,16 +563,24 @@ impl ActivityPanel {
         let visible = self.visible_entries();
         let inner = region(
             area,
-            format!("1 Timeline ({}/{})", visible.len(), self.entries.len()),
+            "Runs".into(),
             !self.details_focused,
             self.mouse_style(ActivityMouseTarget::DreamTimeline),
             buffer,
         );
         let sections = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        let search = self
-            .search
-            .block_title(visible.len(), self.entries.len())
-            .unwrap_or_else(|| Line::from("/ Search runs"));
+        let query = self.search.query();
+        let search = if self.search.is_active() {
+            format!("/ {query}█ {} of {}", visible.len(), self.entries.len())
+        } else if self.search.is_filtering() {
+            format!(
+                "/ {query} · {} of {} · Esc clears",
+                visible.len(),
+                self.entries.len()
+            )
+        } else {
+            "/ Search status, reason or memory".into()
+        };
         Paragraph::new(search)
             .style(Style::default().fg(palette::MUTED))
             .render(sections[0], buffer);
@@ -394,56 +604,62 @@ impl ActivityPanel {
             .offset
             .min(self.selected)
             .max(self.selected.saturating_sub(capacity - 1));
-        let lines: Vec<_> = visible
-            .iter()
-            .enumerate()
-            .skip(offset)
-            .take(capacity)
-            .flat_map(|(index, entry)| {
-                let presentation = self.dream.presentations.get(&entry.id);
-                let style =
-                    Style::default()
-                        .fg(palette::TEXT)
-                        .add_modifier(if index == self.selected {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        });
-                let mut title = vec![Span::raw(format!(
-                    "{} ",
-                    if index == self.selected { "›" } else { " " }
-                ))];
-                if let Some((presentation, suffix)) = presentation.and_then(|value| {
-                    entry
-                        .title
-                        .strip_prefix(&value.status)
-                        .map(|suffix| (value, suffix))
-                }) {
-                    title.push(Span::styled(
-                        presentation.status.clone(),
-                        Style::default().fg(presentation.tone.color()),
-                    ));
-                    title.push(Span::raw(suffix.to_owned()));
-                } else {
-                    title.push(Span::raw(entry.title.clone()));
-                }
-                [
-                    Line::default(),
-                    Line::from(title).style(style),
-                    Line::from(format!("  {}", entry.summary))
-                        .style(Style::default().fg(palette::MUTED)),
-                    Line::default(),
-                ]
-            })
-            .collect();
-        Paragraph::new(lines).render(rows, buffer);
+        for (index, entry) in visible.iter().enumerate().skip(offset).take(capacity) {
+            let top = rows
+                .y
+                .saturating_add(((index - offset) as u16).saturating_mul(ITEM_HEIGHT));
+            let presentation = self.dream.presentations.get(&entry.id);
+            let status = presentation.map_or(entry.title.as_str(), |value| value.status.as_str());
+            let time = presentation.map_or("", |value| value.relative_time.as_str());
+            let tone = presentation.map_or(DreamStatusTone::Neutral, |value| value.tone);
+            let time_width = unicode_width::UnicodeWidthStr::width(time)
+                .min(usize::from(rows.width.saturating_sub(3))) as u16;
+            let title_width = rows
+                .width
+                .saturating_sub(time_width + u16::from(time_width > 0));
+            let mut title = vec![Span::styled(
+                if index == self.selected { "▌ " } else { "  " },
+                Style::default().fg(palette::BLUE),
+            )];
+            title.extend(status_spans(
+                &ellipsize(status, title_width.saturating_sub(2)),
+                tone,
+            ));
+            let title = Line::from(title);
+            Paragraph::new(title).render(
+                Rect::new(rows.x, top, title_width, u16::from(top < rows.bottom())),
+                buffer,
+            );
+            Paragraph::new(time)
+                .style(Style::default().fg(palette::FAINT))
+                .render(
+                    Rect::new(
+                        rows.right().saturating_sub(time_width),
+                        top,
+                        time_width,
+                        u16::from(top < rows.bottom()),
+                    ),
+                    buffer,
+                );
+            if top + 1 < rows.bottom() {
+                Paragraph::new(format!(
+                    "  {}",
+                    ellipsize(&entry.summary, rows.width.saturating_sub(2))
+                ))
+                .style(Style::default().fg(palette::MUTED))
+                .render(Rect::new(rows.x, top + 1, rows.width, 1), buffer);
+            }
+        }
         let selected_top = rows
             .y
             .saturating_add(((self.selected - offset) as u16).saturating_mul(ITEM_HEIGHT));
         // Selection is a persistent path marker, independent of keyboard focus.
         for y in selected_top..selected_top.saturating_add(ITEM_HEIGHT).min(rows.bottom()) {
             for x in rows.x..rows.right() {
-                buffer[(x, y)].set_bg(palette::SURFACE);
+                buffer[(x, y)].set_bg(palette::SURFACE_HOVER);
+            }
+            if rows.width > 0 {
+                buffer[(rows.x, y)].set_symbol("▌").set_fg(palette::BLUE);
             }
         }
         self.dream.offset = offset;
@@ -468,29 +684,24 @@ impl ActivityPanel {
         self.dream.details = area;
         let inner = region(
             area,
-            "2 Details".into(),
+            "Details".into(),
             self.details_focused,
             self.mouse_style(ActivityMouseTarget::DreamDetails),
             buffer,
         );
-        let sections = Layout::vertical([
-            Constraint::Min(0),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
         let Some(entry) = self.selected_entry() else {
-            Paragraph::new("Select a run to inspect its changes and source excerpts.")
+            Paragraph::new("Nothing selected.")
                 .style(Style::default().fg(palette::MUTED))
-                .wrap(Wrap { trim: false })
-                .render(sections[0], buffer);
+                .render(inner, buffer);
+            self.details_limit = 0;
             return;
         };
         let key = DreamDetailsKey {
             id: entry.id.clone(),
-            width: sections[0].width.max(1),
+            width: inner.width.max(1),
             sources: self.dream.sources_expanded,
             metadata: self.dream.metadata_expanded,
+            error: self.dream.error_expanded,
         };
         if self
             .dream
@@ -499,104 +710,227 @@ impl ActivityPanel {
             .is_none_or(|cache| cache.key != key)
         {
             let presentation = self.dream.presentations.get(&entry.id);
-            let mut lines = vec![
-                Line::default(),
-                Line::from(entry.title.clone())
-                    .style(Style::default().add_modifier(Modifier::BOLD)),
-                Line::from(entry.summary.clone()).style(Style::default().fg(palette::MUTED)),
-                Line::default(),
-            ];
+            let mut lines = vec![Line::default()];
             if let Some(presentation) = presentation {
-                lines.extend(presentation.detail_lines.clone());
-                if self.dream.sources_expanded {
-                    lines.push(Line::default());
-                    lines.push(Line::from("Source excerpts (not full conversations):"));
-                    lines.extend(dream_markdown(&presentation.sources, sections[0].width));
-                }
-                if self.dream.metadata_expanded {
-                    lines.push(Line::default());
-                    lines.push(Line::from("Metadata / recorded plan:"));
-                    lines.extend(
-                        presentation
-                            .metadata
-                            .lines()
-                            .map(|line| Line::from(line.to_owned())),
-                    );
-                }
+                let mut header = status_spans(&presentation.status, presentation.tone);
+                header[0].style = header[0].style.add_modifier(Modifier::BOLD);
+                header.push(Span::styled(
+                    format!(
+                        " · {} · {} sessions",
+                        presentation.relative_time, presentation.session_count
+                    ),
+                    Style::default().fg(palette::MUTED),
+                ));
+                lines.push(Line::from(header));
             } else {
-                lines.extend(dream_markdown(&entry.details, sections[0].width));
+                lines.push(Line::from(entry.title.clone()));
             }
             lines.push(Line::default());
-            lines.push(
-                Line::from(if entry.rollback_allowed {
-                    "r · Preview whole-run rollback (conflict checked)"
-                } else {
-                    "Rollback unavailable for this record."
-                })
-                .style(Style::default().fg(palette::MUTED)),
-            );
-            self.dream.cached_details = Some(DreamDetailsCache::new(key, lines));
+            let mut toggles = Vec::new();
+            if let Some(presentation) = presentation {
+                lines.extend(presentation.detail_lines.clone());
+                if let Some(error) = &presentation.raw_error {
+                    lines.push(Line::default());
+                    toggles.push(('e', lines.len()));
+                    lines.push(disclosure('e', "Raw error", self.dream.error_expanded));
+                    if self.dream.error_expanded {
+                        lines.extend(error.lines().map(|line| {
+                            Line::styled(line.to_owned(), Style::default().fg(palette::RED_MUTED))
+                        }));
+                    }
+                }
+            } else {
+                lines.extend(dream_markdown(&entry.details, inner.width));
+            }
+            lines.push(Line::default());
+            toggles.push(('s', lines.len()));
+            lines.push(disclosure(
+                's',
+                &format!(
+                    "Sessions in this run ({})",
+                    presentation.map_or(0, |value| value.session_count)
+                ),
+                self.dream.sources_expanded,
+            ));
+            if self.dream.sources_expanded
+                && let Some(presentation) = presentation
+            {
+                lines.extend(dream_markdown(&presentation.sources, inner.width));
+            }
+            lines.push(Line::default());
+            toggles.push(('m', lines.len()));
+            lines.push(disclosure(
+                'm',
+                "Plan and ids",
+                self.dream.metadata_expanded,
+            ));
+            if self.dream.metadata_expanded
+                && let Some(presentation) = presentation
+            {
+                lines.extend(presentation.metadata.lines().map(|line| {
+                    Line::styled(line.to_owned(), Style::default().fg(palette::MUTED))
+                }));
+            }
+            let mut cache = DreamDetailsCache::new(key, lines);
+            cache.toggles = toggles
+                .into_iter()
+                .map(|(section, index)| (section, cache.paragraphs[index].0))
+                .collect();
+            self.dream.cached_details = Some(cache);
             #[cfg(test)]
             {
                 self.dream.detail_builds += 1;
             }
         }
-        let cache = self
-            .dream
-            .cached_details
-            .as_ref()
-            .expect("details prepared");
-        self.details_limit = cache
-            .height
-            .saturating_sub(usize::from(sections[0].height))
-            .min(usize::from(u16::MAX)) as u16;
-        self.details_scroll = self.details_scroll.min(self.details_limit);
-        cache.render(sections[0], buffer, self.details_scroll);
-        self.dream.sources = sections[1];
-        self.dream.metadata = sections[2];
-        for (area, expanded, label) in [
-            (
-                sections[1],
-                self.dream.sources_expanded,
-                "Source excerpts [s]",
-            ),
-            (
-                sections[2],
-                self.dream.metadata_expanded,
-                "Metadata / recorded plan [m]",
-            ),
-        ] {
-            let target = if label.starts_with("Source") {
-                ActivityMouseTarget::DreamSources
-            } else {
-                ActivityMouseTarget::DreamMetadata
-            };
-            Paragraph::new(format!("{} {label}", if expanded { "▾" } else { "▸" }))
-                .style(
-                    self.mouse_style(target)
-                        .unwrap_or_else(|| Style::default().fg(palette::MUTED)),
-                )
-                .render(area, buffer);
-        }
+        // Temporarily take ownership to keep cached paragraphs reusable while updating hit regions.
+        let cache = self.dream.cached_details.take().expect("details prepared");
+        self.render_dream_cache(inner, buffer, &cache);
+        self.dream.cached_details = Some(cache);
     }
 
-    fn render_dream_text(&mut self, area: Rect, buffer: &mut Buffer, text: Text<'static>) {
-        if area.is_empty() {
-            self.details_limit = 0;
-            return;
-        }
-        let paragraph = Paragraph::new(text)
-            .style(Style::default().fg(palette::TEXT))
-            .wrap(Wrap { trim: false });
-        self.details_limit = paragraph
-            .line_count(area.width)
+    fn render_dream_cache(&mut self, area: Rect, buffer: &mut Buffer, cache: &DreamDetailsCache) {
+        self.details_limit = cache
+            .height
             .saturating_sub(usize::from(area.height))
             .min(usize::from(u16::MAX)) as u16;
+        if let Some(section) = self.dream.jump_to.take()
+            && let Some((_, top)) = cache.toggles.iter().find(|(key, _)| *key == section)
+        {
+            self.details_scroll = (*top).min(usize::from(u16::MAX)) as u16;
+        }
         self.details_scroll = self.details_scroll.min(self.details_limit);
-        paragraph
-            .scroll((self.details_scroll, 0))
-            .render(area, buffer);
+        cache.render(area, buffer, self.details_scroll);
+        for (section, top) in &cache.toggles {
+            let scroll = usize::from(self.details_scroll);
+            if *top < scroll || *top >= scroll + usize::from(area.height) {
+                continue;
+            }
+            let hit = Rect::new(area.x, area.y + (*top - scroll) as u16, area.width, 1);
+            let target = match section {
+                'e' => {
+                    self.dream.error = hit;
+                    ActivityMouseTarget::DreamRawError
+                }
+                's' => {
+                    self.dream.sources = hit;
+                    ActivityMouseTarget::DreamSources
+                }
+                'm' => {
+                    self.dream.metadata = hit;
+                    ActivityMouseTarget::DreamMetadata
+                }
+                'd' => {
+                    self.dream.diff = hit;
+                    ActivityMouseTarget::DreamDiff
+                }
+                _ => continue,
+            };
+            if let Some(style) = self.mouse_style(target) {
+                buffer.set_style(hit, style);
+            }
+        }
     }
+}
+
+fn status_spans(status: &str, tone: DreamStatusTone) -> Vec<Span<'static>> {
+    let (label, count) = status
+        .split_once(" ×")
+        .map_or((status, None), |(label, count)| (label, Some(count)));
+    let mut spans = vec![Span::styled(
+        label.to_owned(),
+        Style::default().fg(tone.color()),
+    )];
+    if let Some(count) = count {
+        spans.push(Span::styled(
+            format!(" ×{count}"),
+            Style::default().fg(palette::FAINT),
+        ));
+    }
+    spans
+}
+
+/// Wrap a multi-span row so continuation lines start under its text column,
+/// keeping aligned columns (`New  fact  <title> · global`) readable when the
+/// title wraps. The leading spans (two for three-plus spans, otherwise one) form
+/// the fixed columns; everything after them wraps with its own styles.
+fn hanging_indent(line: Line<'static>, width: u16) -> Text<'static> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    let total: usize = line.spans.iter().map(|span| span.content.width()).sum();
+    if line.spans.len() < 2 || total <= usize::from(width) {
+        return Text::from(line);
+    }
+    let columns = if line.spans.len() >= 3 { 2 } else { 1 };
+    let (prefix, rest) = line.spans.split_at(columns);
+    let indent: usize = prefix.iter().map(|span| span.content.width()).sum();
+    let available = usize::from(width).saturating_sub(indent);
+    if available < 12 {
+        return Text::from(line);
+    }
+    let mut rows: Vec<Vec<Span<'static>>> = vec![prefix.to_vec()];
+    let mut used = 0;
+    for (index, span) in rest.iter().enumerate() {
+        // Keep short trailing tags such as ` · global` in one piece.
+        let span_width = span.content.width();
+        if index > 0 && used + span_width > available && span_width <= available {
+            rows.push(vec![Span::raw(" ".repeat(indent))]);
+            used = 0;
+        }
+        let mut chunk = String::new();
+        for character in span.content.chars() {
+            let character_width = character.width().unwrap_or(0);
+            if used + character_width > available {
+                if !chunk.is_empty() {
+                    let row = rows.last_mut().expect("one row");
+                    row.push(Span::styled(std::mem::take(&mut chunk), span.style));
+                }
+                rows.push(vec![Span::raw(" ".repeat(indent))]);
+                used = 0;
+            }
+            chunk.push(character);
+            used += character_width;
+        }
+        if !chunk.is_empty() {
+            let row = rows.last_mut().expect("one row");
+            row.push(Span::styled(chunk, span.style));
+        }
+    }
+    Text::from(
+        rows.into_iter()
+            .map(|row| Line::from(row).style(line.style))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn disclosure(key: char, label: &str, expanded: bool) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{key} "), Style::default().fg(palette::BLUE)),
+        Span::styled(
+            format!("{} {label}", if expanded { "▾" } else { "▸" }),
+            Style::default().fg(palette::MUTED),
+        ),
+    ])
+}
+
+fn ellipsize(text: &str, width: u16) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if text.width() <= usize::from(width) {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut result = String::new();
+    let mut used = 0;
+    for character in text.chars() {
+        let character_width = character.width().unwrap_or(0);
+        if used + character_width >= usize::from(width) {
+            break;
+        }
+        result.push(character);
+        used += character_width;
+    }
+    result.push('…');
+    result
 }
 
 fn dream_markdown(source: &str, width: u16) -> Vec<Line<'static>> {
@@ -630,11 +964,13 @@ fn region(
         .borders(Borders::TOP)
         .border_style(Style::default().fg(palette::BORDER))
         .title(
-            Line::from(format!(" {}{title} ", if focused { "● " } else { "" })).style(
-                interaction.unwrap_or_else(|| {
-                    Style::default().fg(if focused { role::FOCUS } else { palette::MUTED })
-                }),
-            ),
+            Line::from(format!(" {title} ")).style(interaction.unwrap_or_else(|| {
+                Style::default().fg(if focused {
+                    palette::BLUE
+                } else {
+                    palette::MUTED
+                })
+            })),
         );
     let inner = block.inner(area);
     block.render(area, buffer);
@@ -671,20 +1007,157 @@ mod tests {
     }
 
     #[test]
-    fn narrow_modal_keeps_all_navigation_and_action_hints() {
+    fn inline_disclosures_jump_on_expand_and_reset_only_raw_error() {
+        let mut panel = panel(ActivityMode::Dream);
+        panel.set_dream_presentations(BTreeMap::from([(
+            "alpha".into(),
+            DreamPresentation {
+                status: "Failed ×2".into(),
+                tone: DreamStatusTone::Failed,
+                detail_lines: (0..30)
+                    .map(|index| Line::from(format!("Attempt {index}")))
+                    .collect(),
+                raw_error: Some("raw diagnostic\n".repeat(30)),
+                sources: "source excerpt\n\n".repeat(30),
+                metadata: "plan ids".into(),
+                session_count: 2,
+                relative_time: "1h ago".into(),
+                ..Default::default()
+            },
+        )]));
+        press(&mut panel, KeyCode::Enter);
+        render(&mut panel, 65, 24);
+        assert!(panel.dream.error.is_empty());
+        press(&mut panel, KeyCode::Char('e'));
+        let screen = render(&mut panel, 65, 24);
+        assert!(panel.details_scroll > 0);
+        assert!(!panel.dream.error.is_empty());
+        assert!(screen.contains("e ▾ Raw error"));
+        let scroll = panel.details_scroll;
+        press(&mut panel, KeyCode::Char('e'));
+        assert_eq!(panel.details_scroll, scroll, "collapse must not jump");
+        assert!(panel.dream.jump_to.is_none());
+        press(&mut panel, KeyCode::Char('s'));
+        render(&mut panel, 65, 24);
+        assert!(!panel.dream.sources.is_empty());
+        press(&mut panel, KeyCode::Char('m'));
+        press(&mut panel, KeyCode::Char('e'));
+        press(&mut panel, KeyCode::Esc);
+        assert!(!panel.dream.error_expanded);
+        assert!(panel.dream.sources_expanded);
+        assert!(panel.dream.metadata_expanded);
+        assert!(panel.dream.jump_to.is_none());
+        press(&mut panel, KeyCode::Char('e'));
+        assert!(panel.dream.error_expanded);
+        render(&mut panel, 140, 30);
+        let rows = panel.dream.rows;
+        click(&mut panel, rows, ITEM_HEIGHT);
+        assert_eq!(panel.selected, 1);
+        assert!(!panel.dream.error_expanded);
+        assert!(panel.dream.sources_expanded);
+        assert!(panel.dream.metadata_expanded);
+    }
+
+    #[test]
+    fn contextual_footer_clicks_and_confirmation_diff_are_actionable() {
+        let mut panel = panel(ActivityMode::Dream);
+        render(&mut panel, 45, 24);
+        let enter = panel
+            .dream
+            .hints
+            .iter()
+            .find(|(_, key)| *key == KeyCode::Enter)
+            .unwrap()
+            .0;
+        click(&mut panel, enter, 0);
+        assert!(panel.details_focused);
+        let screen = render(&mut panel, 65, 24);
+        assert!(screen.contains("s sessions"));
+        assert!(!screen.contains("Enter open"));
+        panel.pending_rollback = Some("alpha".into());
+        assert!(
+            panel.show_rollback_confirmation(
+                "alpha".into(),
+                "Remove the newly created memory.".into()
+            )
+        );
+        panel.set_dream_rollback_diff("raw-before-after-marker".into());
+        let screen = render(&mut panel, 65, 24);
+        assert!(screen.contains("Undo this run?"));
+        assert!(!screen.contains("raw-before-after-marker"));
+        let diff = panel.dream.diff;
+        assert!(!diff.is_empty());
+        click(&mut panel, diff, 0);
+        assert!(panel.dream.diff_expanded);
+        assert!(render(&mut panel, 65, 24).contains("raw-before-after-marker"));
+        let cancel = panel.dream.cancel;
+        click(&mut panel, cancel, 0);
+        assert!(panel.confirmation.is_none());
+    }
+
+    #[test]
+    fn ellipsis_respects_wide_characters_and_tiny_widths() {
+        assert_eq!(ellipsize("中文内容", 5), "中文…");
+        assert_eq!(ellipsize("long", 1), "…");
+        assert_eq!(ellipsize("long", 0), "");
+        assert_eq!(ellipsize("short", 5), "short");
+    }
+
+    #[test]
+    fn baseline_narrow_layout_and_matching_mouse_release() {
+        let mut panel = panel(ActivityMode::Dream);
+        render(&mut panel, 40, 24);
+        assert!(!panel.dream.rows.is_empty());
+        assert!(panel.dream.details.is_empty());
+        let rows = panel.dream.rows;
+        mouse(
+            &mut panel,
+            rows,
+            ITEM_HEIGHT,
+            MouseEventKind::Down(MouseButton::Left),
+        );
+        assert_eq!(panel.selected, 0);
+        mouse(
+            &mut panel,
+            rows,
+            ITEM_HEIGHT,
+            MouseEventKind::Up(MouseButton::Left),
+        );
+        assert_eq!(panel.selected, 1);
+        press(&mut panel, KeyCode::Enter);
+        render(&mut panel, 40, 24);
+        assert!(panel.dream.rows.is_empty());
+        assert!(!panel.dream.details.is_empty());
+        panel.pending_rollback = Some("beta".into());
+        assert!(panel.show_rollback_confirmation("beta".into(), "preview".into()));
+        render(&mut panel, 40, 24);
+        let confirm = panel.dream.confirm;
+        let cancel = panel.dream.cancel;
+        mouse(
+            &mut panel,
+            confirm,
+            0,
+            MouseEventKind::Down(MouseButton::Left),
+        );
+        assert_eq!(
+            mouse(&mut panel, cancel, 0, MouseEventKind::Up(MouseButton::Left)),
+            ActivityAction::None
+        );
+        assert!(panel.confirmation.is_some());
+        assert_eq!(click(&mut panel, cancel, 0), ActivityAction::None);
+        assert!(panel.confirmation.is_none());
+    }
+
+    #[test]
+    fn narrow_modal_shows_contextual_navigation_and_action_hints() {
         let mut panel = panel(ActivityMode::Dream);
         let screen = render(&mut panel, 40, 24);
         for hint in [
-            "↑↓/jk select run",
-            "Enter details",
+            "↑↓ select",
+            "Enter open",
             "Esc close",
-            "Tab/⇧Tab focus",
             "/ search",
-            "R refresh",
-            "r rollback",
-            "s sources",
-            "m metadata",
-            "q close",
+            "r undo run",
         ] {
             assert!(screen.contains(hint), "missing {hint}:\n{screen}");
         }
@@ -762,9 +1235,14 @@ mod tests {
         assert_eq!(click(&mut panel, second, 0), ActivityAction::None);
         assert_eq!(panel.selected, 1);
 
+        // Inline disclosures follow the long detail body instead of being pinned.
+        press(&mut panel, KeyCode::Enter);
+        panel.render(area, &mut buffer);
+        press(&mut panel, KeyCode::End);
         buffer.reset();
         panel.render(area, &mut buffer);
         let sources = panel.dream.sources;
+        assert!(!sources.is_empty());
         assert!(!panel.dream.sources_expanded);
         assert_eq!(
             mouse(
@@ -822,7 +1300,7 @@ mod tests {
     }
 
     #[test]
-    fn padded_selection_and_status_survive_focus_changes_in_both_themes() {
+    fn compact_selection_and_status_survive_focus_changes_in_both_themes() {
         for theme in [Theme::Dark, Theme::Light] {
             let mut panel = panel(ActivityMode::Dream);
             panel.entries[0].title = "Applied · just now".into();
@@ -834,6 +1312,7 @@ mod tests {
                     detail_lines: vec![Line::from("Actual change")],
                     metadata: "private-metadata-marker".into(),
                     sources: "private-source-marker".into(),
+                    ..Default::default()
                 },
             )]));
             for key in [
@@ -851,7 +1330,7 @@ mod tests {
                 theme::apply(theme, area, &mut buffer);
                 let mut expected = Buffer::empty(Rect::new(0, 0, 1, 1));
                 expected[(0, 0)]
-                    .set_bg(palette::SURFACE)
+                    .set_bg(palette::SURFACE_HOVER)
                     .set_fg(palette::GREEN);
                 theme::apply(theme, expected.area, &mut expected);
                 for y in rows.y..rows.y + ITEM_HEIGHT {
@@ -859,14 +1338,10 @@ mod tests {
                         assert_eq!(buffer[(x, y)].bg, expected[(0, 0)].bg);
                     }
                 }
-                assert_eq!(buffer[(rows.x + 2, rows.y + 1)].fg, expected[(0, 0)].fg);
-                for top in [rows.y, rows.y + ITEM_HEIGHT] {
-                    for y in [top, top + ITEM_HEIGHT - 1] {
-                        for x in rows.x..rows.right() {
-                            assert_eq!(buffer[(x, y)].symbol(), " ");
-                        }
-                    }
-                }
+                assert_eq!(buffer[(rows.x + 2, rows.y)].fg, expected[(0, 0)].fg);
+                assert_eq!(ITEM_HEIGHT, 2);
+                assert_eq!(buffer[(rows.x, rows.y)].symbol(), "▌");
+                assert_eq!(buffer[(rows.x, rows.y + 1)].symbol(), "▌");
                 assert_ne!(
                     buffer[(rows.x, rows.y + ITEM_HEIGHT)].bg,
                     expected[(0, 0)].bg
@@ -896,10 +1371,12 @@ mod tests {
                 ],
                 metadata: r##"{"raw": "**literal**", "heading": "# literal"}"##.into(),
                 sources: "# Source heading\n\nA **strong** claim with `inline_code`.\n\n- first item\n- second item\n\n```rust\nlet answer = 42;\n```".into(),
+                ..Default::default()
             },
         )]));
         press(&mut panel, KeyCode::Enter);
         press(&mut panel, KeyCode::Char('s'));
+        panel.dream.jump_to = None;
         panel
     }
 
@@ -1003,6 +1480,7 @@ mod tests {
                 width,
                 sources: true,
                 metadata: false,
+                error: false,
             };
             let cache = DreamDetailsCache::new(key, lines.clone());
             let paragraph = Paragraph::new(lines.clone())
@@ -1033,6 +1511,7 @@ mod tests {
     fn source_markdown_styles_prose_without_changing_typed_diff_or_raw_metadata() {
         let mut panel = markdown_panel();
         press(&mut panel, KeyCode::Char('m'));
+        panel.dream.jump_to = None;
         let area = Rect::new(0, 0, 140, 50);
         let mut buffer = Buffer::empty(area);
         panel.render(area, &mut buffer);

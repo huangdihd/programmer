@@ -10,6 +10,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 
 use super::App;
+
+mod dream;
 use crate::memory::dream::{DreamHistory, DreamRunStatus};
 use crate::peers::graph::{GraphRecord, ObservedState};
 use crate::response::message_item::PeerDelegationState;
@@ -66,7 +68,7 @@ pub(crate) fn open_graph(app: &mut App<'_>) {
 fn open(app: &mut App<'_>, mode: ActivityMode, session_only: bool) {
     let title = match mode {
         ActivityMode::Dream if session_only => "Dream history · current session",
-        ActivityMode::Dream => "Dream history · current workspace",
+        ActivityMode::Dream => "Dream history",
         ActivityMode::SessionGraph => "Session graph · direct relationships",
     };
     app.ui.activity_page = Some(ActivityPage::new(
@@ -105,22 +107,64 @@ fn refresh(app: &mut App<'_>) {
     let result = match view.mode {
         ActivityMode::Dream => {
             crate::memory::MemoryManager::for_current_dir().and_then(|manager| {
-                let records = manager.dream_history_list()?;
-                Ok(records
-                    .into_iter()
-                    .filter(|record| {
-                        !view.session_only
-                            || record
-                                .sources
-                                .iter()
-                                .any(|source| source.session_id == app.agent_loop.session.uuid)
-                    })
-                    .map(|record| {
-                        dream_presentations
-                            .insert(record.run_id.clone(), dream_presentation(&record));
-                        dream_entry(record)
-                    })
-                    .collect())
+                let mut records = manager.dream_history_list()?;
+                let timestamps: BTreeMap<_, _> = records.iter().map(|record| (record.run_id.clone(), record.created_at)).collect();
+                records.retain(|record| !view.session_only || record.sources.iter().any(|source| source.session_id == app.agent_loop.session.uuid));
+                records.sort_by(|left, right| right.created_at.cmp(&left.created_at).then_with(|| right.run_id.cmp(&left.run_id)));
+                let queue = manager.dream_queue_snapshot();
+                let queued_sessions = queue.as_ref().ok().map(|sources| sources.iter().filter(|source| !view.session_only || source.session_id == app.agent_loop.session.uuid).map(|source| &source.session_id).collect::<std::collections::BTreeSet<_>>().len());
+                let queue_label = queued_sessions.map(|count| format!("{count} sessions queued")).unwrap_or_else(|| "queue unavailable".into());
+                let warning = dream::recent_failures(&records, queued_sessions);
+                page.panel.set_dream_context(format!("{} · {} runs · {queue_label}", manager.dream_workspace_label(), records.len()), warning);
+                let mut entries = Vec::new();
+                for group in dream::groups(&records) {
+                    let record = group[0];
+                    let mut presentation = dream_presentation(record);
+                    let mut entry = dream_entry(record.clone());
+                    if let Some(time) = record.original_run_id.as_ref().and_then(|id| timestamps.get(id))
+                        && record.status == DreamRunStatus::RolledBack
+                    {
+                        entry.summary = format!("Undid the run from {}", relative_time_label(*time));
+                    }
+                    if let Some(time) = record.rollback_run_id.as_ref().and_then(|id| timestamps.get(id)) {
+                        entry.summary = format!("Undone {} · was {}", relative_time_label(*time), dream::changes(record).0);
+                        append_dream_lines(&mut presentation.detail_lines, &format!("Undone {}.", relative_time_label(*time)), palette::MUTED);
+                    }
+                    if group.len() > 1 {
+                        presentation.status.push_str(&format!(" ×{}", group.len()));
+                        entry.title = format!("{} · {}", presentation.status, presentation.relative_time);
+                        append_dream_lines(&mut presentation.detail_lines, "\nAttempts", palette::TEXT);
+                        for attempt in &group {
+                            append_dream_lines(&mut presentation.detail_lines, &format!("  {:<9}{}", relative_time_label(attempt.created_at), dream::failure_reason(attempt.status, attempt.error.as_deref(), None).short), palette::TEXT);
+                        }
+                        presentation.session_count = group.iter().flat_map(|attempt| &attempt.sources).map(|source| &source.session_id).collect::<std::collections::BTreeSet<_>>().len();
+                        entry.summary = format!("{} · {} sessions", dream::failure_reason(record.status, record.error.as_deref(), None).short, presentation.session_count);
+                        presentation.sources = group.iter().map(|attempt| dream_presentation(attempt).sources).collect::<Vec<_>>().join("\n");
+                        presentation.metadata = group.iter().map(|attempt| dream_presentation(attempt).metadata).collect::<Vec<_>>().join("\n\n");
+                        let raw_errors = group.iter().filter_map(|attempt| attempt.error.as_ref().map(|error| format!("{}\n{error}", time_label(attempt.created_at)))).collect::<Vec<_>>().join("\n\n");
+                        presentation.raw_error = (!raw_errors.is_empty()).then_some(raw_errors);
+                    }
+                    if dream::failure_key(record).is_some() || record.status == DreamRunStatus::Preview {
+                        let message = match &queue {
+                            Ok(pending) => {
+                                let count = dream::queued_source_sessions(&group, pending);
+                                if count == 0 {
+                                    "No source sessions from this run are currently queued.".into()
+                                } else if group.iter().all(|attempt| attempt.before.is_empty() && attempt.after.is_empty()) && record.status != DreamRunStatus::Preview {
+                                    format!("Nothing was changed. The {count} sessions stay queued and are retried on the next run.")
+                                } else {
+                                    format!("{count} source sessions are still queued.")
+                                }
+                            }
+                            Err(_) => "Queue status unavailable; source sessions may or may not still be queued.".into(),
+                        };
+                        append_dream_lines(&mut presentation.detail_lines, &format!("\n{message}"), palette::MUTED);
+                    }
+                    presentation.searchable_text = group.iter().map(|attempt| dream::search_text(attempt)).collect::<Vec<_>>().join("\n");
+                    dream_presentations.insert(record.run_id.clone(), presentation);
+                    entries.push(entry);
+                }
+                Ok(entries)
             })
         }
         ActivityMode::SessionGraph => load_graph_entries(
@@ -276,19 +320,24 @@ fn handle_action(app: &mut App<'_>, action: ActivityAction) {
         ActivityAction::RequestRollback(id) => {
             let result = crate::memory::MemoryManager::for_current_dir().and_then(|manager| {
                 let preview = manager.dream_rollback_preview(&id)?;
-                if !preview.conflicts.is_empty() {
-                    return Err(format!("Rollback blocked: later changes affect {}", preview.conflicts.join(", ")));
+                if preview.run_id != id {
+                    return Err("Undo preview does not match the selected run.".into());
                 }
                 let record = manager.dream_history_detail(&id)?;
-                Ok(format!(
-                    "Undo the entire Dream run {}?\nAffected memories: {}\n\n{}\n\nOnly this run's changes are undone. Recall statistics and unrelated memories are preserved. Source transcripts will NOT be requeued. A new audit record is retained.\n\nConfirm with y; cancel with n or Esc.",
-                    preview.run_id, preview.affected_ids.len(), memory_changes(&record, true),
-                ))
+                let details = dream::rollback_details(
+                    &record,
+                    &preview.run_id,
+                    &preview.affected_ids,
+                    &preview.conflicts,
+                )?;
+                Ok((details, memory_changes(&record, true)))
             });
             match result {
-                Ok(details) => {
-                    if let Some(panel) = app.ui.activity_page.as_mut().map(|page| &mut page.panel) {
-                        panel.show_rollback_confirmation(id, details);
+                Ok((details, raw_diff)) => {
+                    if let Some(panel) = app.ui.activity_page.as_mut().map(|page| &mut page.panel)
+                        && panel.show_rollback_confirmation(id, details)
+                    {
+                        panel.set_dream_rollback_diff(raw_diff);
                     }
                 }
                 Err(error) => show_error(app, error),
@@ -298,7 +347,7 @@ fn handle_action(app: &mut App<'_>, action: ActivityAction) {
             let result = crate::memory::MemoryManager::for_current_dir()
                 .and_then(|manager| manager.dream_rollback(&id));
             match result {
-                Ok(_) => {
+                Ok(result) => {
                     app.agent_loop
                         .session
                         .conversation
@@ -309,6 +358,12 @@ fn handle_action(app: &mut App<'_>, action: ActivityAction) {
                         ));
                     app.ui.conversation_panel.scroll_to_bottom();
                     refresh(app);
+                    if let Some(page) = app.ui.activity_page.as_mut() {
+                        page.panel.show_notice(format!(
+                            "Undid {} memories; skipped 0.",
+                            result.affected_ids.len()
+                        ));
+                    }
                 }
                 Err(error) => show_error(app, error),
             }
@@ -344,11 +399,7 @@ fn relative_time_label(seconds: u64) -> String {
 }
 
 fn dream_entry(record: DreamHistory) -> ActivityEntry {
-    let status = if record.rollback_run_id.is_some() {
-        "Applied · subsequently rolled back".to_string()
-    } else {
-        dream_status_label(record.status)
-    };
+    let status = dream::status(&record).0;
     let policy = record
         .plan
         .as_ref()
@@ -393,10 +444,11 @@ fn dream_entry(record: DreamHistory) -> ActivityEntry {
             source.session_id, source.id, source.transcript
         ));
     }
+    let summary = dream_summary(&record);
     ActivityEntry {
         id: record.run_id,
         title: format!("{status} · {}", relative_time_label(record.created_at)),
-        summary: format!("{policy} · {} source excerpts", record.sources.len()),
+        summary,
         details,
         from: None,
         to: None,
@@ -405,76 +457,106 @@ fn dream_entry(record: DreamHistory) -> ActivityEntry {
     }
 }
 
-fn dream_status_label(status: DreamRunStatus) -> String {
-    match status {
-        DreamRunStatus::Generating => "Unconfirmed · generation started".into(),
-        _ => format!("{status:?}"),
+fn dream_summary(record: &DreamHistory) -> String {
+    if dream::failure_key(record).is_some() {
+        return format!(
+            "{} · {} sessions",
+            dream::failure_reason(record.status, record.error.as_deref(), None).short,
+            record
+                .sources
+                .iter()
+                .map(|source| &source.session_id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        );
+    }
+    let summary = dream::changes(record).0;
+    match record.status {
+        DreamRunStatus::Preview => format!("Not applied · {summary}"),
+        DreamRunStatus::Applied if record.rollback_run_id.is_some() => {
+            format!("Undone · was {summary}")
+        }
+        DreamRunStatus::RolledBack => "Undid an earlier Dream run".into(),
+        DreamRunStatus::Generating => format!(
+            "Writing plan · {} sessions",
+            record
+                .sources
+                .iter()
+                .map(|source| &source.session_id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        ),
+        _ => summary,
     }
 }
 
 fn dream_presentation(record: &DreamHistory) -> DreamPresentation {
-    let subsequently_rolled_back =
-        record.status == DreamRunStatus::Applied && record.rollback_run_id.is_some();
-    let status = if subsequently_rolled_back {
-        "Applied · subsequently rolled back".to_string()
-    } else {
-        dream_status_label(record.status)
-    };
-    let tone = match record.status {
-        DreamRunStatus::Applied if subsequently_rolled_back => DreamStatusTone::Neutral,
-        DreamRunStatus::Applied => DreamStatusTone::Applied,
-        DreamRunStatus::Generating | DreamRunStatus::Preview => DreamStatusTone::Pending,
-        DreamRunStatus::ApplyFailed
-        | DreamRunStatus::Interrupted
-        | DreamRunStatus::Incomplete
-        | DreamRunStatus::GenerationFailed => DreamStatusTone::Failed,
-        DreamRunStatus::RolledBack => DreamStatusTone::Neutral,
-    };
+    let (status, tone) = dream::status(record);
+    let status = status.to_string();
     let status_color = match &tone {
-        DreamStatusTone::Pending => palette::YELLOW,
+        DreamStatusTone::Running => palette::BLUE,
+        DreamStatusTone::Preview => palette::PURPLE,
+        DreamStatusTone::Warning => palette::YELLOW,
         DreamStatusTone::Applied => palette::GREEN,
         DreamStatusTone::Failed => palette::RED,
-        DreamStatusTone::Neutral => palette::TEXT,
+        DreamStatusTone::Neutral => palette::MUTED,
     };
     let mut detail_lines = Vec::new();
-    append_dream_lines(
-        &mut detail_lines,
-        &format!("Status: {status}"),
-        status_color,
-    );
+    if matches!(
+        record.status,
+        DreamRunStatus::GenerationFailed
+            | DreamRunStatus::ApplyFailed
+            | DreamRunStatus::Interrupted
+            | DreamRunStatus::Incomplete
+    ) {
+        let reason = dream::failure_reason(record.status, record.error.as_deref(), None);
+        append_dream_lines(&mut detail_lines, &reason.explanation, status_color);
+        if let Some(upstream) = reason.upstream {
+            append_dream_lines(&mut detail_lines, &format!("“{upstream}”"), palette::TEXT);
+        }
+    }
     if record.status == DreamRunStatus::Generating {
         append_dream_lines(
             &mut detail_lines,
-            "Generation was started; no final result is recorded yet. It may still be running or have been interrupted. This is not a liveness indicator.",
+            "Generation started; no final result has been recorded. This is not a liveness indicator.",
             palette::TEXT,
         );
     }
     if record.status == DreamRunStatus::Preview {
         append_dream_lines(
             &mut detail_lines,
-            "Preview only; this plan has not been applied.",
+            "Not applied. Review the proposed changes, then use /memory dream apply to apply the preview.",
             palette::TEXT,
         );
     }
-    if let Some(error) = &record.error {
+    if record.rollback_run_id.is_some() {
         append_dream_lines(
             &mut detail_lines,
-            &format!("\nError: {error}"),
-            palette::RED,
-        );
-    }
-    append_dream_lines(&mut detail_lines, "\nMemory changes:", palette::TEXT);
-    append_dream_changes(&mut detail_lines, record);
-    append_dream_lines(&mut detail_lines, "\nOperation results:", palette::TEXT);
-    if record.outcomes.is_empty() {
-        append_dream_lines(
-            &mut detail_lines,
-            "No recorded operation results.",
+            "This run was undone. The changes below describe its original result, not current memory state.",
             palette::TEXT,
         );
     }
-    for outcome in &record.outcomes {
-        append_dream_lines(&mut detail_lines, &format!("• {outcome}"), palette::TEXT);
+    let (summary, changes) = dream::changes(record);
+    if !changes.is_empty() {
+        detail_lines.push(Line::default());
+        detail_lines.push(
+            Line::from(if record.status == DreamRunStatus::Preview {
+                "Would change"
+            } else {
+                "Changes"
+            })
+            .style(
+                Style::default()
+                    .fg(palette::TEXT)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            ),
+        );
+        detail_lines.extend(changes);
+    } else if matches!(
+        record.status,
+        DreamRunStatus::Applied | DreamRunStatus::Preview
+    ) {
+        append_dream_lines(&mut detail_lines, &format!("\n{summary}."), palette::MUTED);
     }
 
     let policy = record
@@ -493,6 +575,17 @@ fn dream_presentation(record: &DreamHistory) -> DreamPresentation {
     if let Some(id) = &record.original_run_id {
         metadata.push_str(&format!("Linked original run: {id}\n"));
     }
+    for source in &record.sources {
+        metadata.push_str(&format!(
+            "Source: {} · session {}\n",
+            source.id, source.session_id
+        ));
+    }
+    metadata.push_str(&format!(
+        "\nRaw memory diff:\n{}\nOperation results:\n{}\n",
+        memory_changes(record, false),
+        record.outcomes.join("\n")
+    ));
     if let Some(plan) = &record.plan {
         metadata.push_str("\nRecorded plan:\n");
         match serde_json::to_string_pretty(plan) {
@@ -500,20 +593,58 @@ fn dream_presentation(record: &DreamHistory) -> DreamPresentation {
             Err(error) => metadata.push_str(&format!("Cannot render plan: {error}")),
         }
     }
-    let mut sources = String::from("Source excerpts (not complete conversations):\n");
+    let mut sources = String::new();
     if record.sources.is_empty() {
         sources.push_str("No recorded source excerpts.\n");
     }
     for source in &record.sources {
+        let first_input = source
+            .transcript
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("User: ")
+                    .or_else(|| line.strip_prefix("user: "))
+            })
+            .or_else(|| {
+                source
+                    .transcript
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+            })
+            .unwrap_or("Recorded excerpt");
         sources.push_str(&format!(
-            "\nSession {} · {}\n{}\n",
-            source.session_id, source.id, source.transcript,
+            "\n{} · {}\n{}\n",
+            relative_time_label(source.created_at),
+            crate::session::truncate_first_line(first_input, 100),
+            source.transcript
         ));
     }
     DreamPresentation {
         status,
         tone,
+        searchable_text: dream::search_text(record),
         detail_lines,
+        raw_error: record.error.clone(),
+        session_count: record
+            .sources
+            .iter()
+            .map(|source| &source.session_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        relative_time: relative_time_label(record.created_at),
+        undo_unavailable: if record.rollback_run_id.is_some() {
+            Some("Already undone.".into())
+        } else if record.status == DreamRunStatus::Preview {
+            Some("Nothing to undo: this preview was never applied.".into())
+        } else if record.status == DreamRunStatus::Incomplete {
+            Some("Undo is unavailable for a partly applied run.".into())
+        } else if record.status == DreamRunStatus::RolledBack {
+            Some("This is an undo audit, not an applied run.".into())
+        } else if record.status != DreamRunStatus::Applied {
+            Some("Nothing to undo: this run changed no memories.".into())
+        } else {
+            None
+        },
         metadata,
         sources,
     }
@@ -526,6 +657,7 @@ fn append_dream_lines(lines: &mut Vec<Line<'static>>, text: &str, color: Color) 
     );
 }
 
+#[cfg(test)]
 fn append_dream_changes(lines: &mut Vec<Line<'static>>, record: &DreamHistory) {
     let mut identifiers: Vec<_> = record
         .before
@@ -755,6 +887,144 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dream_adapter_preserves_audit_identity_and_rollback_gate() {
+        for status in [
+            DreamRunStatus::Generating,
+            DreamRunStatus::Interrupted,
+            DreamRunStatus::Preview,
+            DreamRunStatus::ApplyFailed,
+            DreamRunStatus::Incomplete,
+            DreamRunStatus::GenerationFailed,
+            DreamRunStatus::Applied,
+            DreamRunStatus::RolledBack,
+        ] {
+            for rollback in [None, Some("rollback-audit".to_string())] {
+                let mut record = dream_record();
+                record.status = status;
+                record.rollback_run_id = rollback;
+                record.error = Some("unchanged audit error".into());
+                let original = serde_json::to_value(&record).unwrap();
+                let presentation = dream_presentation(&record);
+                assert!(presentation.metadata.contains(&record.run_id));
+                assert_eq!(serde_json::to_value(&record).unwrap(), original);
+                let entry = dream_entry(record.clone());
+                assert_eq!(entry.id, record.run_id);
+                assert_eq!(
+                    entry.rollback_allowed,
+                    status == DreamRunStatus::Applied && record.rollback_run_id.is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dream_grouping_is_adjacent_category_and_reason_sensitive() {
+        let mut failure = dream_record();
+        failure.status = DreamRunStatus::GenerationFailed;
+        failure.error = Some("HTTP 429 rate limit".into());
+        let mut apply_failure = failure.clone();
+        apply_failure.status = DreamRunStatus::ApplyFailed;
+        let mut interruption = failure.clone();
+        interruption.status = DreamRunStatus::Interrupted;
+        let records = vec![
+            failure.clone(),
+            apply_failure,
+            dream_record(),
+            failure.clone(),
+            interruption,
+            failure,
+        ];
+        assert_eq!(
+            dream::groups(&records)
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            vec![2, 1, 1, 1, 1]
+        );
+        assert_eq!(records.len(), 6);
+    }
+
+    #[test]
+    fn dream_notices_only_count_consecutive_failures_and_actual_queue_sources() {
+        use crate::memory::dream::PendingDream;
+        let mut failure = dream_record();
+        failure.status = DreamRunStatus::GenerationFailed;
+        failure.error = Some("HTTP 429".into());
+        let mut interrupted = failure.clone();
+        interrupted.status = DreamRunStatus::Interrupted;
+        let records = vec![
+            failure.clone(),
+            interrupted,
+            dream_record(),
+            failure.clone(),
+        ];
+        assert_eq!(
+            dream::recent_failures(&records, Some(2)).as_deref(),
+            Some(
+                "Last 2 runs failed (Rate limited (429), App closed before the plan finished). 2 sessions are still queued."
+            )
+        );
+        assert!(dream::recent_failures(&records[1..], Some(2)).is_none());
+        assert!(
+            dream::recent_failures(&records, None)
+                .unwrap()
+                .ends_with("Queue status unavailable.")
+        );
+        let source = PendingDream {
+            schema_version: 1,
+            id: "source-a".into(),
+            session_id: "session-a".into(),
+            created_at: 1,
+            transcript: "excerpt".into(),
+        };
+        failure.sources = vec![source.clone()];
+        let mut other = source.clone();
+        other.id = "source-b".into();
+        other.session_id = "session-b".into();
+        assert_eq!(
+            dream::queued_source_sessions(&[&failure], &[other.clone()]),
+            0
+        );
+        assert_eq!(
+            dream::queued_source_sessions(&[&failure, &failure], &[source, other]),
+            1
+        );
+    }
+
+    #[test]
+    fn dream_preview_uses_proposed_operations_without_claiming_application() {
+        use crate::memory::dream::{DreamAction, DreamOperation, DreamPlan, DreamPolicy};
+        let mut record = dream_record();
+        record.status = DreamRunStatus::Preview;
+        record.plan = Some(DreamPlan {
+            schema_version: 1,
+            run_id: record.run_id.clone(),
+            generated_at: 1,
+            policy: DreamPolicy::Preview,
+            source_pending_ids: Vec::new(),
+            manifest_ids: Vec::new(),
+            operations: vec![DreamOperation {
+                action: DreamAction::Create,
+                id: None,
+                scope: None,
+                kind: None,
+                name: Some("Readable title".into()),
+                description: None,
+                content: Some("Proposed content".into()),
+                tags: None,
+                related_memories: None,
+                confidence: None,
+                supersedes: None,
+            }],
+        });
+        assert_eq!(dream_summary(&record), "Not applied · +1 new");
+        let details = dream_details(&dream_presentation(&record));
+        assert!(details.contains("Would change\n"));
+        assert!(details.contains("New                   Readable title"));
+        assert!(!dream_entry(record).rollback_allowed);
+    }
+
     fn graph_record(observations: Vec<Observation>) -> GraphRecord {
         GraphRecord {
             id: "delegation".into(),
@@ -916,43 +1186,24 @@ mod tests {
     #[test]
     fn dream_status_tones_follow_records_not_outcome_prose() {
         let mut record = dream_record();
-        record.outcomes = vec!["Applied successfully\nError: failed\n+ green\n- red".into()];
-        for (status, expected_tone, expected_color) in [
-            (DreamRunStatus::Generating, "pending", palette::YELLOW),
-            (DreamRunStatus::Preview, "pending", palette::YELLOW),
-            (DreamRunStatus::Applied, "applied", palette::GREEN),
-            (DreamRunStatus::ApplyFailed, "failed", palette::RED),
-            (DreamRunStatus::Interrupted, "failed", palette::RED),
-            (DreamRunStatus::GenerationFailed, "failed", palette::RED),
-            (DreamRunStatus::Incomplete, "failed", palette::RED),
-            (DreamRunStatus::RolledBack, "neutral", palette::TEXT),
+        record.outcomes = vec!["Applied successfully Error: failed".into()];
+        for (status, label) in [
+            (DreamRunStatus::Generating, "Running"),
+            (DreamRunStatus::Preview, "Preview"),
+            (DreamRunStatus::Applied, "Applied"),
+            (DreamRunStatus::ApplyFailed, "Failed"),
+            (DreamRunStatus::Interrupted, "Interrupted"),
+            (DreamRunStatus::GenerationFailed, "Failed"),
+            (DreamRunStatus::Incomplete, "Partly applied"),
+            (DreamRunStatus::RolledBack, "Undo"),
         ] {
             record.status = status;
-            let presentation = dream_presentation(&record);
-            let tone = match presentation.tone {
-                DreamStatusTone::Pending => "pending",
-                DreamStatusTone::Applied => "applied",
-                DreamStatusTone::Failed => "failed",
-                DreamStatusTone::Neutral => "neutral",
-            };
-            assert_eq!(tone, expected_tone);
-            let expected_status = if status == DreamRunStatus::Generating {
-                "Unconfirmed · generation started".into()
-            } else {
-                format!("{status:?}")
-            };
-            assert_eq!(presentation.status, expected_status);
-            assert_eq!(presentation.detail_lines[0].style.fg, Some(expected_color));
-            for line in presentation.detail_lines.iter().rev().take(4) {
-                assert_eq!(line.style.fg, Some(palette::TEXT), "{line}");
-            }
+            assert_eq!(dream_presentation(&record).status, label);
+            assert!(!dream_details(&dream_presentation(&record)).contains("Status:"));
         }
         record.status = DreamRunStatus::Applied;
-        record.rollback_run_id = Some("rollback-audit".into());
-        let presentation = dream_presentation(&record);
-        assert!(matches!(presentation.tone, DreamStatusTone::Neutral));
-        assert_eq!(presentation.status, "Applied · subsequently rolled back");
-        assert_eq!(presentation.detail_lines[0].style.fg, Some(palette::TEXT));
+        record.rollback_run_id = Some("rollback".into());
+        assert_eq!(dream_presentation(&record).status, "Undone");
     }
 
     #[test]
@@ -981,20 +1232,22 @@ mod tests {
         record.error = Some("failure detail\n+ still an error".into());
         record.outcomes = vec!["operation outcome".into()];
         let presentation = dream_presentation(&record);
-        let details = dream_details(&presentation);
         assert!(
-            details.find("Memory changes:").unwrap() < details.find("Operation results:").unwrap()
+            !presentation
+                .searchable_text
+                .contains("private source excerpt")
         );
-        assert!(details.contains("operation outcome"));
-        assert!(details.contains("Error: failure detail"));
-        for text in ["Error: failure detail", "+ still an error"] {
-            let line = presentation
-                .detail_lines
-                .iter()
-                .find(|line| line.to_string() == text)
-                .unwrap();
-            assert_eq!(line.style.fg, Some(palette::RED));
-        }
+        assert!(!presentation.searchable_text.contains("still an error"));
+        assert!(presentation.searchable_text.contains("dream-run"));
+        assert!(!presentation.sources.contains("source-session"));
+        assert!(presentation.metadata.contains("source-session"));
+        let details = dream_details(&presentation);
+        assert!(!details.contains("operation outcome"));
+        assert!(!details.contains("failure detail"));
+        assert_eq!(
+            presentation.raw_error.as_deref(),
+            Some("failure detail\n+ still an error")
+        );
         for text in [
             "Run: dream-run",
             "Unix 123456",
@@ -1016,12 +1269,7 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(serialized_plan).unwrap(),
             serde_json::to_value(record.plan.as_ref().unwrap()).unwrap()
         );
-        for text in [
-            "not complete conversations",
-            "source-session",
-            "private source excerpt",
-            "+ not a diff",
-        ] {
+        for text in ["private source excerpt", "+ not a diff"] {
             assert!(presentation.sources.contains(text), "{text}");
             assert!(!presentation.metadata.contains(text), "{text}");
             assert!(!details.contains(text), "{text}");
@@ -1032,19 +1280,16 @@ mod tests {
     fn dream_pending_warnings_do_not_claim_liveness_or_application() {
         let mut record = dream_record();
         record.status = DreamRunStatus::Generating;
-        assert_eq!(
-            dream_presentation(&record).status,
-            "Unconfirmed · generation started"
-        );
-        assert!(dream_entry(record.clone()).title.starts_with("Unconfirmed"));
-        let details = dream_details(&dream_presentation(&record));
-        assert!(details.contains("not a liveness indicator"));
-        assert!(details.contains("interrupted"));
+        assert_eq!(dream_presentation(&record).status, "Running");
+        assert!(dream_details(&dream_presentation(&record)).contains("not a liveness indicator"));
         record.status = DreamRunStatus::Preview;
         let details = dream_details(&dream_presentation(&record));
-        assert!(details.contains("has not been applied"));
-        assert!(details.contains("No recorded memory changes."));
-        assert!(details.contains("No recorded operation results."));
+        assert!(details.contains("Not applied"));
+        assert!(details.contains("/memory dream apply"));
+        assert_eq!(
+            dream_presentation(&record).undo_unavailable.as_deref(),
+            Some("Nothing to undo: this preview was never applied.")
+        );
     }
 
     #[test]
@@ -1054,11 +1299,7 @@ mod tests {
         record.rollback_run_id = Some("rollback-audit".into());
         let entry = dream_entry(record);
         assert!(!entry.rollback_allowed);
-        assert!(
-            entry
-                .title
-                .starts_with("Applied · subsequently rolled back")
-        );
+        assert!(entry.title.starts_with("Undone"));
         assert!(entry.details.contains("Rollback audit: rollback-audit"));
     }
 
@@ -1133,7 +1374,82 @@ mod tests {
         let mut record = dream_record();
         record.before = vec![before];
         record.after = vec![after];
-        let presentation = dream_presentation(&record);
+        assert_eq!(dream::changes(&record).0, "1 archived");
+        let mut updated = record.clone();
+        updated.after[0].status = MemoryStatus::Active;
+        assert_eq!(dream::changes(&updated).0, "1 updated");
+        let mut created = updated.clone();
+        created.before.clear();
+        assert_eq!(dream::changes(&created).0, "+1 new");
+        let affected = vec!["memory".into()];
+        assert!(
+            dream::rollback_details(&created, &created.run_id, &affected, &[])
+                .unwrap()
+                .contains("Remove · Updated name")
+        );
+        assert!(
+            dream::rollback_details(&updated, &updated.run_id, &affected, &[])
+                .unwrap()
+                .contains("Revert · Original name")
+        );
+        assert!(
+            dream::rollback_details(&record, &record.run_id, &affected, &[])
+                .unwrap()
+                .contains("Restore · Original name")
+        );
+        let conflict =
+            dream::rollback_details(&record, &record.run_id, &affected, &affected).unwrap_err();
+        assert!(conflict.contains("Not touched (changed since): Updated name"));
+        assert!(conflict.contains("no memories will be changed"));
+        assert!(dream::rollback_details(&record, "different-run", &affected, &[]).is_err());
+
+        let mut merged = record.clone();
+        merged.before = (0..3)
+            .map(|index| {
+                let mut entry = record.before[0].clone();
+                entry.id = format!("old-{index}");
+                entry.name = format!("Source {index}");
+                entry
+            })
+            .collect();
+        merged.after = merged
+            .before
+            .iter()
+            .cloned()
+            .map(|mut entry| {
+                entry.status = MemoryStatus::Superseded;
+                entry
+            })
+            .collect();
+        let mut replacement = record.before[0].clone();
+        replacement.id = "replacement".into();
+        replacement.name = "Merged title".into();
+        replacement.supersedes = Some("old-0".into());
+        merged.after.push(replacement);
+        merged.plan = Some(
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 1, "run_id": "merge", "generated_at": 1,
+                "policy": "preview", "operations": [{
+                    "action": "create", "name": "Merged title", "supersedes": "old-0",
+                    "related_memories": ["old-1", "old-2"]
+                }]
+            }))
+            .unwrap(),
+        );
+        let (summary, changes) = dream::changes(&merged);
+        assert_eq!(summary, "3 merged into 1");
+        let text = changes
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Merged    3 → 1       Merged title"));
+        for title in ["Source 0", "Source 1", "Source 2"] {
+            assert!(text.contains(title));
+        }
+        let mut presentation = dream_presentation(&record);
+        presentation.detail_lines.clear();
+        append_dream_changes(&mut presentation.detail_lines, &record);
         let details = dream_details(&presentation);
         for (text, color) in [
             ("- before: [Project/Active] Original name", palette::RED),
@@ -1163,13 +1479,15 @@ mod tests {
             assert_eq!(line.style.fg, Some(color), "{text}");
         }
         assert!(details.find("- before:").unwrap() < details.find("+ after:").unwrap());
-        assert!(details.find("+ after:").unwrap() < details.find("Operation results:").unwrap());
+
         let mut multiline_record = record.clone();
         multiline_record.before[0].content =
             "+ old text is still before\nApplied successfully".into();
         multiline_record.after[0].content =
             "- new text is still after\nError: quoted content".into();
-        let presentation = dream_presentation(&multiline_record);
+        let mut presentation = dream_presentation(&multiline_record);
+        presentation.detail_lines.clear();
+        append_dream_changes(&mut presentation.detail_lines, &multiline_record);
         for (text, color) in [
             ("+ old text is still before", palette::RED),
             ("Applied successfully", palette::RED),
@@ -1184,18 +1502,11 @@ mod tests {
             assert_eq!(line.style.fg, Some(color), "{text}");
         }
         multiline_record.before.clear();
-        assert!(
-            dream_details(&dream_presentation(&multiline_record)).contains("- before: (absent)")
-        );
+        assert!(memory_changes(&multiline_record, false).contains("- (absent)"));
         multiline_record.before = multiline_record.after.clone();
-        assert!(
-            dream_details(&dream_presentation(&multiline_record))
-                .contains("No recorded memory changes.")
-        );
+        assert!(memory_changes(&multiline_record, false).contains("No recorded memory changes."));
         multiline_record.after.clear();
-        assert!(
-            dream_details(&dream_presentation(&multiline_record)).contains("+ after: (absent)")
-        );
+        assert!(memory_changes(&multiline_record, false).contains("+ (absent)"));
         for (reverse, old_prefix, new_prefix) in [(false, "-", "+"), (true, "+", "-")] {
             let preview = memory_changes(&record, reverse);
             for (prefix, lines) in [

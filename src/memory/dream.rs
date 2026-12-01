@@ -311,6 +311,56 @@ impl MemoryManager {
         Ok(pending)
     }
 
+    /// Read the full workspace queue for history presentation, without the pass batch limit.
+    pub(crate) fn dream_queue_snapshot(&self) -> Result<Vec<PendingDream>, String> {
+        let directory = self.pending_dir();
+        self.validate_storage_path(&directory)?;
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("read {}: {error}", directory.display())),
+        };
+        let mut pending = Vec::new();
+        for entry in entries {
+            let path = entry
+                .map_err(|error| format!("read queue entry: {error}"))?
+                .path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            self.validate_storage_path(&path)?;
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                // A completed pass may consume a file while the view refreshes.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("read {}: {error}", path.display())),
+            };
+            let item: PendingDream = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("parse {}: {error}", path.display()))?;
+            if item.schema_version != DREAM_SCHEMA_VERSION
+                || !safe_id(&item.id)
+                || path.file_stem().and_then(|value| value.to_str()) != Some(item.id.as_str())
+            {
+                return Err("invalid Dream queue schema or ID".into());
+            }
+            pending.push(item);
+        }
+        Ok(pending)
+    }
+
+    pub(crate) fn dream_workspace_label(&self) -> String {
+        if let Some(home) = std::env::home_dir()
+            && let Ok(relative) = self.workspace_root.strip_prefix(home)
+        {
+            return if relative.as_os_str().is_empty() {
+                "~".into()
+            } else {
+                format!("~/{}", relative.display())
+            };
+        }
+        self.workspace_root.display().to_string()
+    }
+
     pub(crate) fn dream_status(&self) -> Result<(DreamState, usize, bool), String> {
         let state = self.load_dream_state()?;
         let pending = self.pending_count()?;
@@ -1116,6 +1166,19 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("programmer-dream-test-{}", uuid::Uuid::new_v4()));
         MemoryManager::new(root.join("config"), root.join("workspace"))
+    }
+
+    #[test]
+    fn history_queue_snapshot_does_not_consume_pending_sources() {
+        let manager = manager();
+        for index in 0..25 {
+            manager
+                .enqueue_dream(&format!("session-{index}"), "A harmless excerpt.")
+                .unwrap();
+        }
+        assert_eq!(manager.dream_queue_snapshot().unwrap().len(), 25);
+        assert_eq!(manager.pending_count().unwrap(), 25);
+        assert_eq!(manager.load_pending().unwrap().len(), MAX_PENDING_BATCH);
     }
 
     pub(super) fn create_operation(content: &str) -> DreamOperation {
