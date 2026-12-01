@@ -211,7 +211,7 @@ async fn mock_answer(
         tokio::select! {
             result = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                answer_question(question, &[], &client, "mock-peer-model"),
+                answer_question(question, &[], &client, "mock-peer-model", false),
             ) => result.expect("peer answer did not finish within five seconds"),
             _ = server => unreachable!("mock server runs until the answer completes"),
         }
@@ -262,6 +262,7 @@ async fn answer_question_makes_one_tool_free_request_and_preserves_exchange_iden
     assert_one_tool_free_request(&requests, &question);
     let mut expected = question.clone();
     expected.kind = PeerKind::Exchange;
+    expected.target_online = Some(false);
     expected.answer = Some("Found the cause.\nAdd a regression test.".into());
     assert_eq!(result.unwrap(), expected);
 }

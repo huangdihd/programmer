@@ -37,6 +37,8 @@ pub(crate) struct PeerEnvelope {
     pub(crate) answer: Option<String>,
     pub(crate) created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_online: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) related_delegation_id: Option<String>,
 }
 
@@ -56,6 +58,7 @@ impl PeerEnvelope {
             body,
             answer,
             related_delegation_id: None,
+            target_online: None,
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|error| error.to_string())?

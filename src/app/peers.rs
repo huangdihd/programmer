@@ -267,7 +267,8 @@ pub(crate) async fn poll(app: &mut App<'_>, tick: bool) -> bool {
                 app.agent_loop.peer_inbox.answering.insert(
                     envelope.id.clone(),
                     tokio::spawn(async move {
-                        crate::peers::answer_question(&envelope, &items, &client, &model).await
+                        crate::peers::answer_question(&envelope, &items, &client, &model, true)
+                            .await
                     }),
                 );
             }
@@ -456,6 +457,17 @@ pub(crate) async fn poll(app: &mut App<'_>, tick: bool) -> bool {
     true
 }
 
+fn exchange_follow_up_context(source_online: Result<bool, String>) -> String {
+    let status = match source_online {
+        Ok(true) => "source_online: true. Asking back via peer_session ask gets an answer from the open session and triggers one tool-capable follow-up turn.".to_string(),
+        Ok(false) => "source_online: false. Asking back via peer_session ask gets only a saved-context answer with no follow-up turn.".to_string(),
+        Err(error) => format!("source_online: null. Presence check failed: {error}. Follow-up availability is unknown."),
+    };
+    format!(
+        "target_online: true. This is the online session's tool-capable follow-up turn. The source has already received the lightweight answer (or a failure notice if it failed). {status} Presence may change before an ask back.\n"
+    )
+}
+
 /// Event settlement dispatches local queued work first, then accepted peer work.
 pub(crate) async fn start_ready_work(app: &mut App<'_>) {
     if !app.running || app.agent_loop.peer_inbox.presence.is_none() {
@@ -540,6 +552,11 @@ pub(crate) async fn start_ready_work(app: &mut App<'_>) {
              An unaccepted delegation cannot be executed via an inquiry.\n",
         );
         for envelope in fresh {
+            if envelope.kind == PeerKind::Exchange {
+                text.push_str(&exchange_follow_up_context(
+                    crate::peers::online::is_online(&envelope.from),
+                ));
+            }
             text.push_str(&format!(
                 "{}\n{}\nFrom session: {}\n{}\n{}\n",
                 delivery_marker(envelope),
@@ -1146,6 +1163,24 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn follow_up_explains_source_presence_and_delivered_answer() {
+        for online in [false, true] {
+            let text = exchange_follow_up_context(Ok(online));
+            assert!(text.contains(&format!("source_online: {online}")));
+            assert!(text.contains("target_online: true"));
+            assert!(text.contains("already received the lightweight answer"));
+            assert!(text.contains(if online {
+                "triggers one tool-capable"
+            } else {
+                "no follow-up turn"
+            }));
+        }
+        let text = exchange_follow_up_context(Err("unavailable".into()));
+        assert!(text.contains("source_online: null"));
+        assert!(text.contains("unavailable"));
     }
 
     #[test]

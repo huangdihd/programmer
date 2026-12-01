@@ -157,11 +157,20 @@ session a question, search saved conversation content, or delegate work:
   `next_offset` as `offset` to continue, even if the current page has no matches.
   Tool payloads, reasoning, and unsaved changes are excluded. This local read-only
   search makes no model request and does not wake or authorize another session.
+- **`list`** and **`search`** mark each session `online` when a user has it open
+  in the TUI (headless runs and offline answer workers do not count). A failed
+  check gives `online: null` plus `online_error`. Presence is a snapshot.
 
 - **`ask`** uses the target's context for one tool-free model answer. Offline
   sessions can answer too. The exchange is retained in the target's context.
   A user-opened target also queues a normal agent turn; a busy target answers
   from its committed snapshot and waits before running that turn.
+  The result carries `target_online` and says which case applied: an online
+  target runs one tool-capable follow-up after its current turn and may ask
+  back; an offline answer comes from saved context only, with no follow-up.
+  Both sides are told this: the answering request sees both sessions'
+  presence, and the follow-up turn sees whether the asker is still online.
+  None of it grants authorization.
 - **`delegate`** queues a task for an existing UUID, or creates a session in an
   existing `workspace` and returns a `cd … && programmer --resume …` command.
   Nothing opens automatically. The target user must choose **Yes/No**; Yes
