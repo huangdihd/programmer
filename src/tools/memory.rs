@@ -350,6 +350,9 @@ pub(crate) async fn run_excluding(
 ) -> Result<String, String> {
     let args: Args = serde_json::from_str(arguments)
         .map_err(|error| format!("error: invalid arguments: {error}"))?;
+    if args.action == "dream" {
+        return Err("error: Dream is only available through the `/memory dream` command".into());
+    }
     let manager = MemoryManager::for_current_dir().map_err(|error| format!("error: {error}"))?;
 
     match args.action.as_str() {
@@ -413,13 +416,6 @@ pub(crate) async fn run_excluding(
                 .forget(&id)
                 .map_err(|error| format!("error: {error}"))?;
             Ok(format!("Forgot memory {id}"))
-        }
-        "dream" => {
-            // Dream stays a user-facing control: consolidating long-term memory
-            // is not something an agent may trigger on its own, so this action
-            // is deliberately absent from the advertised tool schema and is only
-            // reachable through `/memory dream`.
-            Err("error: Dream is only available through the `/memory dream` command".to_string())
         }
         other => Err(format!(
             "error: unknown action '{other}' — use remember, recall, list, update, or forget"

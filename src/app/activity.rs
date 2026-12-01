@@ -966,6 +966,7 @@ mod tests {
             generated_at: 123400,
             policy: DreamPolicy::Preview,
             source_pending_ids: vec!["pending-source".into()],
+            manifest_ids: Vec::new(),
             operations: Vec::new(),
         });
         record.sources = vec![PendingDream {

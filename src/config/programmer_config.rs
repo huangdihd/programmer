@@ -49,6 +49,8 @@ pub struct MemoryConfig {
     pub dream_enabled: bool,
     /// Minimum queued completed sessions before automatic Dream runs.
     pub dream_min_sessions: usize,
+    /// Minimum active-memory growth in either scope since its last successful pass.
+    pub dream_min_memory_growth: usize,
     /// Minimum hours between automatic Dream passes.
     pub dream_min_interval_hours: u64,
     /// Maximum duration of one Dream model request.
@@ -65,6 +67,7 @@ impl Default for MemoryConfig {
             max_project_results: 8,
             dream_enabled: true,
             dream_min_sessions: 5,
+            dream_min_memory_growth: 20,
             dream_min_interval_hours: 24,
             dream_timeout_secs: 60,
         }
@@ -415,6 +418,15 @@ mod tests {
         let serialized = toml::to_string(&disabled).expect("serialize");
         let parsed: ProgrammerConfig = toml::from_str(&serialized).expect("deserialize");
         assert!(!parsed.vision_enabled);
+    }
+
+    #[test]
+    fn dream_memory_growth_defaults_and_round_trips() {
+        let defaults: MemoryConfig = toml::from_str("").unwrap();
+        assert_eq!(defaults.dream_min_memory_growth, 20);
+        let configured: MemoryConfig = toml::from_str("dream_min_memory_growth = 7").unwrap();
+        let parsed: MemoryConfig = toml::from_str(&toml::to_string(&configured).unwrap()).unwrap();
+        assert_eq!(parsed.dream_min_memory_growth, 7);
     }
 
     #[test]

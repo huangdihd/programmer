@@ -1778,6 +1778,7 @@ pub(crate) mod tests {
 
     pub(crate) async fn command_test_app() -> crate::app::App<'static> {
         let mut config = crate::config::programmer_config::ProgrammerConfig::default();
+        config.memory.dream_enabled = false;
         config.providers.clear();
         let mut app = crate::app::App::new(
             config,

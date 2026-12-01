@@ -325,11 +325,12 @@ project_enabled = true
 max_global_results = 30
 max_project_results = 8
 # Background consolidation ("Dream"). Completed sessions are queued on exit and
-# consolidated by an in-process worker: after at least this many queued sessions
-# and this many hours since the last pass, a dedicated model proposes memory
-# operations and only high-confidence additions are applied automatically.
+# consolidated automatically by an in-process worker. Either queued sessions or
+# per-scope memory growth can trigger a pass; the interval gate still applies.
+# Full consolidation protects explicit memories and validates every operation.
 dream_enabled = true
 dream_min_sessions = 5
+dream_min_memory_growth = 20
 dream_min_interval_hours = 24
 dream_timeout_secs = 60
 
@@ -387,7 +388,8 @@ api_key = "sk-your-key-here"
 | `memory.global_enabled` / `project_enabled` | `true` | Include cross-project preferences and current-project memories when recalling. |
 | `memory.max_global_results` / `max_project_results` | `30` / `8` | Default per-scope memory candidate limits. |
 | `memory.dream_enabled` | `true` | Queue completed sessions for background consolidation and run the Dream worker. |
-| `memory.dream_min_sessions` | `5` | Queued sessions required before an automatic Dream pass runs. |
+| `memory.dream_min_sessions` | `5` | Queued-session threshold for an automatic Dream pass (alternative to memory growth). |
+| `memory.dream_min_memory_growth` | `20` | Per-scope memory growth threshold for automatic consolidation, even without queued sessions; the interval gate still applies. |
 | `memory.dream_min_interval_hours` | `24` | Minimum hours between automatic Dream passes. |
 | `memory.dream_timeout_secs` | `60` | Timeout for one Dream planning request. |
 | `vision_enabled` | `true` | Enable image input for new interactive and headless sessions. Resumed sessions restore their saved state. |
@@ -831,21 +833,35 @@ memory entries (`programmer/memory/projects/<workspace-id>/pending/`, with
 consumed sessions moved to `processed/`; a very long session is truncated to its
 most recent 12,000 characters, and a transcript that looks like it contains a
 credential is refused outright). An in-process
-worker, started with the TUI and stopped with it, then consolidates that queue
-once both `dream_min_sessions` queued sessions and `dream_min_interval_hours`
-since the last pass have elapsed. There is no cron job, launchd agent, or Task
-Scheduler entry: persistence lives in the queue and in `.dream-state.json`, so
+worker, started with the TUI and stopped with it, automatically consolidates
+memory when either the queue reaches `dream_min_sessions` (default 5) or memory
+growth in either enabled scope reaches `dream_min_memory_growth` (default 20).
+Global and project growth are measured separately against their last successful
+consolidation baseline, not added together; the global baseline is shared across
+projects. Growth can trigger a pass even with no pending sessions. In either case,
+`dream_min_interval_hours` (default 24) still gates automatic passes. There is no
+cron job, launchd agent, or Task Scheduler entry: persistence lives in the queue and in `.dream-state.json`, so
 nothing needs installing and interrupted work simply resumes on the next launch
 (a one-shot `programmer run` only enqueues; the next interactive launch
 consolidates it).
 
 Each pass gives the model the pending transcripts plus the current memory
 manifest and asks for a JSON list of `create`, `update`, `supersede`, and
-`archive` operations. An unattended pass is deliberately conservative: it only
-adds or extends entries the model marked as directly stated or demonstrated in
-the session, and it never merges, supersedes, or archives anything on the
-model's judgement alone. Those changes are proposed as a preview you can read
-and apply:
+`archive` operations. Automatic passes perform full consolidation, including
+safe updates, merges through superseding, and archival—not just additions.
+Retirement can use evidence already in the memory manifest without a new
+transcript. Explicit user memories are protected from unsupported retirement:
+retiring one requires a valid new replacement that explicitly supersedes it;
+otherwise it can be updated rather than retired. Inferred creates are discarded
+rather than saved as facts. A create matching an active entry's normalized name
+or description in the same scope updates that entry instead of adding a duplicate.
+Normalization lowercases Unicode alphanumeric characters and ignores whitespace
+and punctuation; only nonempty exact matches count, not fuzzy similarity. Entries
+retired by the same plan are not deduplication targets.
+All operations remain subject to validation and auditable before/after snapshots.
+
+Manual preview and apply are optional controls, not a prerequisite for full
+consolidation:
 
 ```
 /memory dream            # status: pending sessions, preview, relative last-run time, last error
@@ -863,7 +879,9 @@ queue nor trigger consolidation — and a hand-written tool call naming it is
 refused. A pass that is
 cancelled, times out, or loses its provider keeps its pending sessions for the
 next attempt and records the reason in the status line. New planning failures
-include the available underlying error chain in the audit and error output;
+include the available underlying error chain in the audit and error output.
+Planning uses a 16,384-token response budget; an incomplete provider response is
+reported as an incomplete response, not silently accepted as a complete plan.
 HTTP connection failures, client timeouts, and response-body failures are labeled
 separately. Request URLs are omitted from HTTP errors to avoid exposing URL
 credentials. Earlier audits cannot recover causes that were not recorded.

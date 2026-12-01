@@ -282,6 +282,12 @@ pub(crate) struct MemoryManager {
 }
 
 impl MemoryManager {
+    #[cfg(test)]
+    pub(crate) fn for_current_dir() -> Result<Self, String> {
+        Err("real memory configuration is disabled in unit tests; use MemoryManager::new with temporary roots".into())
+    }
+
+    #[cfg(not(test))]
     pub(crate) fn for_current_dir() -> Result<Self, String> {
         let cwd = std::env::current_dir().map_err(|error| format!("current directory: {error}"))?;
         let config_dir = dirs::config_dir()
@@ -835,6 +841,12 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("programmer-memory-test-{}", uuid::Uuid::new_v4()));
         MemoryManager::new(root.join("config"), root.join("workspace"))
+    }
+
+    #[test]
+    fn implicit_memory_configuration_is_disabled_in_unit_tests() {
+        let error = MemoryManager::for_current_dir().unwrap_err();
+        assert!(error.contains("real memory configuration is disabled in unit tests"));
     }
 
     #[test]
