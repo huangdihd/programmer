@@ -1,7 +1,8 @@
 // Copyright (C) 2026 huangdihd
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Presence means a user-opened TUI, never an offline inquiry worker.
+//! Presence means a running session: an open TUI or a headless run with a
+//! writable saved session. Transient runs and offline inquiry workers are absent.
 use fs2::FileExt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ fn root() -> Result<PathBuf, String> {
     Ok(super::store::root()?.with_file_name("peer-online"))
 }
 
-fn open(root: &Path, session: &str) -> Result<File, String> {
+pub(super) fn open(root: &Path, session: &str) -> Result<File, String> {
     super::store::validate_uuid(session)?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -66,7 +67,7 @@ impl Presence {
         Self::register_at(&root()?, session)
     }
 
-    fn register_at(root: &Path, session: &str) -> Result<Self, String> {
+    pub(crate) fn register_at(root: &Path, session: &str) -> Result<Self, String> {
         let file = open(root, session)?;
         file.try_lock_exclusive()
             .map_err(|e| format!("Cannot register online session: {e}"))?;
@@ -84,7 +85,7 @@ pub(crate) fn is_online(session: &str) -> Result<bool, String> {
     is_online_at(&root()?, session)
 }
 
-fn is_online_at(root: &Path, session: &str) -> Result<bool, String> {
+pub(crate) fn is_online_at(root: &Path, session: &str) -> Result<bool, String> {
     let file = open(root, session)?;
     match file.try_lock_exclusive() {
         Ok(()) => {

@@ -146,7 +146,7 @@ compatible local server such as Ollama, LM Studio, or vLLM.
 
 ## Cross-session collaboration
 
-In the TUI, the model can use `peer_session` to list saved sessions, ask another
+In the TUI and writable saved headless sessions, the model can use `peer_session` to list saved sessions, ask another
 session a question, search saved conversation content, or delegate work:
 
 - **`search`** finds case-insensitive literal `query` text in saved messages and
@@ -158,12 +158,13 @@ session a question, search saved conversation content, or delegate work:
   Tool payloads, reasoning, and unsaved changes are excluded. This local read-only
   search makes no model request and does not wake or authorize another session.
 - **`list`** and **`search`** mark each session `online` when a user has it open
-  in the TUI (headless runs and offline answer workers do not count). A failed
+  in the TUI or while a writable saved headless session is running (transient
+  runs and offline answer workers do not count). A failed
   check gives `online: null` plus `online_error`. Presence is a snapshot.
 
 - **`ask`** uses the target's context for one tool-free model answer. Offline
   sessions can answer too. The exchange is retained in the target's context.
-  A user-opened target also queues a normal agent turn; a busy target answers
+  An online target also queues a normal agent turn; a busy target answers
   from its committed snapshot and waits before running that turn.
   The result carries `target_online` and says which case applied: an online
   target runs one tool-capable follow-up after its current turn and may ask
@@ -171,10 +172,22 @@ session a question, search saved conversation content, or delegate work:
   Both sides are told this: the answering request sees both sessions'
   presence, and the follow-up turn sees whether the asker is still online.
   None of it grants authorization.
+  Headless runs answer while the main task is running, then run at most three
+  tool-capable follow-up rounds after normal completion and before `--check`.
+  Errors, cancellation, timeout and input-required suspension skip follow-ups;
+  unprocessed exchanges remain for reopening. `result.response` and text output
+  retain the main task response; `peer_follow_up_rounds` reports rounds started.
+  Follow-ups share `--timeout`. Shutdown drops presence and answers queued
+  questions concurrently offline without scheduling more turns, with a single
+  90-second budget for the final drain. Independent tasks answer online questions.
+  An asker that discovers the target went offline withdraws its still-unclaimed
+  question under a per-question lock, then uses the saved-session lock and offline
+  answer path. Questions already claimed by a receiver continue waiting for delivery.
 - **`delegate`** queues a task for an existing UUID, or creates a session in an
   existing `workspace` and returns a `cd … && programmer --resume …` command.
   Nothing opens automatically. The target user must choose **Yes/No**; Yes
-  while busy means accepted and queued, not completed.
+  while busy means accepted and queued, not completed. Headless leaves incoming
+  delegations and Status envelopes untouched for the next TUI opening.
 - **`cancel`** removes a delegation that has not started. Pass the target
   `session_id` and the delegation `id` returned by `delegate`. Cancellation
   dismisses an already-open consent prompt, but does not stop running work.

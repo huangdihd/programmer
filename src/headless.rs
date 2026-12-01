@@ -43,6 +43,9 @@ mod compaction;
 mod pending;
 use crate::headless_interaction as interaction;
 
+#[path = "headless_peers.rs"]
+mod peers;
+
 const OUTPUT_SCHEMA_VERSION: u32 = 1;
 
 /// Connect the configured MCP servers for one headless run. Startup failures
@@ -207,6 +210,8 @@ async fn execute(
     let mut report = None;
     let mut metadata = None;
     let mut pending_output: Option<pending::Pending> = None;
+    let mut main_response = None;
+    let mut peer_follow_up_rounds = 0;
     let session = Arc::new(Mutex::new(None::<crate::headless_session::HeadlessSession>));
     let timeout = args.timeout;
     let operation = async {
@@ -372,6 +377,31 @@ async fn execute(
         if agent.pending.lock().unwrap().is_some() {
             return Ok(HeadlessOutcome::NeedsInput);
         }
+        main_response = Some(progress.lock().unwrap().text.clone());
+        if let Some(peers) = &agent.peers {
+            for _ in 0..3 {
+                let exchanges = peers
+                    .ready()
+                    .await
+                    .map_err(|error| color_eyre::eyre::eyre!(error))?;
+                if exchanges.is_empty() {
+                    break;
+                }
+                let text = crate::peers::inbox::follow_up_text(
+                    &exchanges.iter().collect::<Vec<_>>(),
+                    crate::peers::online::is_online,
+                );
+                peer_follow_up_rounds += 1;
+                agent.run_turn(text, InputRole::Developer, format).await?;
+                if agent.pending.lock().unwrap().is_some() {
+                    return Ok(HeadlessOutcome::NeedsInput);
+                }
+                agent.save_session()?;
+                peers
+                    .acknowledge(&exchanges)
+                    .map_err(|error| color_eyre::eyre::eyre!(error))?;
+            }
+        }
         if let Some(threshold) = check {
             report = Some(collect_report(threshold, &cancel).await);
         }
@@ -383,6 +413,9 @@ async fn execute(
     };
     let mut result = run_with_timeout(operation, timeout, &cancel).await;
     if let Some(agent) = &agent {
+        if let Some(peers) = &agent.peers {
+            peers.close().await;
+        }
         pending_output = agent.pending.lock().unwrap().clone();
         let outcome = match &result {
             Ok(outcome) => *outcome,
@@ -442,7 +475,7 @@ async fn execute(
         format,
         model,
         TurnResult {
-            final_text: progress.text.clone(),
+            final_text: main_response.unwrap_or_else(|| progress.text.clone()),
             usage: progress.usage,
             steps: progress.completed_steps + active_steps,
             tool_calls: progress.completed_tool_calls + active_tool_calls,
@@ -453,6 +486,7 @@ async fn execute(
         metadata.as_ref(),
         started.elapsed().as_millis(),
         progress.compactions,
+        peer_follow_up_rounds,
         session
             .lock()
             .unwrap()
@@ -502,6 +536,7 @@ fn mode_label(mode: WorkMode) -> String {
 }
 
 struct HeadlessAgent {
+    peers: Option<peers::PeerRuntime>,
     compactor: Arc<compaction::Compactor>,
     runner: TurnRunner,
     progress: Arc<Mutex<Progress>>,
@@ -639,6 +674,24 @@ impl HeadlessAgent {
         // rejected run never spawns MCP server processes.
         let mcp_manager = connect_mcp(&config.mcp_servers).await;
         let mut base_providers: Vec<Arc<dyn ToolProvider>> = Vec::new();
+        if let Some(session_id) = &session_id {
+            base_providers.push(Arc::new(crate::peers::PeerSessionProvider::new(
+                session_id.clone(),
+                provider_manager.clone(),
+            )));
+        }
+        let peers = session_id
+            .as_ref()
+            .map(|session_id| {
+                peers::PeerRuntime::start(
+                    session_id.clone(),
+                    conversation.clone(),
+                    client.clone(),
+                    model_name.clone(),
+                )
+                .map_err(|error| color_eyre::eyre::eyre!(error))
+            })
+            .transpose()?;
 
         let tool_filter = crate::runner::ToolFilter {
             allowed: args.allowed_tools.clone(),
@@ -717,6 +770,7 @@ impl HeadlessAgent {
         }
 
         Ok(Self {
+            peers,
             suspend,
             pending: Mutex::new(
                 saved
@@ -1276,6 +1330,7 @@ struct AgentResult<'a> {
     tool_calls: usize,
     duration_ms: u128,
     compactions: usize,
+    peer_follow_up_rounds: usize,
     response: &'a str,
     model: &'a str,
     usage: Usage,
@@ -1305,6 +1360,7 @@ fn emit_agent_result(
     security: Option<&crate::headless_security::SecurityMetadata>,
     duration_ms: u128,
     compactions: usize,
+    peer_follow_up_rounds: usize,
     session_id: Option<&str>,
     pending: Option<&pending::Pending>,
 ) -> color_eyre::Result<()> {
@@ -1322,6 +1378,7 @@ fn emit_agent_result(
         tool_calls: result.tool_calls,
         duration_ms,
         compactions,
+        peer_follow_up_rounds,
         response: &result.final_text,
         model,
         usage: Usage {

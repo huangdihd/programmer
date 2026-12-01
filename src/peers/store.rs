@@ -96,6 +96,10 @@ pub(crate) fn validate_uuid(value: &str) -> Result<()> {
 }
 
 pub(crate) fn root() -> Result<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(root) = std::env::var_os("PROGRAMMER_TEST_CONFIG_DIR") {
+        return Ok(PathBuf::from(root).join("peer-inboxes"));
+    }
     dirs::config_dir()
         .map(|path| path.join("programmer").join("peer-inboxes"))
         .ok_or_else(|| "Cannot determine configuration directory for peer inboxes".into())
@@ -289,6 +293,40 @@ impl Store {
         match fs::remove_file(path) {
             Ok(()) => Ok(delegation),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(unavailable.into()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Serialize answer ownership with source-side withdrawal. The durable
+    /// Question remains recoverable if a process dies while holding this lock.
+    pub(crate) fn question_guard(&self, id: &str) -> Result<Option<fs::File>> {
+        use fs2::FileExt;
+        validate_uuid(id)?;
+        let root = self.root.join(".question-locks");
+        check_directories(&root, true)?;
+        let file = super::online::open(&root, id)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(file)),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Caller holds question_guard; unlike remove, absence is not success.
+    pub(crate) fn withdraw_question(&self, question: &PeerEnvelope) -> Result<bool> {
+        let pending = self.pending(&question.to)?;
+        if !pending.iter().any(|message| message == question) {
+            return Ok(false);
+        }
+        if question.kind != PeerKind::Question {
+            return Err("Only questions may be withdrawn".into());
+        }
+        let path = self
+            .inbox(&question.to, false)?
+            .join(format!("{}.json", question.id));
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.to_string()),
         }
     }
