@@ -1430,6 +1430,18 @@ true-color half-block preview used by `read_image`.
 Terminal emulators generally reserve `Cmd+V` for text paste, so image paste uses
 `Ctrl+V` on macOS as well.
 
+On send, retained clipboard images are saved without re-encoding under the
+configuration directory's `session-images/<session UUID>/<sequence>.<format>`.
+Copied image files and headless `--image` attachments use their original absolute
+paths instead. The model receives `[Image #N: <absolute path>]` immediately before
+each image, allowing file tools to reuse it; these annotations are saved in history
+but hidden from the TUI user-message view. Normal filesystem permissions still apply.
+A save failure produces a warning but does not prevent sending the image.
+Sessions without persistence use a process-specific temporary directory, cleaned
+up best-effort on normal exit. Deleting a session deletes its image directory;
+forks share the source paths rather than copying images, so deleting the source
+can leave a fork's paths unavailable (its embedded previews remain).
+
 | Flag / command | Action |
 |---|---|
 | `programmer --resume` | Interactive picker, filtered to the current working directory by default; press `f` to show all sessions |

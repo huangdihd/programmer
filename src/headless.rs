@@ -1214,6 +1214,7 @@ async fn prepare_inputs(
         instructions.push(std::fs::read_to_string(path)?);
     }
     let mut images = Vec::new();
+    let mut image_paths = Vec::new();
     for path in inputs.images {
         let metadata = std::fs::metadata(&path)?;
         if metadata.len() > crate::commands::MAX_IMAGE_BYTES {
@@ -1223,10 +1224,10 @@ async fn prepare_inputs(
             ));
         }
         let bytes = std::fs::read(&path)?;
-        images.push(
-            crate::commands::image_content_from_bytes(&bytes)
-                .map_err(color_eyre::eyre::Report::msg)?,
-        );
+        let image = crate::commands::image_content_from_bytes(&bytes)
+            .map_err(color_eyre::eyre::Report::msg)?;
+        image_paths.push((image.clone(), std::fs::canonicalize(&path)?));
+        images.push(image);
     }
     let dropped = crate::commands::limit_image_attachments(&mut images);
     if dropped > 0 {
@@ -1234,7 +1235,14 @@ async fn prepare_inputs(
     }
     let text = read_prompt(inputs.prompt, inputs.prompt_file).await?;
     let mut content = vec![InputContent::InputText(text.into())];
-    content.extend(images.into_iter().map(InputContent::InputImage));
+    for (index, image) in images.into_iter().enumerate() {
+        let (_, path) = image_paths
+            .iter()
+            .find(|(original, _)| original == &image)
+            .expect("retained image has a source path");
+        content.push(crate::session_images::annotation(index + 1, path));
+        content.push(InputContent::InputImage(image));
+    }
     Ok(Some((
         instructions,
         ApiMessageItem::Input(InputMessage {
@@ -1855,7 +1863,7 @@ mod tests {
             prompt: Some("user text".into()),
             append_prompt: vec!["first".into(), "second".into()],
             append_prompt_file: vec![instruction],
-            images: vec![path],
+            images: vec![path.clone()],
             ..Default::default()
         };
         let (instructions, message) = prepare_inputs(Some(inputs), true).await.unwrap().unwrap();
@@ -1868,7 +1876,11 @@ mod tests {
             matches!(&message.content[0], InputContent::InputText(text) if text.text == "user text")
         );
         assert!(
-            matches!(&message.content[1], InputContent::InputImage(image) if image.image_url.as_deref().unwrap().starts_with("data:image/png;base64,"))
+            matches!(&message.content[2], InputContent::InputImage(image) if image.image_url.as_deref().unwrap().starts_with("data:image/png;base64,"))
+        );
+        assert_eq!(
+            message.content[1],
+            crate::session_images::annotation(1, &std::fs::canonicalize(path).unwrap())
         );
         for name in ["instructions.txt", "soul.txt", "image.png"] {
             std::fs::remove_file(temp.join(name)).unwrap();

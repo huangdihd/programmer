@@ -971,11 +971,12 @@ fn paste_clipboard_image(app: &mut App<'_>) {
                 continue;
             }
         };
-        if !app
-            .ui
-            .input_panel
-            .add_image(attachment, image.width, image.height)
-        {
+        if !app.ui.input_panel.add_image_from_source(
+            attachment,
+            image.width,
+            image.height,
+            image.source_path,
+        ) {
             app.agent_loop
                 .session
                 .conversation

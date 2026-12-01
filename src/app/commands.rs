@@ -91,7 +91,11 @@ pub(crate) async fn send_message(app: &mut App<'_>) {
     }
     let draft = app.ui.input_panel.draft_snapshot();
     let history_text = typed.clone();
-    let pasted_images = app.ui.input_panel.take_images();
+    let pasted_sources = app.ui.input_panel.take_image_sources();
+    let pasted_images = pasted_sources
+        .iter()
+        .map(|(_, image, _)| image.clone())
+        .collect::<Vec<_>>();
     // History keeps the compact `@path` form; the model receives a path-only
     // reference for regular files or a stored image for image paths. The
     // conversation filters stored images out of API requests while vision is
@@ -129,9 +133,44 @@ pub(crate) async fn send_message(app: &mut App<'_>) {
         ));
         app.ui.conversation_panel.scroll_to_bottom();
     }
+    let directory = app
+        .agent_loop
+        .session
+        .mgr
+        .as_ref()
+        .filter(|_| !app.agent_loop.session.uuid.is_empty())
+        .map(|manager| manager.images_directory(&app.agent_loop.session.uuid));
+    let mut text = expanded.text;
+    for (placeholder, image, source) in pasted_sources {
+        if !images.iter().any(|kept| kept == &image) {
+            continue;
+        }
+        match crate::session_images::save(&image, source.as_deref(), directory.as_deref()) {
+            Ok(path) => {
+                let number = placeholder
+                    .strip_prefix("[Pasted image #")
+                    .and_then(|text| text.split_once(' '))
+                    .and_then(|(number, _)| number.parse::<usize>().ok())
+                    .expect("generated image placeholder");
+                let InputContent::InputText(annotation) =
+                    crate::session_images::annotation(number, &path)
+                else {
+                    unreachable!()
+                };
+                text = text.replace(&placeholder, &format!("{}{placeholder}", annotation.text));
+            }
+            Err(error) => app
+                .agent_loop
+                .session
+                .conversation
+                .lock()
+                .unwrap()
+                .add_warning_string(format!("could not save pasted image: {error}")),
+        }
+    }
     start_request_as_with_images(
         app,
-        expanded.text,
+        text,
         InputRole::User,
         images,
         Some((draft, history_text)),
@@ -721,7 +760,15 @@ fn ordered_message_content(text: String, images: Vec<InputImageContent>) -> Vec<
     let mut text_start = 0;
 
     for placeholder in PASTED_IMAGE_PLACEHOLDER.find_iter(&text) {
-        push_input_text(&mut content, &text[text_start..placeholder.start()]);
+        let before = &text[text_start..placeholder.start()];
+        if let Some(start) = before.rfind("[Image #")
+            && crate::session_images::is_annotation(&before[start..])
+        {
+            push_input_text(&mut content, &before[..start]);
+            push_input_text(&mut content, &before[start..]);
+        } else {
+            push_input_text(&mut content, before);
+        }
         if let Some(image) = images.next() {
             content.push(InputContent::InputImage(image));
         }
@@ -2932,6 +2979,68 @@ pub(crate) mod tests {
         let mut requeued = None;
         queue_pending_request(&mut requeued, request.clone());
         assert_eq!(requeued, Some(request));
+    }
+
+    #[tokio::test]
+    async fn pasted_files_are_saved_only_on_send_and_failures_warn() {
+        let root =
+            std::env::temp_dir().join(format!("programmer-send-images-{}", uuid::Uuid::new_v4()));
+        let mut app = command_test_app().await;
+        app.agent_loop.session.checkpoint_store = None;
+        app.agent_loop.session.mgr = Some(crate::session::SessionManager::for_test(
+            root.join("sessions"),
+        ));
+        let bytes = b"\x89PNG\r\n\x1a\noriginal bytes";
+        let image = crate::commands::image_content_from_bytes(bytes).unwrap();
+        assert!(app.ui.input_panel.add_image(image.clone(), 1, 1));
+        assert!(app.ui.input_panel.add_image(image.clone(), 1, 1));
+        app.ui.input_panel.text_area.select_all();
+        app.ui
+            .input_panel
+            .text_area
+            .insert_str("[Pasted image #2 1x1]");
+        let directory = app
+            .agent_loop
+            .session
+            .mgr
+            .as_ref()
+            .unwrap()
+            .images_directory(&app.agent_loop.session.uuid);
+        assert!(!directory.exists());
+        send_message(&mut app).await;
+        assert_eq!(std::fs::read(directory.join("1.png")).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        let snapshot = app
+            .agent_loop
+            .session
+            .mgr
+            .as_ref()
+            .unwrap()
+            .load(&app.agent_loop.session.uuid)
+            .unwrap()
+            .unwrap();
+        let serialized = serde_json::to_string(&snapshot).unwrap();
+        assert!(serialized.contains("[Image #2: "));
+        assert!(serialized.contains("1.png]"));
+
+        // A file in place of the image directory fails independently of root privileges.
+        let failure_root = root.join("failure");
+        std::fs::create_dir_all(&failure_root).unwrap();
+        std::fs::write(failure_root.join("session-images"), b"blocked").unwrap();
+        let mut failed_app = command_test_app().await;
+        failed_app.agent_loop.session.checkpoint_store = None;
+        failed_app.agent_loop.session.mgr = Some(crate::session::SessionManager::for_test(
+            failure_root.join("sessions"),
+        ));
+        assert!(failed_app.ui.input_panel.add_image(image, 1, 1));
+        send_message(&mut failed_app).await;
+        let conversation = failed_app.agent_loop.session.conversation.lock().unwrap();
+        let serialized = format!("{:?}", conversation.items);
+        assert!(serialized.contains("could not save pasted image"));
+        assert!(serialized.contains("data:image/png;base64,"));
+        assert!(!serialized.contains("[Image #1:"));
+        drop(conversation);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

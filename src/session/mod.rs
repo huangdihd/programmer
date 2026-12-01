@@ -498,8 +498,18 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Delete a session file.
+    pub(crate) fn images_directory(&self, uuid: &str) -> PathBuf {
+        self.sessions_dir
+            .with_file_name("session-images")
+            .join(uuid)
+    }
+
+    /// Delete a session file and its owned images. Forks retain source paths.
     pub(crate) fn delete(&self, uuid: &str) -> Result<(), String> {
+        let images = self.images_directory(uuid);
+        if images.exists() {
+            std::fs::remove_dir_all(&images).map_err(|error| format!("delete images: {error}"))?;
+        }
         let path = self.session_path(uuid);
         if path.exists() {
             std::fs::remove_file(&path).map_err(|e| format!("delete: {e}"))?;
