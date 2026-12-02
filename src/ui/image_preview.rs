@@ -90,6 +90,25 @@ struct ImageRegistry {
     images: Vec<StoredImage>,
     encoded_lru: VecDeque<usize>,
     rendered_budget: usize,
+    // One in-flight job bounds temporary pixels and encoded output per panel.
+    inline_job: Option<InlineJob>,
+    generation: u64,
+    #[cfg(test)]
+    inline_worker_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+}
+
+struct InlineJob {
+    generation: u64,
+    image_id: usize,
+    source_key: blake3::Hash,
+    receiver: Receiver<Result<InlineResult, &'static str>>,
+}
+
+struct InlineResult {
+    source: Arc<DynamicImage>,
+    encoding: InlineEncoding,
+    #[cfg(test)]
+    decoded: bool,
 }
 
 struct ImageSource {
@@ -103,6 +122,7 @@ struct ImageSource {
 struct StoredImage {
     source_key: blake3::Hash,
     protocol: Option<InlineEncoding>,
+    error: Option<&'static str>,
     size: Size,
     markers: Vec<char>,
 }
@@ -123,6 +143,10 @@ impl Default for ImageRegistry {
             images: Vec::new(),
             encoded_lru: VecDeque::new(),
             rendered_budget: MAX_RENDERED_IMAGE_BYTES,
+            inline_job: None,
+            generation: 0,
+            #[cfg(test)]
+            inline_worker_gate: None,
         }
     }
 }
@@ -260,44 +284,216 @@ impl ImageRegistry {
         Ok(self.sources[&source_key].decoded.as_ref().unwrap().clone())
     }
 
+    fn poll_inline_job(&mut self, protected: &HashSet<usize>) {
+        let Some(job) = self.inline_job.as_ref() else {
+            return;
+        };
+        let result = match job.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(PREVIEW_UNAVAILABLE_MESSAGE),
+        };
+        let job = self.inline_job.take().unwrap();
+        if job.generation != self.generation {
+            return;
+        }
+        let result = result.and_then(|result| {
+            let required = result.source.as_bytes().len();
+            if self.sources[&job.source_key].decoded.is_none() {
+                let decoded_protected = self.decoded_protected(protected);
+                self.reserve_decoded(required, &decoded_protected)?;
+                self.decoded_bytes += required;
+                self.sources.get_mut(&job.source_key).unwrap().decoded = Some(result.source);
+                self.decoded_lru.retain(|key| *key != job.source_key);
+                self.decoded_lru.push_back(job.source_key);
+                #[cfg(test)]
+                if result.decoded {
+                    self.decode_count += 1;
+                }
+            }
+            self.admit_encoding(job.image_id, result.encoding, protected)
+        });
+        self.images[job.image_id].error = result.err();
+    }
+
+    fn decoded_protected(&self, protected: &HashSet<usize>) -> HashSet<blake3::Hash> {
+        protected
+            .iter()
+            .filter(|id| self.images[**id].protocol.is_none())
+            .map(|id| self.images[*id].source_key)
+            .collect()
+    }
+
+    fn reserve_decoded(
+        &mut self,
+        required: usize,
+        protected: &HashSet<blake3::Hash>,
+    ) -> Result<(), &'static str> {
+        if required > self.decoded_budget {
+            return Err(CACHE_LIMIT_MESSAGE);
+        }
+        while self.decoded_bytes > self.decoded_budget - required {
+            let index = self
+                .decoded_lru
+                .iter()
+                .position(|key| !protected.contains(key))
+                .ok_or(CACHE_LIMIT_MESSAGE)?;
+            let victim = self.decoded_lru.remove(index).unwrap();
+            let removed = self
+                .sources
+                .get_mut(&victim)
+                .unwrap()
+                .decoded
+                .take()
+                .unwrap();
+            self.decoded_bytes -= removed.as_bytes().len();
+        }
+        Ok(())
+    }
+
+    fn admit_encoding(
+        &mut self,
+        image_id: usize,
+        encoding: InlineEncoding,
+        protected: &HashSet<usize>,
+    ) -> Result<(), &'static str> {
+        if encoding.bytes > self.rendered_budget {
+            return Err(CACHE_LIMIT_MESSAGE);
+        }
+        while self.rendered_bytes > self.rendered_budget - encoding.bytes {
+            let index = self
+                .encoded_lru
+                .iter()
+                .position(|id| !protected.contains(id))
+                .ok_or(CACHE_LIMIT_MESSAGE)?;
+            let victim = self.encoded_lru.remove(index).unwrap();
+            self.rendered_bytes -= self.images[victim].protocol.take().unwrap().bytes;
+        }
+        self.rendered_bytes += encoding.bytes;
+        self.images[image_id].protocol = Some(encoding);
+        self.encoded_lru.retain(|id| *id != image_id);
+        self.encoded_lru.push_back(image_id);
+        Ok(())
+    }
+
+    fn request_inline(
+        &mut self,
+        image_id: usize,
+        protected: &HashSet<usize>,
+    ) -> Result<(), &'static str> {
+        if self.images[image_id].protocol.is_some() {
+            self.encoded_lru.retain(|id| *id != image_id);
+            self.encoded_lru.push_back(image_id);
+            return Ok(());
+        }
+        if let Some(message) = self.images[image_id].error.take() {
+            return Err(message);
+        }
+        let size = self.images[image_id].size;
+        // Halfblocks have exact cell storage, so impossible admissions need no worker.
+        if picker().protocol_type() == ProtocolType::Halfblocks {
+            let required =
+                usize::from(size.width) * usize::from(size.height) * size_of::<HalfblockCell>();
+            let pinned: usize = protected
+                .iter()
+                .filter_map(|id| self.images[*id].protocol.as_ref())
+                .map(|encoding| encoding.bytes)
+                .sum();
+            if required > self.rendered_budget.saturating_sub(pinned) {
+                return Err(CACHE_LIMIT_MESSAGE);
+            }
+        }
+        if self.inline_job.is_some() {
+            return Ok(());
+        }
+        let source_key = self.images[image_id].source_key;
+        let bytes = self.sources[&source_key].bytes.clone();
+        let source = self.sources[&source_key].decoded.clone();
+        if source.is_some() {
+            self.decoded_lru.retain(|key| *key != source_key);
+            self.decoded_lru.push_back(source_key);
+        }
+        if source.is_none() {
+            // Header-only admission rejects decompression bombs before starting work.
+            let reader = image::ImageReader::new(Cursor::new(bytes.clone()))
+                .with_guessed_format()
+                .map_err(|_| PREVIEW_UNAVAILABLE_MESSAGE)?;
+            let decoder = reader.into_decoder().map_err(decode_error_message)?;
+            let required =
+                usize::try_from(decoder.total_bytes()).map_err(|_| CACHE_LIMIT_MESSAGE)?;
+            self.reserve_decoded(required, &self.decoded_protected(protected))?;
+        }
+        let budget = self.decoded_budget.saturating_sub(self.decoded_bytes);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        #[cfg(test)]
+        let gate = self.inline_worker_gate.clone();
+        std::thread::Builder::new()
+            .name("inline-image-encoder".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let (lock, wake) = &*gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = wake.wait(released).unwrap();
+                    }
+                }
+                let result = (|| {
+                    #[cfg(test)]
+                    let decoded = source.is_none();
+                    let source = match source {
+                        Some(source) => source,
+                        None => {
+                            let mut reader = image::ImageReader::new(Cursor::new(bytes))
+                                .with_guessed_format()
+                                .map_err(|_| PREVIEW_UNAVAILABLE_MESSAGE)?;
+                            let mut limits = image::Limits::default();
+                            limits.max_alloc = Some(budget as u64);
+                            reader.limits(limits);
+                            Arc::new(reader.decode().map_err(decode_error_message)?)
+                        }
+                    };
+                    let encoding = InlineEncoding::new(&source, size, picker())
+                        .ok_or(PREVIEW_UNAVAILABLE_MESSAGE)?;
+                    Ok(InlineResult {
+                        source,
+                        encoding,
+                        #[cfg(test)]
+                        decoded,
+                    })
+                })();
+                let _ = sender.send(result);
+            })
+            .map_err(|_| PREVIEW_UNAVAILABLE_MESSAGE)?;
+        self.inline_job = Some(InlineJob {
+            generation: self.generation,
+            image_id,
+            source_key,
+            receiver,
+        });
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn ensure_encoded(
         &mut self,
         image_id: usize,
         protected: &HashSet<usize>,
     ) -> Result<(), &'static str> {
-        if self.images[image_id].protocol.is_none() {
-            // Only pending encodings pin pixels. Once encoded, that source can
-            // immediately be evicted by a later placement in this frame.
-            let decoded_protected = protected
-                .iter()
-                .filter(|id| self.images[**id].protocol.is_none())
-                .map(|id| self.images[*id].source_key)
-                .collect();
-            let source =
-                self.ensure_decoded(self.images[image_id].source_key, &decoded_protected)?;
-            let encoding = InlineEncoding::new(&source, self.images[image_id].size, picker())
-                .ok_or(PREVIEW_UNAVAILABLE_MESSAGE)?;
-            if encoding.bytes > self.rendered_budget {
-                return Err(CACHE_LIMIT_MESSAGE);
-            }
-            while self.rendered_bytes > self.rendered_budget - encoding.bytes {
-                let Some(index) = self
-                    .encoded_lru
-                    .iter()
-                    .position(|id| !protected.contains(id))
-                else {
-                    return Err(CACHE_LIMIT_MESSAGE);
-                };
-                let victim = self.encoded_lru.remove(index).unwrap();
-                let removed = self.images[victim].protocol.take().unwrap();
-                self.rendered_bytes -= removed.bytes;
-            }
-            self.rendered_bytes += encoding.bytes;
-            self.images[image_id].protocol = Some(encoding);
+        if let Err(message) = self.request_inline(image_id, protected) {
+            self.images[image_id].error = Some(message);
+            return Err(message);
         }
-        self.encoded_lru.retain(|id| *id != image_id);
-        self.encoded_lru.push_back(image_id);
-        Ok(())
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.inline_job.is_some() {
+            self.poll_inline_job(protected);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "inline worker timed out"
+            );
+            std::thread::yield_now();
+        }
+        self.images[image_id].error.map_or(Ok(()), Err)
     }
 }
 
@@ -1836,7 +2032,16 @@ pub(crate) fn output_text(output: &FunctionCallOutput) -> String {
 
 impl ImagePreviewStore {
     pub(crate) fn clear(&self) {
-        *self.registry.lock().unwrap() = ImageRegistry::default();
+        let mut registry = self.registry.lock().unwrap();
+        let generation = registry.generation.wrapping_add(1);
+        // Keep the old slot occupied until completion: repeated clear() must not
+        // spawn unbounded workers. Its generation prevents reused IDs accepting it.
+        let inline_job = registry.inline_job.take();
+        *registry = ImageRegistry {
+            generation,
+            inline_job,
+            ..ImageRegistry::default()
+        };
     }
 
     pub(crate) fn viewer(&self, image_id: usize) -> Option<ImageViewer> {
@@ -1989,6 +2194,31 @@ fn preview_size((source_width, source_height): (u32, u32), available_width: u16)
 
 impl ImagePreviewStore {
     #[cfg(test)]
+    pub(crate) fn wait_for_all_inline_images(&self) {
+        let mut registry = self.registry.lock().unwrap();
+        let protected = (0..registry.images.len()).collect();
+        for image_id in 0..registry.images.len() {
+            let _ = registry.ensure_encoded(image_id, &protected);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_inline_images(&self, buffer: &Buffer) {
+        let mut registry = self.registry.lock().unwrap();
+        let protected: HashSet<usize> = buffer
+            .content
+            .iter()
+            .filter_map(|cell| cell.symbol().chars().next())
+            .filter_map(|marker| registry.markers.get(&marker).map(|(id, _)| *id))
+            .collect();
+        let mut identifiers: Vec<_> = protected.iter().copied().collect();
+        identifiers.sort_unstable();
+        for image_id in identifiers {
+            let _ = registry.ensure_encoded(image_id, &protected);
+        }
+    }
+
+    #[cfg(test)]
     fn render_image_lines(
         &self,
         source_key: blake3::Hash,
@@ -2056,6 +2286,7 @@ impl ImagePreviewStore {
             registry.images.push(StoredImage {
                 source_key,
                 protocol: None,
+                error: None,
                 size,
                 markers,
             });
@@ -2093,7 +2324,8 @@ impl ImagePreviewStore {
                 };
                 let mut chars = cell.symbol().chars();
                 let Some(marker) = chars.next() else { continue };
-                if chars.next().is_none()
+                if (MARKER_START..=MARKER_END).contains(&(marker as u32))
+                    && chars.next().is_none()
                     && let Some(&(image_id, row)) = registry.markers.get(&marker)
                 {
                     let origin_y = i32::from(y) - i32::from(row);
@@ -2106,8 +2338,9 @@ impl ImagePreviewStore {
         let mut placements = placements.into_iter().collect::<Vec<_>>();
         placements.sort_unstable_by_key(|&(id, x, y)| (y, x, id));
         let mut hits = Vec::with_capacity(placements.len());
+        registry.poll_inline_job(&protected);
         for (image_id, x, origin_y) in placements {
-            let result = registry.ensure_encoded(image_id, &protected);
+            let result = registry.request_inline(image_id, &protected);
             let stored = &mut registry.images[image_id];
             let relative_top = origin_y - i32::from(area.y);
             let relative_top = relative_top.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
@@ -2131,7 +2364,16 @@ impl ImagePreviewStore {
                     Paragraph::new(message.trim_start()).render(fallback, buf);
                     continue;
                 }
-                let encoding = stored.protocol.as_mut().unwrap();
+                let fallback = Rect::new(
+                    x,
+                    visible_top as u16,
+                    visible_right - x,
+                    (visible_bottom - visible_top) as u16,
+                );
+                Clear.render(fallback, buf);
+                let Some(encoding) = stored.protocol.as_mut() else {
+                    continue;
+                };
                 // Virtual Kitty placements follow Unicode placeholder cells and need
                 // no per-frame deletion. Do not interleave their initial upload with
                 // a viewer stream, including when that viewer is hidden by a panel.
@@ -2265,6 +2507,97 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual cold inline decode/resize benchmark"]
+    fn benchmark_cold_visible_inline_decode_resize() {
+        let source = DynamicImage::ImageRgb8(ImageBuffer::from_fn(1920, 1080, |x, y| {
+            Rgb([(x % 251) as u8, (y % 253) as u8, ((x + y) % 255) as u8])
+        }));
+        let mut bytes = Cursor::new(Vec::new());
+        source.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        let url = format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(bytes.into_inner())
+        );
+        let started = std::time::Instant::now();
+        let mut first_frame = std::time::Duration::ZERO;
+        for _ in 0..10 {
+            let store = ImagePreviewStore::default();
+            let frame_started = std::time::Instant::now();
+            let lines = store.data_url_lines(&url, 80);
+            let area = Rect::new(0, 0, 80, lines.len() as u16);
+            let mut buffer = Buffer::empty(area);
+            Paragraph::new(lines.clone()).render(area, &mut buffer);
+            store.render_protocol_images(area, &mut buffer);
+            first_frame += frame_started.elapsed();
+            assert_eq!(place_lines(&store, lines).len(), 1);
+        }
+        eprintln!(
+            "cold visible inline first frame: {:?}/iteration; ready decode/resize: {:?}/iteration",
+            first_frame / 10,
+            started.elapsed() / 10
+        );
+    }
+
+    #[test]
+    fn inline_render_does_not_wait_for_blocked_worker_and_clear_discards_generation() {
+        let store = Arc::new(ImagePreviewStore::default());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        store.registry.lock().unwrap().inline_worker_gate = Some(gate.clone());
+        let lines = store.preview_lines(&output(), 80);
+        let height = lines.len() as u16;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let rendering_store = store.clone();
+        let rendering = std::thread::spawn(move || {
+            let area = Rect::new(0, 0, 80, height);
+            let mut buffer = Buffer::empty(area);
+            Paragraph::new(lines).render(area, &mut buffer);
+            let hits = rendering_store.render_protocol_images(area, &mut buffer);
+            sender.send((hits.len(), buffer)).unwrap();
+        });
+        let returned = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        // Always release before asserting, including a regression that blocks render.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        rendering.join().unwrap();
+        let (hits, buffer) = returned.expect("render waited for the blocked inline worker");
+        assert_eq!(hits, 0);
+        assert_eq!(buffer.area.height, height);
+        assert!(buffer.content.iter().all(|cell| cell.symbol() == " "));
+        store.clear();
+        let lines = store.data_url_lines(&colored_url(7), 80);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mut registry = store.registry.lock().unwrap();
+            registry.poll_inline_job(&HashSet::new());
+            if registry.inline_job.is_none() {
+                assert_eq!(registry.decode_count, 0);
+                assert_eq!(registry.rendered_bytes, 0);
+                assert!(registry.images[0].protocol.is_none());
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            drop(registry);
+            std::thread::yield_now();
+        }
+        assert_eq!(place_lines(&store, lines).len(), 1);
+        assert_eq!(
+            store.viewer(0).unwrap().source.to_rgb8().get_pixel(0, 0).0,
+            [7, 0, 123]
+        );
+    }
+
+    #[test]
+    fn inline_characterization_layout_is_lazy_and_preserves_reserved_rows() {
+        let store = ImagePreviewStore::default();
+        let lines = store.preview_lines(&output(), 80);
+        let registry = store.registry.lock().unwrap();
+        assert_eq!(registry.decode_count, 0);
+        assert_eq!(registry.rendered_bytes, 0);
+        assert_eq!(lines.len(), usize::from(registry.images[0].size.height));
+        assert!(registry.images[0].protocol.is_none());
+    }
+
+    #[test]
     fn invalid_data_url_characterization_reports_unavailable() {
         let store = ImagePreviewStore::default();
         for url in [
@@ -2337,10 +2670,15 @@ mod tests {
         );
     }
 
+    fn wait_inline_lines(store: &ImagePreviewStore, buffer: &Buffer) {
+        store.wait_for_inline_images(buffer);
+    }
+
     fn place_lines(store: &ImagePreviewStore, lines: Vec<Line<'static>>) -> Vec<ImagePlacement> {
         let area = Rect::new(0, 0, 80, lines.len() as u16);
         let mut buffer = Buffer::empty(area);
         Paragraph::new(lines).render(area, &mut buffer);
+        wait_inline_lines(store, &buffer);
         let placements = store.render_protocol_images(area, &mut buffer);
         assert!(!buffer.content.iter().any(|cell| {
             cell.symbol()
@@ -2498,6 +2836,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 4);
         let mut buffer = Buffer::empty(area);
         ratatui::widgets::Paragraph::new(doubled).render(area, &mut buffer);
+        image_previews.wait_for_inline_images(&buffer);
 
         let mut placements = image_previews.render_protocol_images(area, &mut buffer);
         placements.sort_unstable_by_key(|placement| placement.area.y);

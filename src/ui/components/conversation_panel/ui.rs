@@ -53,6 +53,94 @@ use ratatui_widgets::paragraph::Paragraph;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Index-only history snapshot: payloads remain owned by Conversation. Appends
+/// change length; rewrites change mutation_version even when length is unchanged.
+#[derive(Debug, Default)]
+pub(crate) struct HistoryDerived {
+    length: usize,
+    version: u64,
+    outputs: HashMap<String, usize>,
+    calls: HashSet<String>,
+    groups: Vec<ToolGroup>,
+    group_by_item: Vec<Option<usize>>,
+    volatile: HashSet<usize>,
+}
+
+impl HistoryDerived {
+    fn build(items: &[MessageItem], version: u64) -> Self {
+        let mut result = Self {
+            length: items.len(),
+            version,
+            groups: discover_tool_groups(items),
+            group_by_item: vec![None; items.len()],
+            ..Self::default()
+        };
+        for (index, item) in items.iter().enumerate() {
+            match item {
+                MessageItem::ToolOutput { output, .. } => {
+                    result.outputs.insert(output.call_id.clone(), index);
+                }
+                MessageItem::Output(OutputItem::FunctionCall(call)) => {
+                    result.calls.insert(call.call_id.clone());
+                }
+                _ => {}
+            }
+        }
+        for (group_index, group) in result.groups.iter().enumerate() {
+            for &index in group.member_indices.iter().chain(&group.absorbed) {
+                result.group_by_item[index] = Some(group_index);
+            }
+        }
+        for (index, item) in items.iter().enumerate() {
+            if let Some(call) = function_call(item)
+                && !result.outputs.contains_key(&call.call_id)
+            {
+                result.volatile.insert(index);
+                if let Some(group) = result.group_by_item[index] {
+                    result
+                        .volatile
+                        .insert(result.groups[group].member_indices[0]);
+                }
+            }
+        }
+        result
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct HistoryEstimates {
+    derived: Arc<HistoryDerived>,
+    width: u16,
+    expand_all: bool,
+    expanded_groups: HashSet<String>,
+    bridged: HashSet<usize>,
+    heights: Vec<u16>,
+}
+
+struct HistoryOutputs<'a> {
+    indices: &'a HashMap<String, usize>,
+    items: &'a [MessageItem],
+}
+
+impl<'a> HistoryOutputs<'a> {
+    fn contains_key(&self, key: &str) -> bool {
+        self.indices.contains_key(key)
+    }
+
+    fn get(&self, key: &str) -> Option<(&'a FunctionCallOutputItemParam, bool, Option<&'a str>)> {
+        let index = *self.indices.get(key)?;
+        let MessageItem::ToolOutput {
+            output,
+            failed,
+            approval_label,
+        } = &self.items[index]
+        else {
+            unreachable!("history output index must point to a tool output");
+        };
+        Some((output, *failed, approval_label.as_deref()))
+    }
+}
+
 /// Rough height estimate for an item, used to avoid expensive markdown rendering
 /// for items far from the viewport. Returns a u16 line count.
 fn estimate_item_height(item: &MessageItem, width: u16) -> u16 {
@@ -388,7 +476,7 @@ fn build_live_group_slot<'a>(
     group: &ToolGroup,
     conversation_items: &'a [MessageItem],
     receiving_items: &'a [(&'a OutputItem, bool)],
-    outputs_by_call: &HashMap<&'a str, (&'a FunctionCallOutputItemParam, bool, Option<&'a str>)>,
+    outputs_by_call: &HistoryOutputs<'a>,
     expanded_items: &HashSet<usize>,
     live_expanded_items: &HashSet<usize>,
     live_index_base: usize,
@@ -424,7 +512,7 @@ fn build_live_group_slot<'a>(
                 return ToolGroupMember {
                     index: member_index,
                     call,
-                    output: outputs_by_call.get(call.call_id.as_str()).copied(),
+                    output: outputs_by_call.get(call.call_id.as_str()),
                     live_output: live_outputs[position].as_deref(),
                     expanded: expand_all || expanded_items.contains(&member_index),
                 };
@@ -769,11 +857,8 @@ impl Widget for &mut ConversationPanel {
         // the first committed frame parse the full document synchronously.
         let mut committed_reasoning_text: HashMap<usize, GroupReasoningRender> = HashMap::new();
         let mut committed_pending_reasoning = HashSet::new();
-        for (index, item) in conv.items.iter().enumerate() {
-            let MessageItem::Output(output) = item else {
-                continue;
-            };
-            let Some(key) = self.live_markdown_history_keys.get(&index) else {
+        for (&index, key) in &self.live_markdown_history_keys {
+            let Some(MessageItem::Output(output)) = conv.items.get(index) else {
                 continue;
             };
             let snapshot = self.live_markdown_front.get(key).filter(|snapshot| {
@@ -853,36 +938,20 @@ impl Widget for &mut ConversationPanel {
         // Tool calls render together with their result as one message: map each
         // call_id to its result, and collect the call ids so the standalone
         // result items can be hidden (they draw inside their call's entry).
-        let mut outputs_by_call: HashMap<&str, (&FunctionCallOutputItemParam, bool, Option<&str>)> =
-            HashMap::new();
-        for item in &conv.items {
-            if let MessageItem::ToolOutput {
-                output,
-                failed,
-                approval_label,
-            } = item
-            {
-                outputs_by_call.insert(
-                    output.call_id.as_str(),
-                    (output, *failed, approval_label.as_deref()),
-                );
-            }
+        if self.render_cache.derived.length != conv.items.len()
+            || self.render_cache.derived.version != conv.mutation_version
+        {
+            self.render_cache.derived =
+                Arc::new(HistoryDerived::build(&conv.items, conv.mutation_version));
         }
-        let call_ids: HashSet<&str> = conv
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                MessageItem::Output(OutputItem::FunctionCall(call)) => Some(call.call_id.as_str()),
-                _ => None,
-            })
-            .collect();
-        let tool_groups = discover_tool_groups(&conv.items);
-        let mut group_by_item = vec![None; conv.items.len()];
-        for (group_index, group) in tool_groups.iter().enumerate() {
-            for &item_index in group.member_indices.iter().chain(group.absorbed.iter()) {
-                group_by_item[item_index] = Some(group_index);
-            }
-        }
+        let derived = self.render_cache.derived.clone();
+        let outputs_by_call = HistoryOutputs {
+            indices: &derived.outputs,
+            items: &conv.items,
+        };
+        let call_ids = &derived.calls;
+        let tool_groups = &derived.groups;
+        let group_by_item = &derived.group_by_item;
 
         // Refresh the cache of finished messages. `items` is append-only, so an
         // entry is only rebuilt when the width changes (invalidating all), when
@@ -895,40 +964,57 @@ impl Widget for &mut ConversationPanel {
 
         // First pass: compute estimated heights for every item without
         // fully rendering them, so we can figure out which ones are visible.
-        let mut est_heights: Vec<u16> = Vec::with_capacity(conv.items.len());
-        for (index, &group_index) in group_by_item.iter().enumerate() {
-            let mut h = if bridged_committed_items.contains(&index) {
-                0
-            } else if let Some(group_index) = group_index {
-                let group = &tool_groups[group_index];
-                if group.member_indices[0] != index {
+        let estimates_changed = !Arc::ptr_eq(&cache.estimates.derived, &derived)
+            || cache.estimates.width != content_width
+            || cache.estimates.expand_all != self.expand_all
+            || cache.estimates.expanded_groups != self.expanded_tool_groups
+            || cache.estimates.bridged != bridged_committed_items;
+        if estimates_changed {
+            let mut est_heights: Vec<u16> = Vec::with_capacity(conv.items.len());
+            for (index, &group_index) in group_by_item.iter().enumerate() {
+                let mut h = if bridged_committed_items.contains(&index) {
                     0
-                } else if self.expand_all || self.expanded_tool_groups.contains(&group.key) {
-                    1 + group
-                        .member_indices
-                        .iter()
-                        .chain(group.absorbed.iter())
-                        .map(|&member| estimate_item_height(&conv.items[member], content_width))
-                        .sum::<u16>()
-                } else {
-                    2
-                }
-            } else if matches!(&conv.items[index], MessageItem::ToolOutput { output, .. }
+                } else if let Some(group_index) = group_index {
+                    let group = &tool_groups[group_index];
+                    if group.member_indices[0] != index {
+                        0
+                    } else if self.expand_all || self.expanded_tool_groups.contains(&group.key) {
+                        1 + group
+                            .member_indices
+                            .iter()
+                            .chain(group.absorbed.iter())
+                            .map(|&member| estimate_item_height(&conv.items[member], content_width))
+                            .sum::<u16>()
+                    } else {
+                        2
+                    }
+                } else if matches!(&conv.items[index], MessageItem::ToolOutput { output, .. }
                 if call_ids.contains(output.call_id.as_str()))
-            {
-                0 // hidden inside its call's entry
-            } else {
-                estimate_item_height(&conv.items[index], content_width)
-            };
-            if let MessageItem::Output(OutputItem::FunctionCall(call)) = &conv.items[index]
-                && let Some((output, _, _)) = outputs_by_call.get(call.call_id.as_str())
-                && let async_openai::types::responses::FunctionCallOutput::Content(content) =
-                    &output.output
-            {
-                h = h.saturating_add(crate::ui::image_preview::estimated_rows(content));
+                {
+                    0 // hidden inside its call's entry
+                } else {
+                    estimate_item_height(&conv.items[index], content_width)
+                };
+                if let MessageItem::Output(OutputItem::FunctionCall(call)) = &conv.items[index]
+                    && let Some((output, _, _)) = outputs_by_call.get(call.call_id.as_str())
+                    && let async_openai::types::responses::FunctionCallOutput::Content(content) =
+                        &output.output
+                {
+                    h = h.saturating_add(crate::ui::image_preview::estimated_rows(content));
+                }
+                est_heights.push(h);
             }
-            est_heights.push(h);
+
+            cache.estimates = HistoryEstimates {
+                derived: derived.clone(),
+                width: content_width,
+                expand_all: self.expand_all,
+                expanded_groups: self.expanded_tool_groups.clone(),
+                bridged: bridged_committed_items.clone(),
+                heights: est_heights,
+            };
         }
+        let est_heights = &cache.estimates.heights;
 
         // With stick_to_bottom, the viewport covers roughly `area.height`
         // lines above the bottom. Build items within ~4 screenfuls; the
@@ -970,7 +1056,22 @@ impl Widget for &mut ConversationPanel {
             }
         }
 
+        // Completed entries have no animation or task output to poll. Keep the
+        // conservative full check for changed views and unfinished tool runs.
+        let stable_view = !estimates_changed
+            && cache.expanded_items == self.expanded_items
+            && self.live_markdown_history_dirty.is_empty();
+        cache.expanded_items.clone_from(&self.expanded_items);
         for (index, &group_index) in group_by_item.iter().enumerate() {
+            if stable_view
+                && !derived.volatile.contains(&index)
+                && cache
+                    .entries
+                    .get(index)
+                    .is_some_and(|entry| !entry.lazy || !(index >= build_from || in_window[index]))
+            {
+                continue;
+            }
             let expanded = self.expand_all || self.expanded_items.contains(&index);
             let group = group_index.map(|group_index| &tool_groups[group_index]);
             let is_group_start = group.is_some_and(|group| group.member_indices[0] == index);
@@ -982,7 +1083,7 @@ impl Widget for &mut ConversationPanel {
                 }
                 MessageItem::Output(OutputItem::FunctionCall(call)) => (
                     is_hidden_runtime_tool(call),
-                    outputs_by_call.get(call.call_id.as_str()).copied(),
+                    outputs_by_call.get(call.call_id.as_str()),
                 ),
                 MessageItem::Input(input) => (is_hidden_developer_input(input), None),
                 _ => (false, None),
@@ -1037,7 +1138,7 @@ impl Widget for &mut ConversationPanel {
                     format!(
                         "{}{}",
                         usize::from(self.expand_all || self.expanded_items.contains(&member_index)),
-                        output.map_or('p', |(_, failed, _)| if *failed { 'f' } else { 's' })
+                        output.map_or('p', |(_, failed, _)| if failed { 'f' } else { 's' })
                     )
                 });
                 let absorbed_states = group.absorbed.iter().map(|&index| {
@@ -1145,7 +1246,7 @@ impl Widget for &mut ConversationPanel {
                             ToolGroupMember {
                                 index: member_index,
                                 call,
-                                output: outputs_by_call.get(call.call_id.as_str()).copied(),
+                                output: outputs_by_call.get(call.call_id.as_str()),
                                 live_output: live_outputs[position].as_deref(),
                                 expanded: self.expand_all
                                     || self.expanded_items.contains(&member_index),
@@ -2624,6 +2725,9 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut idle = Buffer::empty(area);
         panel.render(area, &mut idle);
+        panel.image_previews.wait_for_all_inline_images();
+        idle.reset();
+        panel.render(area, &mut idle);
         let mut image_positions = Vec::new();
         for y in area.y..area.bottom() {
             for x in area.x..area.right() {
@@ -3012,6 +3116,172 @@ mod tests {
             phase: None,
             status: OutputStatus::Completed,
         })
+    }
+
+    #[test]
+    fn history_indices_and_estimates_survive_scroll_but_not_history_rewrites() {
+        let mut panel = ConversationPanel::new();
+        for _ in 0..100 {
+            panel
+                .conversation
+                .lock()
+                .unwrap()
+                .add_info_string("history");
+        }
+        let area = Rect::new(0, 0, 120, 40);
+        let mut buffer = Buffer::empty(area);
+        panel.render(area, &mut buffer);
+        let original = panel.render_cache.derived.clone();
+        let estimates = panel.render_cache.estimates.heights.as_ptr();
+        panel.stick_to_bottom = false;
+        panel.scroll_view_state.scroll_page_up();
+        buffer.reset();
+        panel.render(area, &mut buffer);
+        assert!(Arc::ptr_eq(&original, &panel.render_cache.derived));
+        assert_eq!(estimates, panel.render_cache.estimates.heights.as_ptr());
+        for operation in ["rewind", "compact", "clear"] {
+            let previous = panel.render_cache.derived.clone();
+            {
+                let mut conversation = panel.conversation.lock().unwrap();
+                match operation {
+                    "rewind" => conversation.truncate(90),
+                    "compact" => assert!(conversation.apply_compaction_at(1, "summary".into())),
+                    "clear" => conversation.clear(),
+                    _ => unreachable!(),
+                }
+            }
+            buffer.reset();
+            panel.render(area, &mut buffer);
+            assert!(
+                !Arc::ptr_eq(&previous, &panel.render_cache.derived),
+                "{operation}"
+            );
+            assert_eq!(
+                panel.render_cache.entries.len(),
+                panel.conversation.lock().unwrap().items.len()
+            );
+        }
+    }
+
+    #[test]
+    fn info_append_preserves_existing_paragraphs() {
+        let mut panel = ConversationPanel::new();
+        panel
+            .conversation
+            .lock()
+            .unwrap()
+            .add_info_string("original");
+        let area = Rect::new(0, 0, 120, 40);
+        let mut buffer = Buffer::empty(area);
+        panel.render(area, &mut buffer);
+        let original = match &panel.render_cache.entries[0].paragraph {
+            super::LiveParagraphContent::Paragraph(paragraph) => paragraph.clone(),
+            _ => panic!("info must use a paragraph"),
+        };
+        panel
+            .conversation
+            .lock()
+            .unwrap()
+            .add_info_string("appended");
+        buffer.reset();
+        panel.render(area, &mut buffer);
+        let super::LiveParagraphContent::Paragraph(current) =
+            &panel.render_cache.entries[0].paragraph
+        else {
+            panic!("info must use a paragraph");
+        };
+        assert!(Arc::ptr_eq(&original, current));
+        assert_eq!(panel.render_cache.entries.len(), 2);
+    }
+
+    #[test]
+    #[ignore = "manual debug rendering benchmark"]
+    fn large_history_render_benchmark() {
+        use crate::response::message_item::MessageItem;
+        use std::time::Instant;
+
+        use base64::Engine;
+        use image::{ImageBuffer, ImageFormat, Rgb};
+        let mut random = 123456789u32;
+        let image = ImageBuffer::from_fn(400, 300, |_, _| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            Rgb([random as u8, (random >> 8) as u8, (random >> 16) as u8])
+        });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        let url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+        );
+        let mut panel = ConversationPanel::new();
+        {
+            let mut conversation = panel.conversation.lock().unwrap();
+            for index in 0..2874 {
+                if index % 2 == 0 {
+                    conversation.add_output(assistant_message(
+                        &"## Result\nSome **markdown** and `code`.\n".repeat(30),
+                    ));
+                }
+                conversation.add_output(OutputItem::FunctionCall(tool_call(index, "read_file")));
+                let output = if index % 74 == 0 {
+                    let mut output = image_tool_output(&format!("call-{index}"));
+                    if let FunctionCallOutput::Content(content) = &mut output.output
+                        && let InputContent::InputImage(image) = &mut content[1]
+                    {
+                        image.image_url = Some(url.clone());
+                    }
+                    output
+                } else {
+                    FunctionCallOutputItemParam {
+                        call_id: format!("call-{index}"),
+                        output: FunctionCallOutput::Text(
+                            "file contents line\n".repeat(if index % 300 == 0 {
+                                22000
+                            } else {
+                                220
+                            }),
+                        ),
+                        id: None,
+                        status: None,
+                    }
+                };
+                conversation.items.push(MessageItem::ToolOutput {
+                    output,
+                    failed: false,
+                    approval_label: None,
+                });
+                if index % 22 == 0 {
+                    conversation.add_info_string("Finished reading file");
+                }
+            }
+            eprintln!(
+                "items={}, png data URL bytes={}",
+                conversation.items.len(),
+                url.len()
+            );
+        }
+        let area = Rect::new(0, 0, 160, 45);
+        let mut buffer = Buffer::empty(area);
+        for scenario in ["cold", "unchanged", "page scroll", "append info", "rewrite"] {
+            if scenario == "page scroll" {
+                panel.stick_to_bottom = false;
+                panel.scroll_view_state.scroll_page_up();
+            } else if scenario == "append info" {
+                panel
+                    .conversation
+                    .lock()
+                    .unwrap()
+                    .add_info_string("Appended info");
+            } else if scenario == "rewrite" {
+                panel.conversation.lock().unwrap().mutation_version += 1;
+            }
+            buffer.reset();
+            let start = Instant::now();
+            panel.render(area, &mut buffer);
+            eprintln!("{scenario}: {:?}", start.elapsed());
+        }
     }
 
     fn render_text(panel: &mut ConversationPanel, area: Rect) -> String {

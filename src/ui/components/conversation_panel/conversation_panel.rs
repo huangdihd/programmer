@@ -447,6 +447,9 @@ pub(crate) struct RenderCache {
     /// mutation — e.g. the runner folding diagnostics into a tool output —
     /// does, and every entry must be dropped.
     pub seen_mutation_version: u64,
+    pub derived: std::sync::Arc<super::ui::HistoryDerived>,
+    pub estimates: super::ui::HistoryEstimates,
+    pub expanded_items: HashSet<usize>,
 }
 
 /// Vertical scroll state for the conversation's virtual canvas.
