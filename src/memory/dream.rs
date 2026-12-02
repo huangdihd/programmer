@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 mod consolidation_tests;
 mod history;
 pub(super) use history::validate_entry_ids;
-pub(crate) use history::{DreamHistory, DreamRunStatus};
+pub(crate) use history::{DreamHistory, DreamHistoryCache, DreamRunStatus};
 
 const DREAM_SCHEMA_VERSION: u32 = 1;
 const MAX_PENDING_TRANSCRIPT_CHARS: usize = 12_000;

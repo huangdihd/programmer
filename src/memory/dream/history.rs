@@ -6,6 +6,14 @@ use super::*;
 const MEMORY_LOCK_RETRY_DELAYS_MS: [u64; 6] = [1, 2, 4, 8, 16, 32];
 const MEMORY_STORE_BUSY: &str = "memory store is busy; retry after the current writer finishes";
 
+/// Raw records only: writer-lock and pending-journal projections are never cached.
+#[derive(Default)]
+pub(crate) struct DreamHistoryCache {
+    files: std::collections::BTreeMap<PathBuf, (std::time::SystemTime, u64, DreamHistory)>,
+    #[cfg(test)]
+    parses: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DreamRunStatus {
@@ -315,6 +323,13 @@ impl MemoryManager {
     }
 
     pub(crate) fn dream_history_detail(&self, run_id: &str) -> Result<DreamHistory, String> {
+        self.project_history(|| self.read_history_detail(run_id))
+    }
+
+    fn project_history(
+        &self,
+        read: impl FnOnce() -> Result<DreamHistory, String>,
+    ) -> Result<DreamHistory, String> {
         // Acquire before reading: a writer may finish or start between a read
         // and a later probe. Keep the shared lock until the snapshot is loaded.
         let lock_path = self
@@ -339,7 +354,7 @@ impl MemoryManager {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("open Dream writer lock: {error}")),
         };
-        let mut history = self.read_history_detail(run_id)?;
+        let mut history = read()?;
         if history.status == DreamRunStatus::Generating && reader.is_some() {
             history.status = DreamRunStatus::Interrupted;
             history.error = Some("Generation ended without a recorded result; no Dream writer holds the lock. The cause of interruption is unknown. No plan was recorded; source inputs were not consumed by this generation.".into());
@@ -367,34 +382,71 @@ impl MemoryManager {
         Ok(history)
     }
 
+    #[cfg(test)]
     pub(crate) fn dream_history_list(&self) -> Result<Vec<DreamHistory>, String> {
+        self.dream_history_list_cached(&mut DreamHistoryCache::default())
+    }
+
+    pub(crate) fn dream_history_list_cached(
+        &self,
+        cache: &mut DreamHistoryCache,
+    ) -> Result<Vec<DreamHistory>, String> {
         let journal = self.pending_journal()?;
         let directory = self.dream_dir().join("history");
         self.validate_storage_path(&directory)?;
-        let files = match std::fs::read_dir(directory) {
-            Ok(files) => files,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return match journal {
-                    Some(journal) => Ok(vec![self.dream_history_detail(&journal.history.run_id)?]),
-                    None => Ok(Vec::new()),
-                };
-            }
+        let files = match std::fs::read_dir(&directory) {
+            Ok(files) => Some(files),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.to_string()),
         };
+        let mut seen = std::collections::BTreeSet::new();
         let mut history = Vec::new();
-        for file in files {
+        for file in files.into_iter().flatten() {
             let path = file.map_err(|error| error.to_string())?.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "json")
-            {
-                let id = path
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .ok_or("invalid history filename")?;
-                history.push(self.dream_history_detail(id)?);
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
             }
+            self.validate_storage_path(&path)?;
+            let id = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .ok_or("invalid history filename")?;
+            self.history_path(id)?;
+            seen.insert(path.clone());
+            if journal
+                .as_ref()
+                .is_some_and(|journal| journal.history.run_id == id)
+            {
+                cache.files.remove(&path);
+                history.push(self.dream_history_detail(id)?);
+                continue;
+            }
+            history.push(self.project_history(|| {
+                let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+                let modified = metadata.modified().map_err(|error| error.to_string())?;
+                let length = metadata.len();
+                if let Some((previous_modified, previous_length, record)) = cache.files.get(&path)
+                    && *previous_modified == modified
+                    && *previous_length == length
+                {
+                    return Ok(record.clone());
+                }
+                let record: DreamHistory = read_json(&path)?;
+                self.validate_history(&record)?;
+                if record.run_id != id {
+                    return Err("unsupported or mismatched Dream history".into());
+                }
+                #[cfg(test)]
+                {
+                    cache.parses += 1;
+                }
+                cache
+                    .files
+                    .insert(path.clone(), (modified, length, record.clone()));
+                Ok(record)
+            })?);
         }
+        cache.files.retain(|path, _| seen.contains(path));
         if let Some(journal) = journal
             && !history
                 .iter()
@@ -927,6 +979,89 @@ mod tests {
         );
         assert_eq!(manager.persist_stale_generating_runs().unwrap(), 0);
         assert_eq!(manager.pending_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn history_cache_tracks_files_and_reuses_parses() {
+        let manager = manager();
+        let mut cache = DreamHistoryCache::default();
+        let first = plan(vec![]);
+        manager.record_preview(&first, &[]).unwrap();
+        assert_eq!(
+            manager.dream_history_list_cached(&mut cache).unwrap().len(),
+            1
+        );
+        manager.dream_history_list_cached(&mut cache).unwrap();
+        assert_eq!(cache.parses, 1);
+        let mut record = manager.dream_history_detail(&first.run_id).unwrap();
+        record.error = Some("changed length".into());
+        manager.save_history(&record).unwrap();
+        assert_eq!(
+            manager.dream_history_list_cached(&mut cache).unwrap()[0]
+                .error
+                .as_deref(),
+            Some("changed length")
+        );
+        assert_eq!(cache.parses, 2);
+        let second = plan(vec![]);
+        manager.record_preview(&second, &[]).unwrap();
+        assert_eq!(
+            manager.dream_history_list_cached(&mut cache).unwrap().len(),
+            2
+        );
+        assert_eq!(cache.parses, 3);
+        std::fs::remove_file(manager.history_path(&first.run_id).unwrap()).unwrap();
+        let records = manager.dream_history_list_cached(&mut cache).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].run_id, second.run_id);
+        assert_eq!(cache.files.len(), 1);
+        assert_eq!(cache.parses, 3);
+    }
+
+    #[test]
+    fn history_cache_rechecks_writer_and_pending_journal() {
+        let manager = manager();
+        let mut cache = DreamHistoryCache::default();
+        let writer = manager.acquire_dream_lock().unwrap().unwrap();
+        let run_id = manager.record_generation_start(&[]).unwrap();
+        assert_eq!(
+            manager.dream_history_list_cached(&mut cache).unwrap()[0].status,
+            DreamRunStatus::Generating
+        );
+        drop(writer);
+        assert_eq!(
+            manager.dream_history_list_cached(&mut cache).unwrap()[0].status,
+            DreamRunStatus::Interrupted
+        );
+        assert_eq!(cache.parses, 1);
+        let mut history = manager.read_history_detail(&run_id).unwrap();
+        let mut pending_plan = plan(vec![]);
+        pending_plan.run_id = run_id.clone();
+        history.plan = Some(pending_plan);
+        history.status = DreamRunStatus::Applied;
+        let journal = Journal {
+            schema_version: DREAM_SCHEMA_VERSION,
+            project_path: manager.project_path.clone(),
+            global: manager.load(MemoryScope::Global).unwrap(),
+            project: manager.load(MemoryScope::Project).unwrap(),
+            history,
+            consume_queue: true,
+            original_history: None,
+        };
+        std::fs::write(
+            manager.journal_path(),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manager.dream_history_list_cached(&mut cache).unwrap()[0].status,
+            DreamRunStatus::Incomplete
+        );
+        std::fs::remove_file(manager.history_path(&run_id).unwrap()).unwrap();
+        let records = manager.dream_history_list_cached(&mut cache).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].run_id, run_id);
+        assert_eq!(records[0].status, DreamRunStatus::Incomplete);
     }
 
     #[test]

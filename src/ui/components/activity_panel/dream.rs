@@ -586,7 +586,9 @@ impl ActivityPanel {
             .render(sections[0], buffer);
         let rows = sections[1];
         if visible.is_empty() {
-            let message = if self.entries.is_empty() {
+            let message = if self.dream_loading {
+                "Loading Dream history…"
+            } else if self.entries.is_empty() {
                 "No Dream history in this view.\n\nHistory starts with newly audited runs.\nOld runs are not reconstructed.\nEmpty history does not mean empty memory.\n\n/memory dream shows queue status."
             } else {
                 "No matching runs. Clear or change the search."
@@ -1627,6 +1629,21 @@ mod tests {
         render(&mut panel, 0, 0);
         assert!(panel.dream.rows.is_empty());
         assert!(panel.dream.details.is_empty());
+    }
+
+    #[test]
+    fn initial_loading_and_refresh_preserve_notice() {
+        let mut panel = panel(ActivityMode::Dream);
+        panel.replace_entries(Vec::new());
+        panel.set_dream_loading(true);
+        assert!(render(&mut panel, 160, 40).contains("Loading Dream history…"));
+        panel.set_dream_loading(false);
+        assert!(!render(&mut panel, 160, 40).contains("Loading Dream history…"));
+        panel.show_notice("Undo completed".into());
+        panel.replace_entries(Vec::new());
+        panel.set_dream_context("Refreshed".into(), Some("Queue warning".into()));
+        panel.set_dream_presentations(BTreeMap::new());
+        assert_eq!(panel.active_dream_notice(), Some("Undo completed"));
     }
 
     #[test]

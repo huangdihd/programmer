@@ -12,6 +12,7 @@ use ratatui::text::Line;
 use super::App;
 
 mod dream;
+mod dream_loader;
 use crate::memory::dream::{DreamHistory, DreamRunStatus};
 use crate::peers::graph::{GraphRecord, ObservedState};
 use crate::response::message_item::PeerDelegationState;
@@ -24,6 +25,7 @@ use crate::ui::markdown_theme::palette;
 
 pub(crate) struct ActivityPage {
     browser_state: ActivityBrowserState,
+    dream_loader: dream_loader::DreamLoader,
     pub(crate) panel: ActivityPanel,
 }
 
@@ -32,9 +34,11 @@ impl ActivityPage {
         mode: ActivityMode,
         session_only: bool,
         center: String,
-        panel: ActivityPanel,
+        mut panel: ActivityPanel,
     ) -> Self {
+        panel.set_dream_loading(mode == ActivityMode::Dream);
         Self {
+            dream_loader: dream_loader::DreamLoader::default(),
             browser_state: ActivityBrowserState {
                 mode,
                 session_only,
@@ -86,6 +90,16 @@ fn open(app: &mut App<'_>, mode: ActivityMode, session_only: bool) {
 }
 
 pub(crate) fn tick(app: &mut App<'_>) {
+    if let Some(page) = app.ui.activity_page.as_mut()
+        && page.browser_state.mode == ActivityMode::Dream
+    {
+        page.dream_loader.tick(
+            &mut page.panel,
+            page.browser_state.session_only,
+            &app.agent_loop.session.uuid,
+        );
+        return;
+    }
     if app.ui.activity_page.as_ref().is_some_and(|page| {
         !page.panel.is_confirming()
             && page.browser_state.last_refresh.elapsed() >= Duration::from_secs(2)
@@ -98,75 +112,22 @@ fn refresh(app: &mut App<'_>) {
     let Some(page) = app.ui.activity_page.as_mut() else {
         return;
     };
+    if page.browser_state.mode == ActivityMode::Dream {
+        page.dream_loader.refresh(
+            &mut page.panel,
+            page.browser_state.session_only,
+            &app.agent_loop.session.uuid,
+        );
+        return;
+    }
     let view = &mut page.browser_state;
     view.last_refresh = Instant::now();
     let mut kinds = BTreeMap::new();
     let mut record_metadata = BTreeMap::new();
     let mut statuses = BTreeMap::new();
-    let mut dream_presentations = BTreeMap::new();
+    let dream_presentations = BTreeMap::new();
     let result = match view.mode {
-        ActivityMode::Dream => {
-            crate::memory::MemoryManager::for_current_dir().and_then(|manager| {
-                let mut records = manager.dream_history_list()?;
-                let timestamps: BTreeMap<_, _> = records.iter().map(|record| (record.run_id.clone(), record.created_at)).collect();
-                records.retain(|record| !view.session_only || record.sources.iter().any(|source| source.session_id == app.agent_loop.session.uuid));
-                records.sort_by(|left, right| right.created_at.cmp(&left.created_at).then_with(|| right.run_id.cmp(&left.run_id)));
-                let queue = manager.dream_queue_snapshot();
-                let queued_sessions = queue.as_ref().ok().map(|sources| sources.iter().filter(|source| !view.session_only || source.session_id == app.agent_loop.session.uuid).map(|source| &source.session_id).collect::<std::collections::BTreeSet<_>>().len());
-                let queue_label = queued_sessions.map(|count| format!("{count} sessions queued")).unwrap_or_else(|| "queue unavailable".into());
-                let warning = dream::recent_failures(&records, queued_sessions);
-                page.panel.set_dream_context(format!("{} · {} runs · {queue_label}", manager.dream_workspace_label(), records.len()), warning);
-                let mut entries = Vec::new();
-                for group in dream::groups(&records) {
-                    let record = group[0];
-                    let mut presentation = dream_presentation(record);
-                    let mut entry = dream_entry(record.clone());
-                    if let Some(time) = record.original_run_id.as_ref().and_then(|id| timestamps.get(id))
-                        && record.status == DreamRunStatus::RolledBack
-                    {
-                        entry.summary = format!("Undid the run from {}", relative_time_label(*time));
-                    }
-                    if let Some(time) = record.rollback_run_id.as_ref().and_then(|id| timestamps.get(id)) {
-                        entry.summary = format!("Undone {} · was {}", relative_time_label(*time), dream::changes(record).0);
-                        append_dream_lines(&mut presentation.detail_lines, &format!("Undone {}.", relative_time_label(*time)), palette::MUTED);
-                    }
-                    if group.len() > 1 {
-                        presentation.status.push_str(&format!(" ×{}", group.len()));
-                        entry.title = format!("{} · {}", presentation.status, presentation.relative_time);
-                        append_dream_lines(&mut presentation.detail_lines, "\nAttempts", palette::TEXT);
-                        for attempt in &group {
-                            append_dream_lines(&mut presentation.detail_lines, &format!("  {:<9}{}", relative_time_label(attempt.created_at), dream::failure_reason(attempt.status, attempt.error.as_deref(), None).short), palette::TEXT);
-                        }
-                        presentation.session_count = group.iter().flat_map(|attempt| &attempt.sources).map(|source| &source.session_id).collect::<std::collections::BTreeSet<_>>().len();
-                        entry.summary = format!("{} · {} sessions", dream::failure_reason(record.status, record.error.as_deref(), None).short, presentation.session_count);
-                        presentation.sources = group.iter().map(|attempt| dream_presentation(attempt).sources).collect::<Vec<_>>().join("\n");
-                        presentation.metadata = group.iter().map(|attempt| dream_presentation(attempt).metadata).collect::<Vec<_>>().join("\n\n");
-                        let raw_errors = group.iter().filter_map(|attempt| attempt.error.as_ref().map(|error| format!("{}\n{error}", time_label(attempt.created_at)))).collect::<Vec<_>>().join("\n\n");
-                        presentation.raw_error = (!raw_errors.is_empty()).then_some(raw_errors);
-                    }
-                    if dream::failure_key(record).is_some() || record.status == DreamRunStatus::Preview {
-                        let message = match &queue {
-                            Ok(pending) => {
-                                let count = dream::queued_source_sessions(&group, pending);
-                                if count == 0 {
-                                    "No source sessions from this run are currently queued.".into()
-                                } else if group.iter().all(|attempt| attempt.before.is_empty() && attempt.after.is_empty()) && record.status != DreamRunStatus::Preview {
-                                    format!("Nothing was changed. The {count} sessions stay queued and are retried on the next run.")
-                                } else {
-                                    format!("{count} source sessions are still queued.")
-                                }
-                            }
-                            Err(_) => "Queue status unavailable; source sessions may or may not still be queued.".into(),
-                        };
-                        append_dream_lines(&mut presentation.detail_lines, &format!("\n{message}"), palette::MUTED);
-                    }
-                    presentation.searchable_text = group.iter().map(|attempt| dream::search_text(attempt)).collect::<Vec<_>>().join("\n");
-                    dream_presentations.insert(record.run_id.clone(), presentation);
-                    entries.push(entry);
-                }
-                Ok(entries)
-            })
-        }
+        ActivityMode::Dream => unreachable!("Dream loads in the background"),
         ActivityMode::SessionGraph => load_graph_entries(
             view,
             &app.agent_loop.session.uuid,

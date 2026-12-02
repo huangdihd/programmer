@@ -97,6 +97,7 @@ pub struct ActivityPanel {
     notice: Option<String>,
     notice_expires: Option<Instant>,
     dream_subtitle: String,
+    dream_loading: bool,
     dream_summary: Option<String>,
     dream_search_cache: RefCell<Option<(String, Vec<usize>)>>,
     #[cfg(test)]
@@ -133,6 +134,7 @@ impl ActivityPanel {
             notice: None,
             notice_expires: None,
             dream_subtitle: String::new(),
+            dream_loading: false,
             dream_summary: None,
             dream_search_cache: RefCell::new(None),
             #[cfg(test)]
@@ -342,6 +344,10 @@ impl ActivityPanel {
         }
         self.notice = Some(message);
         self.pending_rollback = None;
+    }
+
+    pub(crate) fn set_dream_loading(&mut self, loading: bool) {
+        self.dream_loading = loading;
     }
 
     pub fn set_dream_context(&mut self, subtitle: String, summary: Option<String>) {
