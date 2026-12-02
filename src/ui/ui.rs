@@ -582,7 +582,15 @@ impl Widget for &mut App<'_> {
             .map(|request| request.text.clone());
         let theme = self.config.theme;
         let terminal_pane = self.ui.terminal_pane.is_some();
+        crate::ui::image_preview::begin_kitty_frame();
         self.render_content(area, buf);
+        if let Some(viewer) = self.ui.image_viewer.as_mut() {
+            viewer.progress_hidden_kitty_upload(buf);
+        }
+        if let Some(panel) = self.ui.agent_panel.as_mut() {
+            panel.progress_hidden_kitty_upload(buf);
+        }
+        crate::ui::image_preview::finish_kitty_frame(buf);
         // A child terminal owns its ANSI colors, not the application's theme.
         if !terminal_pane {
             crate::ui::theme::apply(theme, area, buf);

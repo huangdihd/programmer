@@ -530,6 +530,78 @@ struct KittyViewerImage {
 struct KittyTerminalState {
     active_upload: Option<u32>,
     cleanup: Vec<String>,
+    placements: HashMap<(u32, u32), KittyPlacementState>,
+    rendered: HashMap<(u32, u32), Vec<KittyRenderedCell>>,
+    upload_rendered: bool,
+}
+
+type KittyRenderedCell = (u16, u16, String);
+
+struct KittyPlacementState {
+    command: String,
+    area: Rect,
+    is_tmux: bool,
+}
+
+pub(crate) fn begin_kitty_frame() {
+    let mut state = kitty_terminal_state().lock().unwrap();
+    state.rendered.clear();
+    state.upload_rendered = false;
+}
+
+fn track_kitty_placement(image_id: u32, placement_id: u32, area: Rect, buf: &Buffer) {
+    let cells: Vec<_> = (area.y..area.bottom())
+        .filter_map(|y| {
+            buf.cell((area.x, y))
+                .map(|cell| (area.x, y, cell.symbol().to_owned()))
+        })
+        .collect();
+    kitty_terminal_state()
+        .lock()
+        .unwrap()
+        .rendered
+        .entry((image_id, placement_id))
+        .or_default()
+        .extend(cells);
+}
+
+pub(crate) fn finish_kitty_frame(buf: &mut Buffer) {
+    let mut state = kitty_terminal_state().lock().unwrap();
+    // Never insert a graphics command between chunks, including the final chunk's frame.
+    if state.active_upload.is_some() || buf.area.is_empty() {
+        return;
+    }
+    let visible = state
+        .rendered
+        .iter()
+        .filter_map(|(key, cells)| {
+            cells
+                .iter()
+                .all(|(x, y, symbol)| {
+                    buf.cell((*x, *y))
+                        .is_some_and(|cell| cell.symbol() == symbol)
+                })
+                .then_some(*key)
+        })
+        .collect::<HashSet<_>>();
+    let stale = state
+        .placements
+        .keys()
+        .filter(|key| !visible.contains(key))
+        .copied()
+        .collect::<Vec<_>>();
+    for (image_id, placement_id) in stale {
+        let placement = state.placements.remove(&(image_id, placement_id)).unwrap();
+        let (start, escape, end) = Parser::tmux_start_escape_end(placement.is_tmux);
+        // Kitty graphics protocol, deleting images: lowercase d=i removes placements
+        // but retains pixel data. p selects only the viewer's explicit placement.
+        // Unicode virtual placements are not tracked: visibility follows text cells.
+        // https://sw.kovidgoyal.net/kitty/graphics-protocol/#deleting-images
+        let placement = format!(",p={placement_id}");
+        state.cleanup.push(format!(
+            "{start}{escape}_Ga=d,d=i,i={image_id}{placement},q=2{escape}\\{end}"
+        ));
+    }
 }
 
 struct KittyEncodeTask {
@@ -847,6 +919,29 @@ impl KittyViewerImage {
         commands
     }
 
+    // Hidden viewers must finish a claimed stream so deferred cleanup can run.
+    fn progress_hidden_upload(&mut self, buf: &mut Buffer) {
+        if buf.area.is_empty() || kitty_terminal_state().lock().unwrap().upload_rendered {
+            return;
+        }
+        self.release_completed_upload();
+        if kitty_terminal_state().lock().unwrap().active_upload != Some(self.image_id) {
+            return;
+        }
+        let upload = self.poll_upload();
+        if upload.is_empty() {
+            return;
+        }
+        self.upload_started = !self.failed;
+        let origin = (buf.area.x, buf.area.y);
+        let cell = &mut buf[origin];
+        let symbol = format!("{upload}{}", cell.symbol());
+        cell.set_symbol(&symbol)
+            .set_diff_option(CellDiffOption::ForcedWidth(
+                NonZeroU16::new(1).expect("one is nonzero"),
+            ));
+    }
+
     fn pending(&self) -> bool {
         (!self.uploaded && !self.failed) || self.release_upload_on_next_render
     }
@@ -864,8 +959,22 @@ impl KittyViewerImage {
             return false;
         };
         let cells = request.visible_size();
+        if kitty_terminal_state()
+            .lock()
+            .unwrap()
+            .active_upload
+            .is_some_and(|image_id| image_id != self.image_id)
+        {
+            return false;
+        }
         if !self.uploaded && !self.failed && !claim_kitty_upload(self.image_id) {
             return false;
+        }
+        {
+            let mut state = kitty_terminal_state().lock().unwrap();
+            if state.active_upload == Some(self.image_id) {
+                state.upload_rendered = true;
+            }
         }
         let upload = self.poll_upload();
         let Some(command) = kitty_placement(
@@ -887,7 +996,27 @@ impl KittyViewerImage {
             render_kitty_upload(&upload, area, buf);
             return true;
         }
-        render_kitty_placement(&upload, &command, area, buf);
+        let key = (self.image_id, KITTY_PLACEMENT_ID);
+        let mut state = kitty_terminal_state().lock().unwrap();
+        let unchanged = state
+            .placements
+            .get(&key)
+            .is_some_and(|previous| previous.command == command && previous.area == area);
+        state.placements.insert(
+            key,
+            KittyPlacementState {
+                command: command.clone(),
+                area,
+                is_tmux: self.is_tmux,
+            },
+        );
+        drop(state);
+        if !unchanged {
+            render_kitty_placement(&upload, &command, area, buf);
+        } else if !upload.is_empty() {
+            render_kitty_upload(&upload, area, buf);
+        }
+        track_kitty_placement(self.image_id, KITTY_PLACEMENT_ID, area, buf);
         true
     }
 }
@@ -896,6 +1025,9 @@ impl Drop for KittyViewerImage {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         let mut state = kitty_terminal_state().lock().unwrap();
+        state
+            .placements
+            .remove(&(self.image_id, KITTY_PLACEMENT_ID));
         if state.active_upload == Some(self.image_id) {
             state.active_upload = None;
         }
@@ -1431,8 +1563,16 @@ impl ImageViewer {
         }
     }
 
+    pub(crate) fn progress_hidden_kitty_upload(&mut self, buf: &mut Buffer) {
+        if let Some(kitty) = self.kitty.as_mut() {
+            kitty.progress_hidden_upload(buf);
+        }
+    }
+
     pub(crate) fn render_pending(&self) -> bool {
-        self.renderable
+        self.kitty.as_ref().is_some_and(|kitty| {
+            kitty_terminal_state().lock().unwrap().active_upload == Some(kitty.image_id)
+        }) || self.renderable
             && (self.kitty.as_ref().is_some_and(KittyViewerImage::pending)
                 || self.requested.is_some())
     }
@@ -1992,6 +2132,18 @@ impl ImagePreviewStore {
                     continue;
                 }
                 let encoding = stored.protocol.as_mut().unwrap();
+                // Virtual Kitty placements follow Unicode placeholder cells and need
+                // no per-frame deletion. Do not interleave their initial upload with
+                // a viewer stream, including when that viewer is hidden by a panel.
+                if encoding.kitty.is_some()
+                    && kitty_terminal_state()
+                        .lock()
+                        .unwrap()
+                        .active_upload
+                        .is_some()
+                {
+                    continue;
+                }
                 encoding.image.render(area, position, buf);
                 encoding.placed = true;
                 hits.push(ImagePlacement {
@@ -2840,6 +2992,144 @@ mod tests {
         assert!(!image.pending());
 
         image.uploaded = false;
+    }
+
+    fn uploaded_test_viewer(image_id: u32) -> KittyViewerImage {
+        let (_, upload) = std::sync::mpsc::sync_channel(1);
+        KittyViewerImage {
+            image_id,
+            source_size: (100, 100),
+            is_tmux: false,
+            upload,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            upload_started: false,
+            uploaded: true,
+            failed: false,
+            release_upload_on_next_render: false,
+        }
+    }
+
+    fn test_viewer_request() -> ViewerRenderRequest {
+        ViewerRenderRequest {
+            canvas: Size::new(10, 10),
+            viewport: Size::new(5, 5),
+            pan_x: 0,
+            pan_y: 0,
+            quality: ViewerRenderQuality::Full,
+        }
+    }
+
+    #[test]
+    fn viewer_placement_frame_visibility_and_resize() {
+        let _guard = isolated_kitty_terminal_state();
+        let mut image = uploaded_test_viewer(42);
+        let area = Rect::new(0, 0, 5, 5);
+        let request = test_viewer_request();
+        for index in 0..2 {
+            begin_kitty_frame();
+            let mut buffer = Buffer::empty(area);
+            image.render(area, request, &mut buffer);
+            finish_kitty_frame(&mut buffer);
+            render_kitty_cleanup(&mut buffer);
+            assert_eq!(buffer[(0, 0)].symbol().contains("a=p"), index == 0);
+            assert!(!buffer[(0, 0)].symbol().contains("a=d"));
+        }
+        // A full-screen panel (or a wholly off-screen image) emits no placement.
+        begin_kitty_frame();
+        let mut panel = Buffer::empty(area);
+        Paragraph::new("panel").render(area, &mut panel);
+        finish_kitty_frame(&mut panel);
+        render_kitty_cleanup(&mut panel);
+        assert!(panel[(0, 0)].symbol().contains("a=d,d=i,i=42,p=1,q=2"));
+        assert!(!panel[(0, 0)].symbol().contains("d=I"));
+        begin_kitty_frame();
+        let mut restored = Buffer::empty(area);
+        image.render(area, request, &mut restored);
+        finish_kitty_frame(&mut restored);
+        assert!(restored[(0, 0)].symbol().contains("a=p"));
+        assert!(!restored[(0, 0)].symbol().contains("a=t"));
+        begin_kitty_frame();
+        let moved = Rect::new(1, 1, 4, 4);
+        let mut resized = Buffer::empty(area);
+        image.render(moved, request, &mut resized);
+        finish_kitty_frame(&mut resized);
+        assert!(resized[(1, 1)].symbol().contains("a=p"));
+        // A later overlay overwrites the anchor, so it also hides the placement.
+        Clear.render(area, &mut resized);
+        finish_kitty_frame(&mut resized);
+        render_kitty_cleanup(&mut resized);
+        assert!(resized[(0, 0)].symbol().contains("d=i"));
+    }
+
+    #[test]
+    fn hidden_upload_finishes_before_stale_placement_cleanup() {
+        let _guard = isolated_kitty_terminal_state();
+        let area = Rect::new(0, 0, 5, 5);
+        let mut previous = uploaded_test_viewer(41);
+        begin_kitty_frame();
+        previous.render(area, test_viewer_request(), &mut Buffer::empty(area));
+        let mut uploading = uploaded_test_viewer(42);
+        uploading.uploaded = false;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(32);
+        uploading.upload = receiver;
+        for _ in 0..17 {
+            sender
+                .send(KittyUploadEvent::Chunk("chunk".into()))
+                .unwrap();
+        }
+        sender.send(KittyUploadEvent::Complete).unwrap();
+        assert!(claim_kitty_upload(42));
+        for _ in 0..2 {
+            begin_kitty_frame();
+            let mut panel = Buffer::empty(area);
+            uploading.progress_hidden_upload(&mut panel);
+            finish_kitty_frame(&mut panel);
+            render_kitty_cleanup(&mut panel);
+            assert!(panel[(0, 0)].symbol().contains("chunk"));
+            assert!(!panel[(0, 0)].symbol().contains("a=d"));
+            assert!(!panel[(0, 0)].symbol().contains("a=p"));
+        }
+        assert!(uploading.uploaded);
+        begin_kitty_frame();
+        let mut panel = Buffer::empty(area);
+        uploading.progress_hidden_upload(&mut panel);
+        finish_kitty_frame(&mut panel);
+        render_kitty_cleanup(&mut panel);
+        assert!(panel[(0, 0)].symbol().contains("d=i,i=41,p=1"));
+        assert!(!panel[(0, 0)].symbol().contains("d=I"));
+        assert!(!uploading.cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn inline_virtual_placement_follows_cells_without_cleanup_or_reupload() {
+        let _guard = isolated_kitty_terminal_state();
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        let encoding =
+            InlineEncoding::new(&DynamicImage::new_rgb8(10, 20), Size::new(2, 2), &picker).unwrap();
+        let area = Rect::new(0, 0, 2, 2);
+        let mut first = Buffer::empty(area);
+        begin_kitty_frame();
+        encoding
+            .image
+            .render(area, SignedPosition::from((0, 0)), &mut first);
+        finish_kitty_frame(&mut first);
+        assert!(first[(0, 0)].symbol().contains("U=1"));
+        assert!(first[(0, 0)].symbol().contains('\u{10EEEE}'));
+        begin_kitty_frame();
+        let mut hidden = Buffer::empty(area);
+        finish_kitty_frame(&mut hidden);
+        render_kitty_cleanup(&mut hidden);
+        assert!(!hidden[(0, 0)].symbol().contains("a=d"));
+        begin_kitty_frame();
+        let mut restored = Buffer::empty(area);
+        encoding
+            .image
+            .render(area, SignedPosition::from((0, 0)), &mut restored);
+        finish_kitty_frame(&mut restored);
+        assert!(restored[(0, 0)].symbol().contains('\u{10EEEE}'));
+        assert!(!restored[(0, 0)].symbol().contains("a=T"));
+        assert!(kitty_terminal_state().lock().unwrap().placements.is_empty());
     }
 
     #[test]

@@ -102,6 +102,12 @@ impl AgentPanel {
         }
     }
 
+    pub(crate) fn progress_hidden_kitty_upload(&mut self, buf: &mut Buffer) {
+        if let Some(viewer) = self.image_viewer.as_mut() {
+            viewer.progress_hidden_kitty_upload(buf);
+        }
+    }
+
     pub(crate) fn interaction_animation_active(&self) -> bool {
         self.conversation.interaction_animation_active()
             || self
