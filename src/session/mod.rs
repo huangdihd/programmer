@@ -380,6 +380,7 @@ impl std::fmt::Display for SessionLoadError {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct SessionManager {
     sessions_dir: PathBuf,
 }

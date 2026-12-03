@@ -1566,6 +1566,7 @@ mod tests {
         app.agent_loop.session.mgr = Some(manager);
         assert!(app.agent_loop.session.dirty);
         super::session::flush_if_dirty(&mut app);
+        super::session::collect_save(&mut app, true);
         assert!(!app.agent_loop.session.dirty);
         let saved = app
             .agent_loop

@@ -80,11 +80,25 @@ fn plan_system_prompt(app: &App<'_>) -> Option<&'static str> {
 // Message sending
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static MEASURE_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn report_send_stage(label: &str, started: std::time::Instant) {
+    if MEASURE_SEND.get() {
+        eprintln!("send_message/{label}: {:?}", started.elapsed());
+    }
+}
+
 /// Collect input, push to history, and start a user request.
 pub(crate) async fn send_message(app: &mut App<'_>) {
     if !app.require_running_session() {
         return;
     }
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     let typed = app.ui.input_panel.expanded_content();
     if typed.is_empty() {
         return;
@@ -114,7 +128,13 @@ pub(crate) async fn send_message(app: &mut App<'_>) {
         .unwrap()
         .baseline
         .clone();
+    #[cfg(test)]
+    report_send_stage("input and diagnostics snapshot", started);
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     let expanded = crate::commands::expand_references(&typed, diagnostics.as_deref()).await;
+    #[cfg(test)]
+    report_send_stage("reference expansion", started);
     for notice in expanded.notices {
         app.agent_loop
             .session
@@ -528,6 +548,8 @@ async fn start_ready_request(
         .iter()
         .find(|(_, role, _)| matches!(role, InputRole::User))
         .map(|(text, _, _)| text.clone());
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     app.agent_loop.current_checkpoint_id = None;
     if let (Some(prompt), Some(store)) = (
         user_prompt,
@@ -558,6 +580,10 @@ async fn start_ready_request(
             }
         }
     }
+    #[cfg(test)]
+    report_send_stage("checkpoint", started);
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     for (text, role, images) in inputs {
         let content = ordered_message_content(text, images);
         app.agent_loop
@@ -581,8 +607,18 @@ async fn start_ready_request(
         .lock()
         .unwrap()
         .reset_accumulated_usage();
+    #[cfg(test)]
+    report_send_stage("append and title", started);
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     diagnostics::maybe_seed_diagnostics_baseline(app);
+    #[cfg(test)]
+    report_send_stage("diagnostics baseline", started);
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     session::save_session(app);
+    #[cfg(test)]
+    report_send_stage("save submission", started);
     // Fresh turn: start from an un-cancelled root token so a prior turn's Esc
     // doesn't carry over to this one. Bump the operation id synchronously
     // before spawning so the UI can tag all turn events and filter stale ones.
@@ -594,7 +630,12 @@ async fn start_ready_request(
             history_text,
         });
 
-    let Some(runner) = app.build_runner() else {
+    #[cfg(test)]
+    let started = std::time::Instant::now();
+    let runner = app.build_runner();
+    #[cfg(test)]
+    report_send_stage("runner assembly", started);
+    let Some(runner) = runner else {
         app.agent_loop.cancel.clear();
         app.agent_loop
             .session
@@ -3008,6 +3049,7 @@ pub(crate) mod tests {
             .images_directory(&app.agent_loop.session.uuid);
         assert!(!directory.exists());
         send_message(&mut app).await;
+        crate::app::session::collect_save(&mut app, true);
         assert_eq!(std::fs::read(directory.join("1.png")).unwrap(), bytes);
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
         let snapshot = app
