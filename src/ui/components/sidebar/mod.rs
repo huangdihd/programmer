@@ -74,6 +74,9 @@ pub enum ClickTarget {
     Task(u64),
     /// A sub-agent header; click opens its live conversation.
     Agent(u64),
+    /// An MCP server in Attention (index among listed servers); click opens
+    /// the MCP panel. Distinct per server so a wrapped entry hovers as one.
+    McpServer(usize),
 }
 
 /// The sidebar panel itself.
@@ -98,6 +101,9 @@ pub struct Sidebar {
     /// View-relative pointer row for hover/pressed feedback.
     pointer_hover_row: Option<u16>,
     pointer_pressed_row: Option<u16>,
+    /// Which button of a navigation row is under the pointer / held.
+    pointer_hover_segment: u8,
+    pointer_pressed_segment: u8,
     pointer_hover_background: ratatui::style::Color,
     /// Ids of background tasks whose output is expanded.
     expanded_tasks: std::collections::HashSet<u64>,
@@ -137,6 +143,8 @@ impl Sidebar {
             click_map: Vec::new(),
             pointer_hover_row: None,
             pointer_pressed_row: None,
+            pointer_hover_segment: 0,
+            pointer_pressed_segment: 0,
             pointer_hover_background: crate::ui::markdown_theme::palette::SURFACE_HOVER,
             expanded_tasks: std::collections::HashSet::new(),
         }
@@ -181,12 +189,14 @@ impl Sidebar {
 
     pub(crate) fn set_pointer_rows(
         &mut self,
-        hover: Option<u16>,
-        pressed: Option<u16>,
+        hover: Option<(u16, u8)>,
+        pressed: Option<(u16, u8)>,
         hover_background: ratatui::style::Color,
     ) {
-        self.pointer_hover_row = hover;
-        self.pointer_pressed_row = pressed;
+        self.pointer_hover_row = hover.map(|(row, _)| row);
+        self.pointer_hover_segment = hover.map_or(0, |(_, segment)| segment);
+        self.pointer_pressed_row = pressed.map(|(row, _)| row);
+        self.pointer_pressed_segment = pressed.map_or(0, |(_, segment)| segment);
         self.pointer_hover_background = hover_background;
     }
 

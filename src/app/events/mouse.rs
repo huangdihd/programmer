@@ -43,11 +43,17 @@ fn sidebar_pointer_target(app: &App<'_>, mouse: MouseEvent) -> Option<PointerTar
         return Some(PointerTarget::SidebarResize);
     }
     let row = mouse.row - area.y;
+    let segment = match sidebar.target_at(mouse.column, mouse.row) {
+        Some(ClickTarget::Page(crate::ui::components::sidebar::SidebarPage::Details))
+        | Some(ClickTarget::Skills) => 1,
+        Some(ClickTarget::Mcp) => 2,
+        _ => 0,
+    };
     sidebar
         .click_map
         .get(usize::from(row))
         .is_some_and(|target| !matches!(target, ClickTarget::None))
-        .then_some(PointerTarget::Sidebar { row })
+        .then_some(PointerTarget::Sidebar { row, segment })
 }
 
 fn footer_pointer_target(app: &App<'_>, mouse: MouseEvent) -> Option<PointerTarget> {
@@ -871,7 +877,7 @@ fn handle_sidebar_click(app: &mut App<'_>, target: &ClickTarget) {
         ClickTarget::Skills => {
             app.ui.skills_panel = Some(crate::ui::components::skills_panel::SkillsPanel::new())
         }
-        ClickTarget::Mcp => {
+        ClickTarget::Mcp | ClickTarget::McpServer(_) => {
             app.ui.mcp_panel = Some(crate::ui::components::mcp_panel::McpPanel::new())
         }
         ClickTarget::Tabs | ClickTarget::ManagementLinks => {}

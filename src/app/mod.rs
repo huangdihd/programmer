@@ -361,14 +361,29 @@ impl TaskNotificationState {
 /// Interactive surface currently under or held by the pointer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PointerTarget {
-    Sidebar { row: u16 },
+    /// `segment` tells apart the side-by-side buttons of a navigation row
+    /// (Status/Details, providers/skills/MCP); it is 0 on every other row.
+    Sidebar {
+        row: u16,
+        segment: u8,
+    },
     SidebarResize,
     Footer(crate::ui::components::footer::footer::FooterTarget),
-    Completion { index: usize },
-    Todo { index: usize },
-    Question { index: usize },
-    Approval { index: usize },
-    Plan { index: usize },
+    Completion {
+        index: usize,
+    },
+    Todo {
+        index: usize,
+    },
+    Question {
+        index: usize,
+    },
+    Approval {
+        index: usize,
+    },
+    Plan {
+        index: usize,
+    },
 }
 
 /// Presentation state grouped without changing component or conversation ownership.

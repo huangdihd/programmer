@@ -830,11 +830,11 @@ impl App<'_> {
                 .snapshot_for_sidebar(&expanded_task_ids);
             let sidebar_agents = self.agent_loop.session.agents.snapshot_all();
             let hover_row = match self.ui.pointer_hover {
-                Some(PointerTarget::Sidebar { row }) => Some(row),
+                Some(PointerTarget::Sidebar { row, segment }) => Some((row, segment)),
                 _ => None,
             };
             let pressed_row = match self.ui.pointer_pressed {
-                Some(PointerTarget::Sidebar { row }) => Some(row),
+                Some(PointerTarget::Sidebar { row, segment }) => Some((row, segment)),
                 _ => None,
             };
             let hover_background = self.ui.pointer_hover_background();

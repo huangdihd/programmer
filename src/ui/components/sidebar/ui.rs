@@ -119,6 +119,27 @@ impl Sidebar {
             self.click_map.push(target.clone());
         }
 
+        // A wrapped entry spans several rows with the same target; hover and
+        // press paint all of them, not only the row under the pointer.
+        let item_rows = |row: Option<u16>| {
+            let row = usize::from(row?);
+            let target = self.click_map.get(row)?;
+            if matches!(target, ClickTarget::None) {
+                return None;
+            }
+            let mut first = row;
+            while first > 1 && self.click_map.get(first - 1) == Some(target) {
+                first -= 1;
+            }
+            let mut last = row;
+            while self.click_map.get(last + 1) == Some(target) {
+                last += 1;
+            }
+            Some(first as u16..=last as u16)
+        };
+        let hovered_item = item_rows(self.pointer_hover_row);
+        let pressed_item = item_rows(self.pointer_pressed_row);
+
         // Render visible slice.
         for (i, line) in all_lines
             .iter()
@@ -147,8 +168,14 @@ impl Sidebar {
                     .click_map
                     .get(i + 1)
                     .is_some_and(|target| !matches!(target, ClickTarget::None));
-                if interactive && self.pointer_hover_row == Some(row) {
-                    let pressed = self.pointer_pressed_row == Some(row);
+                if interactive
+                    && hovered_item
+                        .as_ref()
+                        .is_some_and(|rows| rows.contains(&row))
+                {
+                    let pressed = pressed_item
+                        .as_ref()
+                        .is_some_and(|rows| rows.contains(&row));
                     let style = if pressed {
                         Style::default()
                             .fg(role::SELECTION_TEXT)
@@ -237,9 +264,13 @@ impl Sidebar {
             if selected {
                 style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             }
-            // Hover paints the whole row, like every other sidebar row.
-            let row_style = if self.pointer_hover_row == Some(row) {
-                Style::default().bg(if self.pointer_pressed_row == Some(row) {
+            // Each label is its own button: hover paints only its segment.
+            let hovered = self.pointer_hover_row == Some(row)
+                && usize::from(self.pointer_hover_segment) == index;
+            let pressed = self.pointer_pressed_row == Some(row)
+                && usize::from(self.pointer_pressed_segment) == index;
+            let row_style = if hovered {
+                Style::default().bg(if pressed {
                     role::INTERACTION_PRESSED_BG
                 } else {
                     self.pointer_hover_background
@@ -679,7 +710,7 @@ impl Sidebar {
             )));
             targets.push(ClickTarget::Providers);
         }
-        for server in servers {
+        for (index, server) in servers.into_iter().enumerate() {
             let (message, color) = match &server.state {
                 McpConnectionState::Connecting => (
                     format!("  \u{25cc} {} connecting…", server.name),
@@ -693,7 +724,7 @@ impl Sidebar {
             };
             for chunk in wrap_to_width(&message, usize::from(width).max(1)) {
                 lines.push(Line::from(Span::styled(chunk, Style::default().fg(color))));
-                targets.push(ClickTarget::Mcp);
+                targets.push(ClickTarget::McpServer(index));
             }
         }
     }
@@ -1252,8 +1283,56 @@ mod tests {
             sidebar
                 .click_map
                 .iter()
-                .any(|target| matches!(target, ClickTarget::Mcp))
+                .any(|target| matches!(target, ClickTarget::McpServer(_)))
         );
+    }
+
+    #[test]
+    fn tab_hover_paints_only_the_hovered_tab() {
+        let mut sidebar = Sidebar::new();
+        sidebar.set_pointer_rows(Some((0, 1)), None, palette::SURFACE_HOVER);
+        let buffer = render_status(&mut sidebar, Rect::new(0, 0, 40, 8), &[], &[]);
+        let hover = sidebar.pointer_hover_background;
+        // Status occupies the left half of the inner row, Details the right.
+        assert_ne!(buffer[(5, 0)].bg, hover);
+        assert_eq!(buffer[(30, 0)].bg, hover);
+    }
+
+    #[test]
+    fn wrapped_attention_entry_hovers_as_one_item() {
+        let mut sidebar = Sidebar::new();
+        let failed = |name: &str| McpServerStatus {
+            name: name.into(),
+            state: McpConnectionState::Failed {
+                error: "initialize failed: MCP call to 'initialize' timed out after 30s".into(),
+            },
+        };
+        let servers = [failed("first"), failed("second")];
+        render_status(&mut sidebar, Rect::new(0, 0, 32, 30), &[], &servers);
+        let rows = |index| {
+            sidebar
+                .click_map
+                .iter()
+                .enumerate()
+                .filter(|(_, target)| **target == ClickTarget::McpServer(index))
+                .map(|(row, _)| row as u16)
+                .collect::<Vec<_>>()
+        };
+        let (first, second) = (rows(0), rows(1));
+        assert!(first.len() > 1, "entry should wrap: {first:?}");
+        sidebar.set_pointer_rows(Some((first[0], 0)), None, palette::SURFACE_HOVER);
+        let buffer = render_status(&mut sidebar, Rect::new(0, 0, 32, 30), &[], &servers);
+        let hover = sidebar.pointer_hover_background;
+        for row in &first {
+            assert_eq!(
+                buffer[(5, *row)].bg,
+                hover,
+                "row {row} of the hovered entry"
+            );
+        }
+        for row in &second {
+            assert_ne!(buffer[(5, *row)].bg, hover, "row {row} of the next entry");
+        }
     }
 
     #[test]
