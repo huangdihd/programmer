@@ -19,6 +19,7 @@
 //! owns page/turn selection and the visible click map; wheel scrolling applies
 //! to the body between the navigation rows.
 
+mod turn_loader;
 pub(crate) mod turns;
 pub mod ui;
 
@@ -83,10 +84,7 @@ pub struct Sidebar {
     pub(crate) session_title: String,
     pub(crate) model: String,
     pub(crate) turns: Vec<turns::TurnSummary>,
-    /// Identity of the transcript `turns` was derived from: conversation
-    /// address, mutation version and item count. Re-deriving every frame
-    /// would rescan the whole history at the render rate.
-    pub(crate) turns_key: Option<(usize, u64, usize)>,
+    pub(crate) turn_loader: turn_loader::TurnLoader,
     area: Option<Rect>,
     /// Ordered list of sections (top → bottom).
     sections: Vec<SectionState>,
@@ -131,7 +129,7 @@ impl Sidebar {
             session_title: String::new(),
             model: String::new(),
             turns: Vec::new(),
-            turns_key: None,
+            turn_loader: turn_loader::TurnLoader::default(),
             area: None,
             sections,
             scroll_offset: 0,

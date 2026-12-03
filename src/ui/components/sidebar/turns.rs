@@ -82,6 +82,7 @@ pub(crate) fn turn_index_for_entry(entries: &[MessageItem], index: usize) -> Opt
         .checked_sub(1)
 }
 
+#[cfg(test)]
 pub(crate) fn summarize_turns(entries: &[MessageItem]) -> Vec<TurnSummary> {
     let mut turns: Vec<TurnSummary> = Vec::new();
     // Match by call id rather than adjacency: parallel results can arrive out of order.
@@ -219,6 +220,166 @@ pub(crate) fn summarize_turns(entries: &[MessageItem]) -> Vec<TurnSummary> {
     turns
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct TurnAccumulator {
+    pub(crate) turns: Vec<TurnSummary>,
+    length: usize,
+    calls: HashMap<String, (String, String)>,
+    results: HashMap<String, (Option<String>, bool)>,
+    approvals: HashMap<String, Vec<(usize, usize)>>,
+    writes: HashMap<String, Vec<(usize, usize)>>,
+}
+
+impl TurnAccumulator {
+    pub(crate) fn append(&mut self, entries: &[MessageItem]) {
+        for entry in entries {
+            let entry_index = self.length;
+            self.length += 1;
+            if let Some(prompt) = user_prompt(entry) {
+                if let Some(previous) = self.turns.last_mut() {
+                    previous.end_index = entry_index;
+                }
+                self.turns.push(TurnSummary {
+                    start_index: entry_index,
+                    end_index: self.length,
+                    prompt,
+                    memories: Vec::new(),
+                    approvals: Vec::new(),
+                    system_events: Vec::new(),
+                    memory_writes: Vec::new(),
+                    usage: None,
+                });
+                continue;
+            }
+            // Last record wins, including records arriving after their consumer
+            // or before the first user turn, just like the full projection.
+            match entry {
+                MessageItem::Output(OutputItem::FunctionCall(call)) => {
+                    self.calls.insert(
+                        call.call_id.clone(),
+                        (call.name.clone(), call.arguments.clone()),
+                    );
+                    if let Some(locations) = self.approvals.get(&call.call_id) {
+                        for &(turn, approval) in locations {
+                            let approval = &mut self.turns[turn].approvals[approval];
+                            approval.tool_name.clone_from(&call.name);
+                            approval.parameters.clone_from(&call.arguments);
+                        }
+                    }
+                }
+                MessageItem::ToolOutput { output, failed, .. } => {
+                    let text = output_text(&output.output).map(str::to_owned);
+                    self.results
+                        .insert(output.call_id.clone(), (text.clone(), *failed));
+                    if let Some(locations) = self.writes.get(&output.call_id) {
+                        for &(turn, write) in locations {
+                            let write = &mut self.turns[turn].memory_writes[write];
+                            write.result.clone_from(&text);
+                            write.failed = Some(*failed);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let turn_index = self.turns.len().saturating_sub(1);
+            let Some(turn) = self.turns.last_mut() else {
+                continue;
+            };
+            turn.end_index = self.length;
+            match entry {
+                MessageItem::Input(input) => {
+                    if let Some(recall) = RecallMessage::from_input(input) {
+                        turn.memories.push(RecallSummary {
+                            entry_index,
+                            body: recall.body().to_owned(),
+                            count: recall.count(),
+                        });
+                    }
+                }
+                MessageItem::Output(OutputItem::FunctionCall(call)) if call.name == "memory" => {
+                    let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                    else {
+                        continue;
+                    };
+                    let Some(action @ ("remember" | "update" | "forget")) =
+                        arguments.get("action").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    self.writes
+                        .entry(call.call_id.clone())
+                        .or_default()
+                        .push((turn_index, turn.memory_writes.len()));
+                    let result = self.results.get(&call.call_id);
+                    turn.memory_writes.push(MemoryWriteSummary {
+                        entry_index,
+                        action: action.to_owned(),
+                        content: arguments
+                            .get("content")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        scope: arguments
+                            .get("scope")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        result: result.and_then(|(text, _)| text.clone()),
+                        failed: result.map(|(_, failed)| *failed),
+                    });
+                }
+                MessageItem::ToolOutput {
+                    output,
+                    failed,
+                    approval_label,
+                } => {
+                    if let Some(label) = approval_label {
+                        self.approvals
+                            .entry(output.call_id.clone())
+                            .or_default()
+                            .push((turn_index, turn.approvals.len()));
+                        let call = self.calls.get(&output.call_id);
+                        turn.approvals.push(ApprovalSummary {
+                            entry_index,
+                            tool_name: call
+                                .map_or_else(|| output.call_id.clone(), |(name, _)| name.clone()),
+                            parameters: call
+                                .map_or_else(String::new, |(_, arguments)| arguments.clone()),
+                            label: label.clone(),
+                            reason: approval_reason(label, &output.output),
+                            failed: *failed,
+                        });
+                    }
+                    if let Some(text) = output_text(&output.output) {
+                        for feedback in text.split("\n\n--- Post-edit check ---\n").skip(1) {
+                            push_event(turn, entry_index, "Post-edit check", feedback);
+                        }
+                    }
+                }
+                MessageItem::Usage(input, output, cached, recall) => {
+                    let usage = turn.usage.get_or_insert_with(TurnUsage::default);
+                    usage.input += u64::from(*input);
+                    usage.output += u64::from(*output);
+                    usage.cached += u64::from(*cached);
+                    usage.total = usage.input + usage.output;
+                    if let Some(count) = recall {
+                        usage.recall = Some(usage.recall.unwrap_or(0).saturating_add(*count));
+                    }
+                }
+                MessageItem::Compacted { summary } => {
+                    push_event(turn, entry_index, "Compacted", summary)
+                }
+                MessageItem::Meta { label, text } => push_event(turn, entry_index, label, text),
+                MessageItem::Error(text) => push_event(turn, entry_index, "Error", text),
+                MessageItem::OpenAIError(error) => {
+                    push_event(turn, entry_index, "API error", &error.to_string())
+                }
+                MessageItem::Warning(text) => push_event(turn, entry_index, "Warning", text),
+                MessageItem::Info(text) => push_event(turn, entry_index, "Info", text),
+                _ => {}
+            }
+        }
+    }
+}
+
 fn push_event(turn: &mut TurnSummary, entry_index: usize, label: &str, text: &str) {
     turn.system_events.push(SystemEventSummary {
         entry_index,
@@ -317,6 +478,93 @@ mod tests {
             failed,
             approval_label: label.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn incremental_projection_matches_every_full_prefix() {
+        let entries = vec![
+            result("pre", "early", false, None),
+            input("user", "first"),
+            call(
+                "memory",
+                "memory",
+                r#"{"action":"remember","content":"fact"}"#,
+            ),
+            result(
+                "late",
+                "approved\n\n--- Post-edit check ---\nfeedback",
+                false,
+                Some("approved by user"),
+            ),
+            MessageItem::Usage(10, 20, 3, Some(2)),
+            input("user", "second"),
+            result("memory", "old", false, None),
+            call("late", "command", "old arguments"),
+            result("memory", "new", true, None),
+            call("late", "write_file", "new arguments"),
+            MessageItem::Warning("warning".into()),
+            MessageItem::Compacted {
+                summary: "summary".into(),
+            },
+        ];
+        let mut incremental = TurnAccumulator::default();
+        for end in 1..=entries.len() {
+            incremental.append(&entries[end - 1..end]);
+            assert_eq!(
+                incremental.turns,
+                summarize_turns(&entries[..end]),
+                "prefix {end}"
+            );
+            assert_eq!(incremental.length, end);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_incremental_turns() {
+        let mut entries = Vec::new();
+        for index in 0..2000 {
+            entries.push(input("user", &format!("turn {index}")));
+            entries.push(result(
+                &index.to_string(),
+                &"x".repeat(10 * 1024),
+                false,
+                None,
+            ));
+        }
+        let mut accumulator = TurnAccumulator::default();
+        accumulator.append(&entries);
+        entries.push(MessageItem::Info("new".into()));
+        let start = std::time::Instant::now();
+        let full = summarize_turns(&entries);
+        eprintln!("20MB turns old full append: {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        accumulator.append(&entries[entries.len() - 1..]);
+        eprintln!("20MB turns incremental append: {:?}", start.elapsed());
+        assert_eq!(full, accumulator.turns);
+    }
+
+    #[test]
+    fn cross_turn_late_and_duplicate_pairs_use_the_last_record() {
+        let entries = vec![
+            input("user", "first"),
+            call(
+                "memory",
+                "memory",
+                r#"{"action":"remember","content":"fact"}"#,
+            ),
+            result("late", "approved", false, Some("approved by user")),
+            input("user", "second"),
+            result("memory", "old", false, None),
+            call("late", "command", "old arguments"),
+            result("memory", "new", true, None),
+            call("late", "write_file", "new arguments"),
+        ];
+        let turns = summarize_turns(&entries);
+        assert_eq!(turns[0].memory_writes[0].result.as_deref(), Some("new"));
+        assert_eq!(turns[0].memory_writes[0].failed, Some(true));
+        assert_eq!(turns[0].approvals[0].tool_name, "write_file");
+        assert_eq!(turns[0].approvals[0].parameters, "new arguments");
     }
 
     #[test]

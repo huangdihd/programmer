@@ -124,7 +124,7 @@ impl Compactor {
             }
         }
         let snapshot = {
-            let conv = conversation.lock().unwrap();
+            let conv = Conversation::request_snapshot(conversation);
             // Mandatory compaction includes completed work in the active turn,
             // exactly like the TUI's suspended mandatory boundary.
             conv.compaction_cutoff(if mandatory { 0 } else { self.keep_recent_turns })

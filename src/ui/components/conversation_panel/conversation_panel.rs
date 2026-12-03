@@ -569,11 +569,11 @@ pub struct ConversationPanel {
     jump_button: Option<Rect>,
     /// Per-item vertical extent in scroll-buffer coordinates: `(index, top, bottom)`.
     /// Recorded each render and consulted on click.
-    item_layout: Vec<(usize, u16, u16)>,
+    pub(crate) item_layout: Vec<(usize, u16, u16)>,
     /// Group header/member hit regions from the last render. Kept separate
     /// from `item_layout`, which remains one entry per cached paragraph for
     /// selection extraction.
-    tool_group_layout: Vec<ToolGroupLayout>,
+    pub(crate) tool_group_layout: Vec<ToolGroupLayout>,
     /// Live (streaming) group hit regions from the last render, checked before
     /// `live_item_layout` so a click on a member row toggles that member
     /// instead of the group paragraph's slot.
@@ -1745,12 +1745,8 @@ impl ConversationPanel {
         soul: Option<&str>,
         vision_enabled: bool,
     ) -> InputParam {
-        self.conversation.lock().unwrap().input_param_for_prefix(
-            cutoff,
-            current_model,
-            soul,
-            vision_enabled,
-        )
+        crate::conversation::Conversation::prefix_snapshot(&self.conversation, cutoff)
+            .input_param_for_prefix(cutoff, current_model, soul, vision_enabled)
     }
 
     /// A summary was installed in history, shifting subsequent display indices.

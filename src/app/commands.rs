@@ -1157,19 +1157,9 @@ pub(crate) fn start_compact(app: &mut App<'_>) {
 
     // The full current context plus the summarization instruction. No tools:
     // the model must answer with the summary text, not act.
-    let input_items = compact_input_items(
-        app.agent_loop
-            .session
-            .conversation
-            .lock()
-            .unwrap()
-            .input_param_for_prefix(
-                cutoff,
-                &target_model,
-                app.config.soul.as_deref(),
-                app.agent_loop.session.vision_enabled,
-            ),
-    );
+    let conversation = app.agent_loop.session.conversation.clone();
+    let soul = app.config.soul.clone();
+    let vision_enabled = app.agent_loop.session.vision_enabled;
 
     app.agent_loop.phase = ActivePhase::Compacting;
     let operation_id = app.agent_loop.cancel.begin(None);
@@ -1179,6 +1169,14 @@ pub(crate) fn start_compact(app: &mut App<'_>) {
     app.agent_loop
         .background_handles
         .push(tokio::spawn(async move {
+            let snapshot =
+                crate::conversation::Conversation::prefix_snapshot(&conversation, cutoff);
+            let input_items = compact_input_items(snapshot.input_param_for_prefix(
+                cutoff,
+                &target_model,
+                soul.as_deref(),
+                vision_enabled,
+            ));
             let request = build_compact_request(input_items, model_name, thinking_level);
             let result = stream_compact_response(&client, request, cancel_token.clone()).await;
             // Always send CompactFinished — even when cancelled — so
@@ -1232,25 +1230,25 @@ pub(crate) fn maybe_start_auto_compact(app: &mut App<'_>, input_tokens: u32) -> 
     if app.agent_loop.auto_compact.active_id.is_some() {
         return true;
     }
-    let snapshot = app
+    let item_count = app
         .agent_loop
         .session
         .conversation
         .lock()
         .unwrap()
         .items
-        .clone();
+        .len();
     // The paused runner has recorded every tool output. Only at that safe
     // point may the active turn join the stable prefix without splitting calls
     // from their outputs; background compaction still stops before the turn.
     let stable_end = if app.agent_loop.auto_compact.mandatory_resume.is_some() {
-        snapshot.len()
+        item_count
     } else {
         app.agent_loop
             .cancel
             .turn_conversation_cutoff
-            .unwrap_or(snapshot.len())
-            .min(snapshot.len())
+            .unwrap_or(item_count)
+            .min(item_count)
     };
     let keep_recent_turns = if app.agent_loop.auto_compact.mandatory_waiting {
         0
@@ -1285,19 +1283,9 @@ pub(crate) fn maybe_start_auto_compact(app: &mut App<'_>, input_tokens: u32) -> 
         return false;
     };
     let client = client.clone();
-    let input_items = compact_input_items(
-        app.agent_loop
-            .session
-            .conversation
-            .lock()
-            .unwrap()
-            .input_param_for_prefix(
-                cutoff,
-                &target_model,
-                app.config.soul.as_deref(),
-                app.agent_loop.session.vision_enabled,
-            ),
-    );
+    let conversation = app.agent_loop.session.conversation.clone();
+    let soul = app.config.soul.clone();
+    let vision_enabled = app.agent_loop.session.vision_enabled;
     app.agent_loop.auto_compact.next_id = app.agent_loop.auto_compact.next_id.wrapping_add(1);
     let job_id = app.agent_loop.auto_compact.next_id;
     let history_epoch = app.agent_loop.auto_compact.history_epoch;
@@ -1310,6 +1298,14 @@ pub(crate) fn maybe_start_auto_compact(app: &mut App<'_>, input_tokens: u32) -> 
     app.agent_loop
         .background_handles
         .push(tokio::spawn(async move {
+            let snapshot =
+                crate::conversation::Conversation::prefix_snapshot(&conversation, cutoff);
+            let input_items = compact_input_items(snapshot.input_param_for_prefix(
+                cutoff,
+                &target_model,
+                soul.as_deref(),
+                vision_enabled,
+            ));
             let request = build_compact_request(input_items, model_name, thinking_level);
             // Keep the same job active during recovery: queued input must not be
             // left idle between a transient provider failure and its retry.

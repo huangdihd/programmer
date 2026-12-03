@@ -1133,19 +1133,69 @@ impl TurnRunner {
 /// that call's result and is sent back with it), otherwise added as its own
 /// system note.
 fn inject_post_edit_feedback(conversation: &Mutex<Conversation>, text: &str) {
-    let mut conv = conversation.lock().unwrap();
-    let call_id = last_edit_output_call_id(&conv);
-    if let Some(call_id) = call_id {
-        let block = format!("\n\n--- Post-edit check ---\n{text}");
-        if conv.append_to_tool_output(&call_id, &block) {
-            return;
+    loop {
+        let (version, length, output_index) = edit_feedback_target(conversation);
+        let mut conversation = conversation.lock().unwrap();
+        if conversation.mutation_version != version || conversation.items.len() != length {
+            continue;
         }
+        if let Some(index) = output_index {
+            let block = format!("\n\n--- Post-edit check ---\n{text}");
+            if conversation.append_to_tool_output_at(index, &block) {
+                return;
+            }
+        }
+        conversation.add_meta("\u{25B8} System", text);
+        return;
     }
-    conv.add_meta("\u{25B8} System", text);
+}
+
+fn edit_feedback_target(shared: &Mutex<Conversation>) -> (u64, usize, Option<usize>) {
+    loop {
+        let (version, length) = {
+            let conversation = shared.lock().unwrap();
+            (conversation.mutation_version, conversation.items.len())
+        };
+        let mut names = std::collections::HashMap::new();
+        let mut outputs = Vec::new();
+        let mut first_outputs = std::collections::HashMap::new();
+        let mut valid = true;
+        for index in 0..length {
+            let conversation = shared.lock().unwrap();
+            if conversation.mutation_version != version {
+                valid = false;
+                break;
+            }
+            // Copy only association metadata, never tool payloads or prompts.
+            match &conversation.items[index] {
+                MessageItem::Output(OutputItem::FunctionCall(call)) => {
+                    names.insert(call.call_id.clone(), is_file_edit_tool(&call.name));
+                }
+                MessageItem::ToolOutput { output, failed, .. } => {
+                    first_outputs.entry(output.call_id.clone()).or_insert(index);
+                    if !failed {
+                        outputs.push(output.call_id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !valid || shared.lock().unwrap().mutation_version != version {
+            continue;
+        }
+        let target = outputs
+            .iter()
+            .rev()
+            .find(|id| names.get(*id) == Some(&true))
+            .and_then(|id| first_outputs.get(id))
+            .copied();
+        return (version, length, target);
+    }
 }
 
 /// The call id of the most recent successful file-editing tool output, so
 /// post-edit feedback can be appended inside that call's result.
+#[cfg(test)]
 fn last_edit_output_call_id(conversation: &Conversation) -> Option<String> {
     let names: std::collections::HashMap<&str, &str> = conversation
         .items()
@@ -3222,6 +3272,26 @@ mod tests {
             "carries surface reason: {denial}"
         );
         assert!(!tmp.exists(), "the denied write never ran");
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_edit_feedback_locks() {
+        let mut conversation = Conversation::new();
+        for _ in 0..2000 {
+            conversation.add_meta("history", "x".repeat(10 * 1024));
+        }
+        let shared = Mutex::new(conversation);
+        let start = std::time::Instant::now();
+        let expected = last_edit_output_call_id(&shared.lock().unwrap());
+        eprintln!("20MB feedback old locked discovery {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        let (_, _, target) = edit_feedback_target(&shared);
+        assert_eq!(target, expected.map(|_| unreachable!()));
+        eprintln!(
+            "20MB feedback metadata snapshot + unlocked discovery {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

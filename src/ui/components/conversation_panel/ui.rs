@@ -50,7 +50,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
 use ratatui_widgets::paragraph::Paragraph;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Index-only history snapshot: payloads remain owned by Conversation. Appends
@@ -115,6 +115,38 @@ pub(crate) struct HistoryEstimates {
     expanded_groups: HashSet<String>,
     bridged: HashSet<usize>,
     heights: Vec<u16>,
+    estimated_prefix: Vec<u32>,
+    measured_prefix: Vec<u32>,
+    lazy_indices: BTreeSet<usize>,
+    layout_welcome_height: Option<u16>,
+    #[cfg(test)]
+    visited_entries: usize,
+}
+
+fn height_prefix(heights: impl IntoIterator<Item = u16>) -> Vec<u32> {
+    let mut prefix = vec![0u32];
+    for height in heights {
+        prefix.push(
+            prefix
+                .last()
+                .copied()
+                .unwrap()
+                .saturating_add(u32::from(height)),
+        );
+    }
+    prefix
+}
+
+fn history_window(prefix: &[u32], top: u32, bottom: u32) -> std::ops::Range<usize> {
+    let length = prefix.len().saturating_sub(1);
+    let start = prefix
+        .partition_point(|height| *height <= top)
+        .saturating_sub(1)
+        .min(length);
+    let end = prefix
+        .partition_point(|height| *height < bottom)
+        .min(length);
+    start..end.max(start)
 }
 
 struct HistoryOutputs<'a> {
@@ -1011,7 +1043,9 @@ impl Widget for &mut ConversationPanel {
                 expand_all: self.expand_all,
                 expanded_groups: self.expanded_tool_groups.clone(),
                 bridged: bridged_committed_items.clone(),
+                estimated_prefix: height_prefix(est_heights.iter().copied()),
                 heights: est_heights,
+                ..HistoryEstimates::default()
             };
         }
         let est_heights = &cache.estimates.heights;
@@ -1020,15 +1054,16 @@ impl Widget for &mut ConversationPanel {
         // lines above the bottom. Build items within ~4 screenfuls; the
         // rest stay as cheap estimates until the user scrolls near them.
         let viewport_lines = area.height.max(20) as u32 * 4;
-        let mut accum: u32 = 0;
-        let mut build_from = conv.items.len();
-        for i in (0..conv.items.len()).rev() {
-            accum += est_heights[i] as u32;
-            build_from = i;
-            if accum >= viewport_lines {
-                break;
-            }
-        }
+        let estimated_prefix = &cache.estimates.estimated_prefix;
+        let estimated_total = estimated_prefix.last().copied().unwrap_or_default();
+        let build_from = if estimated_total < viewport_lines {
+            0
+        } else {
+            estimated_prefix
+                .partition_point(|height| *height <= estimated_total - viewport_lines)
+                .saturating_sub(1)
+                .min(conv.items.len())
+        };
 
         // When the user has scrolled away from the bottom, also build the
         // items overlapping the scroll window (plus a margin in both
@@ -1036,42 +1071,57 @@ impl Widget for &mut ConversationPanel {
         // Positions come from the cached heights (real for built entries,
         // estimates for lazy ones) — good enough to pick candidates, and
         // self-correcting as entries get built on subsequent frames.
-        let mut in_window = vec![false; conv.items.len()];
-        if !stick_to_bottom {
-            let offset_y = self.scroll_view_state.offset().y as u32;
-            let win_top = offset_y.saturating_sub(viewport_lines);
-            let win_bottom = offset_y + area.height as u32 + viewport_lines;
-            let mut y = welcome_height as u32;
-            for i in 0..conv.items.len() {
-                let h = cache
-                    .entries
-                    .get(i)
-                    .filter(|e| !e.lazy)
-                    .map(|e| e.height)
-                    .unwrap_or(est_heights[i]) as u32;
-                if y < win_bottom && y + h > win_top {
-                    in_window[i] = true;
-                }
-                y += h;
-            }
-        }
-
-        // Completed entries have no animation or task output to poll. Keep the
-        // conservative full check for changed views and unfinished tool runs.
         let stable_view = !estimates_changed
             && cache.expanded_items == self.expanded_items
-            && self.live_markdown_history_dirty.is_empty();
-        cache.expanded_items.clone_from(&self.expanded_items);
-        for (index, &group_index) in group_by_item.iter().enumerate() {
-            if stable_view
-                && !derived.volatile.contains(&index)
-                && cache
-                    .entries
-                    .get(index)
-                    .is_some_and(|entry| !entry.lazy || !(index >= build_from || in_window[index]))
-            {
-                continue;
+            && self.live_markdown_history_dirty.is_empty()
+            && cache.entries.len() == conv.items.len();
+        let window = if stick_to_bottom {
+            0..0
+        } else {
+            let offset_y = u32::from(self.scroll_view_state.offset().y);
+            let top = offset_y
+                .saturating_sub(viewport_lines)
+                .saturating_sub(u32::from(welcome_height));
+            let bottom = (offset_y + u32::from(area.height) + viewport_lines)
+                .saturating_sub(u32::from(welcome_height));
+            if stable_view {
+                history_window(&cache.estimates.measured_prefix, top, bottom)
+            } else {
+                let prefix = height_prefix((0..conv.items.len()).map(|index| {
+                    cache
+                        .entries
+                        .get(index)
+                        .filter(|entry| !entry.lazy)
+                        .map_or(est_heights[index], |entry| entry.height)
+                }));
+                history_window(&prefix, top, bottom)
             }
+        };
+
+        // Only unmaterialized visible entries and unfinished tools need work on
+        // an unchanged frame. The ordered set avoids scanning all cached rows.
+        let candidates: Vec<usize> = if stable_view {
+            let mut candidates: Vec<usize> = derived
+                .volatile
+                .iter()
+                .copied()
+                .chain(cache.estimates.lazy_indices.range(build_from..).copied())
+                .chain(cache.estimates.lazy_indices.range(window.clone()).copied())
+                .collect();
+            candidates.sort_unstable();
+            candidates.dedup();
+            candidates
+        } else {
+            (0..conv.items.len()).collect()
+        };
+        #[cfg(test)]
+        {
+            cache.estimates.visited_entries = candidates.len();
+        }
+        let mut entries_changed = !stable_view;
+        cache.expanded_items.clone_from(&self.expanded_items);
+        for index in candidates {
+            let group_index = group_by_item[index];
             let expanded = self.expand_all || self.expanded_items.contains(&index);
             let group = group_index.map(|group_index| &tool_groups[group_index]);
             let is_group_start = group.is_some_and(|group| group.member_indices[0] == index);
@@ -1112,7 +1162,7 @@ impl Widget for &mut ConversationPanel {
                 _ => None,
             };
             let foldable = is_foldable(&conv.items[index]);
-            let in_viewport = index >= build_from || in_window[index];
+            let in_viewport = index >= build_from || window.contains(&index);
             let animates_tool_title = !hidden
                 && if is_group_start {
                     !effective_has_output
@@ -1380,6 +1430,12 @@ impl Widget for &mut ConversationPanel {
                 } else if needs_build && in_viewport && group.is_none() {
                     self.live_markdown_history_dirty.remove(&index);
                 }
+                entries_changed = true;
+                if entry.lazy {
+                    cache.estimates.lazy_indices.insert(index);
+                } else {
+                    cache.estimates.lazy_indices.remove(&index);
+                }
                 if index < cache.entries.len() {
                     cache.entries[index] = entry;
                 } else {
@@ -1387,9 +1443,28 @@ impl Widget for &mut ConversationPanel {
                 }
             }
         }
-        for entry in &cache.entries {
-            content_height = content_height.saturating_add(entry.height);
+        if entries_changed {
+            cache.estimates.measured_prefix =
+                height_prefix(cache.entries.iter().map(|entry| entry.height));
+            // A new estimate generation can reuse existing paragraphs without
+            // rebuilding them, but must still restore the lazy-entry index.
+            if !stable_view {
+                cache.estimates.lazy_indices = cache
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| entry.lazy.then_some(index))
+                    .collect();
+            }
         }
+        let history_height = cache
+            .estimates
+            .measured_prefix
+            .last()
+            .copied()
+            .unwrap_or_default();
+        content_height =
+            content_height.saturating_add(history_height.min(u32::from(u16::MAX)) as u16);
 
         let live_index_base = conv.items.len();
         if live_cache_hit {
@@ -1708,30 +1783,42 @@ impl Widget for &mut ConversationPanel {
 
         // Record each item's vertical extent (in buffer coordinates) so a click
         // can be mapped back to the item under the cursor.
-        let mut layout: Vec<(usize, u16, u16)> = Vec::with_capacity(cache.entries.len());
-        let mut tool_group_layout = Vec::new();
-        for (index, entry) in cache.entries.iter().enumerate() {
-            layout.push((index, y, y.saturating_add(entry.height)));
-            if let Some(group) = &entry.tool_group {
-                tool_group_layout.push(ToolGroupLayout {
-                    key: group.key.clone(),
-                    top: y,
-                    bottom: y.saturating_add(entry.height),
-                    live_index_base: None,
-                    member_headers: group
-                        .member_headers
-                        .iter()
-                        .map(|header| {
-                            crate::ui::components::conversation_panel::tool_group::MemberHeader {
+        let mut layout = std::mem::take(&mut self.item_layout);
+        let mut tool_group_layout = std::mem::take(&mut self.tool_group_layout);
+        if entries_changed || cache.estimates.layout_welcome_height != Some(welcome_height) {
+            layout.clear();
+            tool_group_layout.clear();
+            for (index, entry) in cache.entries.iter().enumerate() {
+                layout.push((index, y, y.saturating_add(entry.height)));
+                if let Some(group) = &entry.tool_group {
+                    tool_group_layout.push(ToolGroupLayout {
+                        key: group.key.clone(),
+                        top: y,
+                        bottom: y.saturating_add(entry.height),
+                        live_index_base: None,
+                        member_headers: group
+                            .member_headers
+                            .iter()
+                            .map(|header| MemberHeader {
                                 index: header.index,
                                 top: y.saturating_add(header.top),
                                 bottom: y.saturating_add(header.bottom),
-                            }
-                        })
-                        .collect(),
-                });
+                            })
+                            .collect(),
+                    });
+                }
+                y = y.saturating_add(entry.height);
             }
-            if visible(y, entry.height) {
+            cache.estimates.layout_welcome_height = Some(welcome_height);
+        }
+        let first_visible = layout.partition_point(|(_, _, bottom)| *bottom <= visible_top);
+        for &(index, top, bottom) in &layout[first_visible..] {
+            if top >= visible_bottom {
+                break;
+            }
+            let entry = &cache.entries[index];
+            y = top;
+            if bottom > visible_top {
                 if matches!(&conv.items[index], MessageItem::Input(input)
                     if !is_hidden_developer_input(input) && RecallMessage::from_input(input).is_none())
                 {
@@ -1747,8 +1834,8 @@ impl Widget for &mut ConversationPanel {
                     clipped_paragraphs,
                 );
             }
-            y = y.saturating_add(entry.height);
         }
+        y = welcome_height.saturating_add(history_height.min(u32::from(u16::MAX)) as u16);
         // History rendering above is the final consumer of this frame's
         // conversation snapshot. Release it before pointer hit-testing: link
         // resolution may briefly lock the same model, and keeping this guard
@@ -3192,6 +3279,84 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&original, current));
         assert_eq!(panel.render_cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn stable_history_frames_reuse_layout_and_visit_no_finished_entries() {
+        let mut panel = ConversationPanel::new();
+        for _ in 0..2_000 {
+            panel
+                .conversation
+                .lock()
+                .unwrap()
+                .add_info_string("finished history");
+        }
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buffer = Buffer::empty(area);
+        panel.render(area, &mut buffer);
+        let layout_pointer = panel.item_layout.as_ptr();
+        let original_layout = panel.item_layout.clone();
+        buffer.reset();
+        panel.render(area, &mut buffer);
+        assert_eq!(panel.render_cache.estimates.visited_entries, 0);
+        assert_eq!(panel.item_layout.as_ptr(), layout_pointer);
+        assert_eq!(panel.item_layout, original_layout);
+
+        panel.scroll_up_by(500);
+        buffer.reset();
+        panel.render(area, &mut buffer);
+        assert!(panel.render_cache.estimates.visited_entries < 500);
+        for _ in 0..20 {
+            buffer.reset();
+            panel.render(area, &mut buffer);
+            if panel.render_cache.estimates.visited_entries == 0 {
+                break;
+            }
+        }
+        assert_eq!(panel.render_cache.estimates.visited_entries, 0);
+        assert_eq!(
+            panel.item_layout.len(),
+            2_000,
+            "cross-screen selection retains all extents"
+        );
+
+        let cached = buffer.clone();
+        panel.render_cache.estimates.layout_welcome_height = None;
+        buffer.reset();
+        panel.render(area, &mut buffer);
+        assert_eq!(buffer, cached, "cached layout matches a fresh layout");
+    }
+
+    #[test]
+    fn indexed_history_window_handles_hidden_rows_and_boundaries() {
+        let prefix = super::height_prefix([0, 5, 0, 3, 0]);
+        assert_eq!(super::history_window(&prefix, 0, 5), 1..2);
+        assert_eq!(super::history_window(&prefix, 5, 8), 3..4);
+        assert_eq!(super::history_window(&prefix, 8, 20), 5..5);
+        assert_eq!(super::history_window(&[0], 0, 10), 0..0);
+    }
+
+    #[test]
+    #[ignore = "manual 20 MiB stable-history rendering benchmark"]
+    fn twenty_megabyte_stable_history_render_benchmark() {
+        let mut panel = ConversationPanel::new();
+        let text = "x".repeat(2_048);
+        {
+            let mut conversation = panel.conversation.lock().unwrap();
+            for _ in 0..10_240 {
+                conversation.add_info_string(&text);
+            }
+        }
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buffer = Buffer::empty(area);
+        panel.render(area, &mut buffer);
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            buffer.reset();
+            panel.render(area, &mut buffer);
+            assert_eq!(panel.render_cache.estimates.visited_entries, 0);
+        }
+        eprintln!("20 MiB history, 100 stable frames: {:?}", start.elapsed());
     }
 
     #[test]
