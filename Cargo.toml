@@ -62,6 +62,10 @@ skarn-sandbox = "=1.0.1"
 # up builds considerably.
 [profile.dev.package."*"]
 debug = false
+# Dependencies only: image decoding, JSON and compression are 10x+ slower
+# unoptimized, and the dev build is what runs day to day. Our own crate
+# stays at opt-level 0 so incremental builds and debugging are unaffected.
+opt-level = 2
 
 # Read the optimization guideline for more details: https://ratatui.rs/recipes/apps/release-your-app/#optimizations
 [profile.release]
