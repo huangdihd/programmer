@@ -560,6 +560,9 @@ pub struct ConversationPanel {
     pub(crate) expand_all: bool,
     /// Stable first-call ids of tool groups the user opened.
     pub(crate) expanded_tool_groups: HashSet<String>,
+    /// Shared across live/committed views: a stable group key inherits member
+    /// expansion only once, even after a manual collapse or a commit.
+    pub(crate) seen_tool_groups: HashSet<String>,
     /// The screen area the panel last rendered into, and the scroll offset used,
     /// so a mouse click can be mapped back to the item under the cursor.
     view_area: Rect,
@@ -701,6 +704,7 @@ impl ConversationPanel {
             expanded_items: HashSet::new(),
             expand_all: false,
             expanded_tool_groups: HashSet::new(),
+            seen_tool_groups: HashSet::new(),
             view_area: Rect::ZERO,
             view_offset: 0,
             jump_button: None,
@@ -1755,6 +1759,7 @@ impl ConversationPanel {
         self.invalidate_image_previews();
         self.expanded_items.clear();
         self.expanded_tool_groups.clear();
+        self.seen_tool_groups.clear();
         self.invalidate_live_markdown();
         self.stick_to_bottom = true;
     }
@@ -1766,6 +1771,7 @@ impl ConversationPanel {
         self.pending_message = None;
         self.expanded_items.clear();
         self.expanded_tool_groups.clear();
+        self.seen_tool_groups.clear();
         self.live_expanded_items.clear();
         self.live_expanded_groups.clear();
         self.live_render_cache = None;
@@ -1780,6 +1786,7 @@ impl ConversationPanel {
         self.invalidate_image_previews();
         self.expanded_items.clear();
         self.expanded_tool_groups.clear();
+        self.seen_tool_groups.clear();
         self.invalidate_live_markdown();
         self.stick_to_bottom = true;
     }
@@ -1797,6 +1804,7 @@ impl ConversationPanel {
         self.invalidate_live_markdown();
         self.expanded_items.clear();
         self.expanded_tool_groups.clear();
+        self.seen_tool_groups.clear();
         self.selection = None;
         self.stick_to_bottom = true;
     }

@@ -975,6 +975,20 @@ impl Widget for &mut ConversationPanel {
         {
             self.render_cache.derived =
                 Arc::new(HistoryDerived::build(&conv.items, conv.mutation_version));
+            // Groups only change when history does, so new groups are found
+            // here rather than by walking every group on every frame.
+            for group in &self.render_cache.derived.groups {
+                if !self.seen_tool_groups.contains(&group.key) {
+                    self.seen_tool_groups.insert(group.key.clone());
+                    if group
+                        .member_indices
+                        .iter()
+                        .any(|index| self.expanded_items.contains(index))
+                    {
+                        self.expanded_tool_groups.insert(group.key.clone());
+                    }
+                }
+            }
         }
         let derived = self.render_cache.derived.clone();
         let outputs_by_call = HistoryOutputs {
@@ -1514,6 +1528,21 @@ impl Widget for &mut ConversationPanel {
                         .min()
                         .unwrap_or(usize::MAX)
                 });
+            }
+            for group in &live_groups {
+                if !self.seen_tool_groups.contains(&group.key)
+                    && self.seen_tool_groups.insert(group.key.clone())
+                    && group.member_indices.iter().any(|&index| {
+                        if index < live_index_base {
+                            self.expanded_items.contains(&index)
+                        } else {
+                            self.live_expanded_items
+                                .contains(&(index - live_index_base))
+                        }
+                    })
+                {
+                    self.live_expanded_groups.insert(group.key.clone());
+                }
             }
             let mut live_group_by_item = vec![None; receiving_items.len()];
             for (group_index, group) in live_groups.iter().enumerate() {
@@ -2661,6 +2690,212 @@ mod tests {
     }
 
     #[test]
+    fn new_tool_groups_inherit_expanded_calls_only_once() {
+        use crate::cancel::CancellationToken;
+        use async_openai::types::responses::{ResponseOutputItemAddedEvent, ResponseStreamEvent};
+
+        // Exercise history, live, and bridge groups with both commit paths.
+        for (live, bridge, aborted) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let mut panel = ConversationPanel::new();
+            let area = Rect::new(0, 0, 100, 40);
+            if !live || bridge {
+                panel
+                    .conversation
+                    .lock()
+                    .unwrap()
+                    .add_output(OutputItem::FunctionCall(tool_call(0, "grep")));
+                panel.expanded_items.insert(0);
+            }
+            if live {
+                panel.receiving_response =
+                    Some(crate::response::partial_response::PartialResponse::new(
+                        CancellationToken::new(),
+                    ));
+            }
+            let append = |panel: &mut ConversationPanel, index: usize| {
+                let item = OutputItem::FunctionCall(tool_call(index, "grep"));
+                if live {
+                    panel.handle_response_stream_event(
+                        ResponseStreamEvent::ResponseOutputItemAdded(
+                            ResponseOutputItemAddedEvent {
+                                sequence_number: index as u64,
+                                output_index: (index - usize::from(bridge)) as u32,
+                                item,
+                            },
+                        ),
+                    );
+                } else {
+                    panel.conversation.lock().unwrap().add_output(item);
+                }
+            };
+            if live && !bridge {
+                append(&mut panel, 0);
+                panel.live_expanded_items.insert(0);
+            }
+            render_text(&mut panel, area);
+            assert!(panel.seen_tool_groups.is_empty());
+            append(&mut panel, 1);
+            render_text(&mut panel, area);
+            assert!(panel.seen_tool_groups.contains("call-0"));
+            if live {
+                assert!(panel.live_expanded_groups.contains("call-0"));
+                let start = panel.conversation.lock().unwrap().items.len();
+                let items: Vec<_> = panel
+                    .receiving_response
+                    .as_ref()
+                    .unwrap()
+                    .items
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
+                let retained: Vec<_> = (0..items.len()).collect();
+                for item in items {
+                    panel.conversation.lock().unwrap().add_output(item);
+                }
+                if aborted {
+                    panel.commit_aborted_live(start, &retained);
+                } else {
+                    panel.commit_live();
+                }
+                render_text(&mut panel, area);
+            }
+            assert!(panel.expanded_tool_groups.contains("call-0"));
+            let rendered = render_text(&mut panel, area);
+            let row = rendered
+                .lines()
+                .position(|line| line.contains("Exploring"))
+                .unwrap();
+            panel.handle_click(2, row as u16).unwrap();
+            assert!(!panel.expanded_tool_groups.contains("call-0"));
+            panel
+                .conversation
+                .lock()
+                .unwrap()
+                .add_output(OutputItem::FunctionCall(tool_call(2, "grep")));
+            render_text(&mut panel, area);
+            assert!(!panel.expanded_tool_groups.contains("call-0"));
+        }
+    }
+
+    #[test]
+    fn collapsed_live_group_stays_collapsed_when_growing_and_committing() {
+        use crate::cancel::CancellationToken;
+        use async_openai::types::responses::{ResponseOutputItemAddedEvent, ResponseStreamEvent};
+
+        let mut panel = ConversationPanel::new();
+        // A committed prefix makes live and history indices differ.
+        panel
+            .conversation
+            .lock()
+            .unwrap()
+            .add_output(assistant_message("prefix"));
+        panel.receiving_response = Some(crate::response::partial_response::PartialResponse::new(
+            CancellationToken::new(),
+        ));
+        let area = Rect::new(0, 0, 100, 40);
+        for index in 0..3 {
+            panel.handle_response_stream_event(ResponseStreamEvent::ResponseOutputItemAdded(
+                ResponseOutputItemAddedEvent {
+                    sequence_number: index as u64,
+                    output_index: index as u32,
+                    item: OutputItem::FunctionCall(tool_call(index, "grep")),
+                },
+            ));
+            if index == 0 {
+                panel.live_expanded_items.insert(0);
+            }
+            let rendered = render_text(&mut panel, area);
+            if index == 1 {
+                assert!(panel.live_expanded_groups.contains("call-0"));
+                let row = rendered
+                    .lines()
+                    .position(|line| line.contains("Exploring"))
+                    .unwrap();
+                panel.handle_click(2, row as u16).unwrap();
+            }
+            assert!(panel.live_expanded_groups.is_empty());
+        }
+        let items: Vec<_> = panel
+            .receiving_response
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        for item in items {
+            panel.conversation.lock().unwrap().add_output(item);
+        }
+        panel.commit_live();
+        render_text(&mut panel, area);
+        assert!(panel.expanded_items.contains(&1));
+        assert!(panel.expanded_tool_groups.is_empty());
+        assert!(panel.seen_tool_groups.contains("call-0"));
+    }
+
+    #[test]
+    fn reasoning_expansion_does_not_open_new_tool_group() {
+        use async_openai::types::responses::ReasoningItem;
+        let mut panel = ConversationPanel::new();
+        panel
+            .conversation
+            .lock()
+            .unwrap()
+            .add_output(OutputItem::Reasoning(ReasoningItem {
+                id: Some("thought".into()),
+                summary: vec![],
+                content: None,
+                encrypted_content: None,
+                status: None,
+            }));
+        panel.expanded_items.insert(0);
+        render_text(&mut panel, Rect::new(0, 0, 80, 24));
+        panel
+            .conversation
+            .lock()
+            .unwrap()
+            .add_output(OutputItem::FunctionCall(tool_call(0, "grep")));
+        render_text(&mut panel, Rect::new(0, 0, 80, 24));
+        assert!(panel.seen_tool_groups.contains("call-0"));
+        assert!(panel.expanded_tool_groups.is_empty());
+    }
+
+    #[test]
+    fn group_inheritance_resets_with_history_view() {
+        for reset in [
+            ConversationPanel::clear_view,
+            ConversationPanel::history_truncated,
+            ConversationPanel::history_compacted,
+            ConversationPanel::history_restored,
+        ] {
+            let mut panel = ConversationPanel::new();
+            for index in 0..2 {
+                panel
+                    .conversation
+                    .lock()
+                    .unwrap()
+                    .add_output(OutputItem::FunctionCall(tool_call(index, "grep")));
+            }
+            render_text(&mut panel, Rect::new(0, 0, 80, 24));
+            assert!(!panel.seen_tool_groups.is_empty());
+            reset(&mut panel);
+            assert!(panel.seen_tool_groups.is_empty());
+            assert!(panel.expanded_tool_groups.is_empty());
+            panel.expanded_items.insert(0);
+            render_text(&mut panel, Rect::new(0, 0, 80, 24));
+            assert!(panel.expanded_tool_groups.contains("call-0"));
+        }
+    }
+
+    #[test]
     fn long_tool_run_collapses_and_refreshes_as_results_arrive() {
         let mut panel = ConversationPanel::new();
         for (index, name) in ["grep", "blob", "read_file"].into_iter().enumerate() {
@@ -3022,6 +3257,8 @@ mod tests {
                 approval_label: None,
             });
         }
+        // Observe the group before changing a nested member choice.
+        render_text(&mut panel, Rect::new(0, 0, 100, 50));
         panel.expanded_items.insert(0);
         let original_items = panel.expanded_items.clone();
         let area = Rect::new(0, 0, 100, 50);
