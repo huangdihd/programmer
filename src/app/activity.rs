@@ -26,6 +26,9 @@ use crate::ui::markdown_theme::palette;
 pub(crate) struct ActivityPage {
     browser_state: ActivityBrowserState,
     dream_loader: dream_loader::DreamLoader,
+    graph_receiver: Option<std::sync::mpsc::Receiver<GraphCompletion>>,
+    graph_generation: u64,
+    graph_requested: bool,
     pub(crate) panel: ActivityPanel,
 }
 
@@ -39,6 +42,9 @@ impl ActivityPage {
         panel.set_dream_loading(mode == ActivityMode::Dream);
         Self {
             dream_loader: dream_loader::DreamLoader::default(),
+            graph_receiver: None,
+            graph_generation: 0,
+            graph_requested: false,
             browser_state: ActivityBrowserState {
                 mode,
                 session_only,
@@ -52,6 +58,16 @@ impl ActivityPage {
     }
 }
 
+type GraphCompletion = (
+    u64,
+    ActivityBrowserState,
+    Result<Vec<ActivityEntry>, String>,
+    BTreeMap<String, ActivityEntryKind>,
+    BTreeMap<String, String>,
+    BTreeMap<String, GraphEventStatus>,
+);
+
+#[derive(Clone)]
 pub(crate) struct ActivityBrowserState {
     mode: ActivityMode,
     session_only: bool,
@@ -100,9 +116,12 @@ pub(crate) fn tick(app: &mut App<'_>) {
         );
         return;
     }
+    poll_graph(app);
     if app.ui.activity_page.as_ref().is_some_and(|page| {
         !page.panel.is_confirming()
-            && page.browser_state.last_refresh.elapsed() >= Duration::from_secs(2)
+            && page.graph_receiver.is_none()
+            && (page.graph_requested
+                || page.browser_state.last_refresh.elapsed() >= Duration::from_secs(2))
     }) {
         refresh(app);
     }
@@ -120,34 +139,77 @@ fn refresh(app: &mut App<'_>) {
         );
         return;
     }
-    let view = &mut page.browser_state;
-    view.last_refresh = Instant::now();
-    let mut kinds = BTreeMap::new();
-    let mut record_metadata = BTreeMap::new();
-    let mut statuses = BTreeMap::new();
-    let dream_presentations = BTreeMap::new();
-    let result = match view.mode {
-        ActivityMode::Dream => unreachable!("Dream loads in the background"),
-        ActivityMode::SessionGraph => load_graph_entries(
-            view,
-            &app.agent_loop.session.uuid,
-            &app.agent_loop.session.conversation,
+    page.graph_generation += 1;
+    page.graph_requested = true;
+    if page.graph_receiver.is_some() || page.panel.is_confirming() {
+        return;
+    }
+    page.graph_requested = false;
+    let generation = page.graph_generation;
+    let mut view = page.browser_state.clone();
+    let current_session = app.agent_loop.session.uuid.clone();
+    let conversation = app.agent_loop.session.conversation.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    page.graph_receiver = Some(receiver);
+    std::thread::spawn(move || {
+        let mut kinds = BTreeMap::new();
+        let mut metadata = BTreeMap::new();
+        let mut statuses = BTreeMap::new();
+        let result = load_graph_entries(
+            &mut view,
+            &current_session,
+            &conversation,
             &mut kinds,
-            &mut record_metadata,
+            &mut metadata,
             &mut statuses,
-        ),
+        );
+        let _ = sender.send((generation, view, result, kinds, metadata, statuses));
+    });
+}
+
+fn poll_graph(app: &mut App<'_>) {
+    let Some(page) = app.ui.activity_page.as_mut() else {
+        return;
     };
-    let panel = &mut page.panel;
+    if page.panel.is_confirming() {
+        return;
+    }
+    let Some(receiver) = &page.graph_receiver else {
+        return;
+    };
+    let completion = match receiver.try_recv() {
+        Ok(completion) => completion,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            page.graph_receiver = None;
+            page.browser_state.last_refresh = Instant::now();
+            page.panel.show_notice(
+                "Unable to refresh activity: Session graph loader disconnected".into(),
+            );
+            return;
+        }
+    };
+    page.graph_receiver = None;
+    page.browser_state.last_refresh = Instant::now();
+    let (generation, view, result, kinds, metadata, statuses) = completion;
+    if generation != page.graph_generation {
+        return;
+    }
+    page.browser_state.session_labels = view.session_labels;
+    page.browser_state.session_details = view.session_details;
     match result {
         Ok(entries) => {
-            panel.replace_entries(entries);
-            panel.set_entry_kinds(kinds);
-            panel.set_session_labels(view.session_labels.clone());
-            panel.set_graph_record_metadata(record_metadata);
-            panel.set_graph_statuses(statuses);
-            panel.set_dream_presentations(dream_presentations);
+            page.panel.replace_entries(entries);
+            page.panel.set_entry_kinds(kinds);
+            page.panel
+                .set_session_labels(page.browser_state.session_labels.clone());
+            page.panel.set_graph_record_metadata(metadata);
+            page.panel.set_graph_statuses(statuses);
+            page.panel.set_dream_presentations(BTreeMap::new());
         }
-        Err(error) => panel.show_notice(format!("Unable to refresh activity: {error}")),
+        Err(error) => page
+            .panel
+            .show_notice(format!("Unable to refresh activity: {error}")),
     }
 }
 
@@ -160,7 +222,7 @@ fn load_graph_entries(
     statuses: &mut BTreeMap<String, GraphEventStatus>,
 ) -> Result<Vec<ActivityEntry>, String> {
     let items = if view.center == current_session_id {
-        conversation.lock().unwrap().items.clone()
+        crate::conversation::Conversation::request_snapshot(conversation).items
     } else {
         let manager =
             SessionManager::new().ok_or_else(|| "Session store unavailable".to_string())?;
@@ -830,6 +892,52 @@ mod tests {
     };
     use crate::peers::PeerKind;
     use crate::peers::graph::Observation;
+
+    #[tokio::test]
+    async fn graph_tick_does_not_wait_and_discards_superseded_results() {
+        let mut app = crate::app::commands::tests::command_test_app().await;
+        let mut page = ActivityPage::new(
+            ActivityMode::SessionGraph,
+            false,
+            "center".into(),
+            ActivityPanel::new(
+                "Graph".into(),
+                ActivityMode::SessionGraph,
+                "center".into(),
+                Vec::new(),
+            ),
+        );
+        let (sender, receiver) = std::sync::mpsc::channel();
+        page.graph_receiver = Some(receiver);
+        let view = page.browser_state.clone();
+        app.ui.activity_page = Some(page);
+        // The sender deliberately cannot complete until tick has returned.
+        tick(&mut app);
+        assert!(
+            app.ui
+                .activity_page
+                .as_ref()
+                .unwrap()
+                .graph_receiver
+                .is_some()
+        );
+        refresh(&mut app);
+        sender
+            .send((
+                0,
+                view,
+                Ok(Vec::new()),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            ))
+            .unwrap();
+        poll_graph(&mut app);
+        let page = app.ui.activity_page.as_ref().unwrap();
+        assert!(page.graph_receiver.is_none());
+        assert!(page.graph_requested);
+        assert_eq!(page.graph_generation, 1);
+    }
 
     fn dream_record() -> DreamHistory {
         DreamHistory {

@@ -331,7 +331,7 @@ fn finish_snapshot(
     mut snapshot: SessionSnapshot,
 ) -> Result<SessionSnapshot, String> {
     if let Some(previous) = manager
-        .load(&snapshot.uuid)
+        .load_metadata(&snapshot.uuid)
         .map_err(|error| error.to_string())?
     {
         snapshot.created_at = previous.created_at;

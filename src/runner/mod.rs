@@ -616,8 +616,13 @@ impl TurnRunner {
                     vision_enabled: self.vision_enabled,
                     thinking_level: self.thinking_level,
                 };
-                let conv = conversation.lock().unwrap();
-                request::build_request(&conv, &ctx, self.model_name.clone(), self.available_tools())
+                let snapshot = Conversation::request_snapshot(conversation);
+                request::build_request(
+                    &snapshot,
+                    &ctx,
+                    self.model_name.clone(),
+                    self.available_tools(),
+                )
             };
             surface.on_event(RunnerEvent::Phase(RunnerPhase::Streaming));
             let mut partial = PartialResponse::new(cancel.child());

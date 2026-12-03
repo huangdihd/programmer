@@ -232,6 +232,8 @@ impl From<SerializableMessageItem> for MessageItem {
 // Session manager
 // ---------------------------------------------------------------------------
 
+mod metadata;
+
 /// Lightweight summary of a saved session (for listing / the picker).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SessionMeta {
@@ -421,11 +423,8 @@ impl SessionManager {
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
             }
-            // Quick-read: only parse the metadata fields, not the items.
-            if let Ok(bytes) = std::fs::read(&path)
-                && let Ok(s) = serde_json::from_slice::<SessionMeta>(&bytes)
-            {
-                sessions.push(s);
+            if let Ok(Some(metadata)) = self.read_metadata(&path) {
+                sessions.push(metadata.into_session());
             }
         }
         sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
@@ -496,6 +495,7 @@ impl SessionManager {
         std::fs::write(&tmp, &json).map_err(|e| format!("write: {e}"))?;
         std::fs::rename(&tmp, &path).map_err(|e| format!("rename: {e}"))?;
         session.updated_at = snapshot.updated_at;
+        self.cache_saved_metadata(&snapshot);
         Ok(())
     }
 
@@ -514,6 +514,10 @@ impl SessionManager {
         let path = self.session_path(uuid);
         if path.exists() {
             std::fs::remove_file(&path).map_err(|e| format!("delete: {e}"))?;
+        }
+        let metadata = path.with_extension("meta");
+        if metadata.exists() {
+            std::fs::remove_file(metadata).map_err(|e| format!("delete: {e}"))?;
         }
         Ok(())
     }
@@ -861,6 +865,46 @@ fn picker_interaction_style(
         Style::default().bg(pointer.animation.hover_background())
     } else {
         Style::default()
+    }
+}
+
+/// Display the loading state before legacy archives are scanned on a worker.
+pub(crate) fn load_picker_sessions(manager: &SessionManager) -> Result<Vec<SessionMeta>, String> {
+    use crossterm::{event, execute, terminal};
+    use ratatui::{Terminal, backend::CrosstermBackend, widgets::Paragraph};
+    let manager = manager.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(manager.list_all());
+    });
+    struct TerminalGuard;
+    impl Drop for TerminalGuard {
+        fn drop(&mut self) {
+            let _ = execute!(std::io::stdout(), terminal::LeaveAlternateScreen);
+            let _ = terminal::disable_raw_mode();
+        }
+    }
+    terminal::enable_raw_mode().map_err(|error| error.to_string())?;
+    let _guard = TerminalGuard;
+    execute!(std::io::stdout(), terminal::EnterAlternateScreen)
+        .map_err(|error| error.to_string())?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))
+        .map_err(|error| error.to_string())?;
+    loop {
+        terminal
+            .draw(|frame| frame.render_widget(Paragraph::new("Loading sessions…"), frame.area()))
+            .map_err(|error| error.to_string())?;
+        match receiver.try_recv() {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err("Session loader disconnected".into());
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        if event::poll(std::time::Duration::from_millis(16)).map_err(|error| error.to_string())? {
+            // Preserve input typed during startup for the picker rather than consuming it.
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
     }
 }
 
@@ -1287,6 +1331,38 @@ pub(crate) fn truncate_first_line(s: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_preserves_metadata_and_skips_invalid_archives() {
+        let directory = PathBuf::from("target").join(format!("step3-list-{}", uuid_v4()));
+        let manager = SessionManager::for_test(directory.join("sessions"));
+        let mut session = manager.create();
+        session.title = "title".into();
+        session.first_message = "first".into();
+        session.working_dir = "/workspace".into();
+        session.message_count = 42;
+        session.headless_pending = Some(serde_json::json!({"message": "pending"}));
+        manager.save(&mut session).unwrap();
+        std::fs::write(manager.session_path("invalid"), b"{broken").unwrap();
+        let listed = manager.list_all().unwrap();
+        assert_eq!(listed.len(), 1);
+        let expected: SessionMeta =
+            serde_json::from_value(serde_json::to_value(&session).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&listed[0]).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(
+            manager
+                .load(&session.uuid)
+                .unwrap()
+                .unwrap()
+                .headless_pending,
+            session.headless_pending
+        );
+        manager.delete(&session.uuid).unwrap();
+        assert!(manager.list_all().unwrap().is_empty());
+    }
 
     #[test]
     fn persistence_load_distinguishes_missing_read_and_parse_without_mutation() {

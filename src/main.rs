@@ -103,7 +103,7 @@ fn resolve_session(resume: Option<Option<String>>) -> Option<SessionBootstrap> {
                 session.uuid
             }
         },
-        (Some(None), Some(mgr)) => match mgr.list_all() {
+        (Some(None), Some(mgr)) => match session::load_picker_sessions(mgr) {
             Ok(sessions) => {
                 let was_empty = sessions.is_empty();
                 match session::pick_session(&sessions, mgr) {

@@ -788,6 +788,44 @@ impl Conversation {
         )
     }
 
+    /// Copy a stable prefix using one-item lock scopes. Conversion and JSON work
+    /// must happen on the returned owned value, never under the shared UI lock.
+    pub(crate) fn request_snapshot(shared: &std::sync::Mutex<Self>) -> Self {
+        loop {
+            let (mut snapshot, length, version) = {
+                let conversation = shared.lock().unwrap();
+                let snapshot = Self {
+                    system_prompt_workspace: conversation.system_prompt_workspace.clone(),
+                    actual_workspace: conversation.actual_workspace.clone(),
+                    system_environment_info: conversation.system_environment_info.clone(),
+                    items: Vec::new(),
+                    delegated_task_index: conversation.delegated_task_index,
+                    accumulated_usage: conversation.accumulated_usage,
+                    unavailable_usage: conversation.unavailable_usage,
+                    recalled_memories: conversation.recalled_memories,
+                    last_request_input_tokens: conversation.last_request_input_tokens,
+                    mutation_version: conversation.mutation_version,
+                };
+                (
+                    snapshot,
+                    conversation.items.len(),
+                    conversation.mutation_version,
+                )
+            };
+            snapshot.items.reserve(length);
+            for index in 0..length {
+                let conversation = shared.lock().unwrap();
+                if conversation.mutation_version != version {
+                    break;
+                }
+                snapshot.items.push(conversation.items[index].clone());
+            }
+            if snapshot.items.len() == length {
+                return snapshot;
+            }
+        }
+    }
+
     /// Build API input with an optional replacement for Programmer's default
     /// identity and mindset section.
     pub fn to_input_param_with_soul(

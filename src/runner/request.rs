@@ -107,6 +107,23 @@ mod tests {
             "tool list present"
         );
 
+        let shared = std::sync::Mutex::new(conv);
+        let snapshot = Conversation::request_snapshot(&shared);
+        let guard = shared
+            .try_lock()
+            .expect("snapshot releases the conversation lock");
+        let copied = build_request(
+            &snapshot,
+            &ctx,
+            "model-x".into(),
+            req.tools.clone().unwrap(),
+        );
+        assert_eq!(
+            serde_json::to_vec(&req).unwrap(),
+            serde_json::to_vec(&copied).unwrap()
+        );
+        drop(guard);
+
         let InputParam::Items(items) = req.input else {
             panic!("expected an item list");
         };
