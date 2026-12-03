@@ -939,6 +939,88 @@ mod tests {
         assert_eq!(page.graph_generation, 1);
     }
 
+    #[tokio::test]
+    async fn graph_confirmation_defers_completion_and_new_loads() {
+        let mut app = crate::app::commands::tests::command_test_app().await;
+        // Graph currently exposes no confirmation action. Use the real panel's
+        // rollback confirmation to exercise the loader's shared modal gate.
+        let mut panel = ActivityPanel::new(
+            "confirmation".into(),
+            ActivityMode::Dream,
+            "center".into(),
+            vec![ActivityEntry {
+                id: "entry".into(),
+                title: "entry".into(),
+                summary: String::new(),
+                details: String::new(),
+                from: None,
+                to: None,
+                rollback_allowed: true,
+            }],
+        );
+        panel.handle_key(KeyEvent::new(
+            crossterm::event::KeyCode::Char('r'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(panel.show_rollback_confirmation("entry".into(), "preview".into()));
+        let mut page = ActivityPage::new(ActivityMode::SessionGraph, false, "center".into(), panel);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        page.graph_receiver = Some(receiver);
+        let mut view = page.browser_state.clone();
+        view.session_labels.insert("new".into(), "loaded".into());
+        sender
+            .send((
+                0,
+                view,
+                Ok(Vec::new()),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            ))
+            .unwrap();
+        app.ui.activity_page = Some(page);
+        tick(&mut app);
+        let page = app.ui.activity_page.as_mut().unwrap();
+        assert!(page.graph_receiver.is_some());
+        assert!(page.browser_state.session_labels.is_empty());
+        page.panel.handle_key(KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        poll_graph(&mut app);
+        let page = app.ui.activity_page.as_mut().unwrap();
+        assert_eq!(
+            page.browser_state.session_labels.get("new").unwrap(),
+            "loaded"
+        );
+        // Re-enter confirmation, this time with no worker and refresh overdue.
+        page.panel.replace_entries(vec![ActivityEntry {
+            id: "entry".into(),
+            title: "entry".into(),
+            summary: String::new(),
+            details: String::new(),
+            from: None,
+            to: None,
+            rollback_allowed: true,
+        }]);
+        page.panel.handle_key(KeyEvent::new(
+            crossterm::event::KeyCode::Char('r'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(page.panel.is_confirming());
+        page.graph_requested = true;
+        tick(&mut app);
+        refresh(&mut app);
+        assert!(
+            app.ui
+                .activity_page
+                .as_ref()
+                .unwrap()
+                .graph_receiver
+                .is_none()
+        );
+    }
+
     fn dream_record() -> DreamHistory {
         DreamHistory {
             schema_version: 1,

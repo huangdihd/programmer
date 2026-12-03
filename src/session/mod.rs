@@ -868,6 +868,13 @@ fn picker_interaction_style(
     }
 }
 
+fn loading_exit_requested(event: crossterm::event::Event) -> bool {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press
+        && (key.code == KeyCode::Esc
+            || key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)))
+}
+
 /// Display the loading state before legacy archives are scanned on a worker.
 pub(crate) fn load_picker_sessions(manager: &SessionManager) -> Result<Vec<SessionMeta>, String> {
     use crossterm::{event, execute, terminal};
@@ -901,9 +908,14 @@ pub(crate) fn load_picker_sessions(manager: &SessionManager) -> Result<Vec<Sessi
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
-        if event::poll(std::time::Duration::from_millis(16)).map_err(|error| error.to_string())? {
-            // Preserve input typed during startup for the picker rather than consuming it.
-            std::thread::sleep(std::time::Duration::from_millis(16));
+        if event::poll(std::time::Duration::from_millis(16)).map_err(|error| error.to_string())?
+            && loading_exit_requested(event::read().map_err(|error| error.to_string())?)
+        {
+            // process::exit skips destructors: restore the terminal explicitly,
+            // and do not join a worker that may still be scanning a large archive.
+            drop(terminal);
+            drop(_guard);
+            std::process::exit(0);
         }
     }
 }
@@ -1331,6 +1343,27 @@ pub(crate) fn truncate_first_line(s: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_accepts_only_escape_and_control_c_presses() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        for (code, modifiers, expected) in [
+            (KeyCode::Esc, KeyModifiers::NONE, true),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL, true),
+            (KeyCode::Char('c'), KeyModifiers::NONE, false),
+            (KeyCode::Char('q'), KeyModifiers::NONE, false),
+            (KeyCode::Enter, KeyModifiers::NONE, false),
+        ] {
+            assert_eq!(
+                loading_exit_requested(Event::Key(KeyEvent::new(code, modifiers))),
+                expected
+            );
+            assert!(!loading_exit_requested(Event::Key(
+                KeyEvent::new_with_kind(code, modifiers, KeyEventKind::Release)
+            )));
+        }
+        assert!(!loading_exit_requested(Event::Resize(80, 24)));
+    }
 
     #[test]
     fn listing_preserves_metadata_and_skips_invalid_archives() {

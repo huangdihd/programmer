@@ -980,10 +980,10 @@ impl TurnRunner {
             }
             RunnerPolicy::Llm(p) => {
                 let (light, full) = {
-                    let conv = conversation.lock().unwrap();
-                    let items: Vec<&MessageItem> = conv.items().collect();
+                    let snapshot = Conversation::request_snapshot(conversation);
+                    let items: Vec<&MessageItem> = snapshot.items().collect();
                     classify::with_security_context(
-                        classify::build_classifier_context(&items, conv.delegated_task_index),
+                        classify::build_classifier_context(&items, snapshot.delegated_task_index),
                         &self.tools.security_context(),
                     )
                 };
@@ -1200,10 +1200,13 @@ fn edit_targets_programmer_md(arguments: &str) -> bool {
 /// is noisy and the associated-memory block we inject ourselves is a developer
 /// message, so neither can feed back into the next association pass.
 fn association_context(conversation: &Mutex<Conversation>) -> Option<(String, String)> {
+    association_context_from_snapshot(&Conversation::request_snapshot(conversation))
+}
+
+fn association_context_from_snapshot(snapshot: &Conversation) -> Option<(String, String)> {
     const MAX_CONTEXT_CHARS: usize = 4000;
     const MAX_TURNS: usize = 12;
-    let conv = conversation.lock().unwrap();
-    let items: Vec<_> = conv.items().collect();
+    let items = snapshot.items();
     let mut query = None;
     let mut lines: Vec<String> = Vec::new();
     for item in items {
@@ -2124,6 +2127,81 @@ mod tests {
             role: InputRole::User,
             status: Some(OutputStatus::Completed),
         })
+    }
+
+    #[test]
+    fn classifier_context_snapshot_preserves_bytes() {
+        let mut conversation = Conversation::new();
+        conversation.add_input_message(user("original task"));
+        conversation.delegated_task_index = Some(0);
+        conversation.add_output(message_item("assistant progress"));
+        conversation.add_input_message(user("follow-up"));
+        let shared = Mutex::new(conversation);
+        let expected = {
+            let conversation = shared.lock().unwrap();
+            classify::build_classifier_context(
+                &conversation.items().collect::<Vec<_>>(),
+                conversation.delegated_task_index,
+            )
+        };
+        let snapshot = Conversation::request_snapshot(&shared);
+        let _guard = shared
+            .try_lock()
+            .expect("classification does not need shared lock");
+        assert_eq!(
+            expected,
+            classify::build_classifier_context(
+                &snapshot.items().collect::<Vec<_>>(),
+                snapshot.delegated_task_index
+            )
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_context_snapshot_locks() {
+        let mut conversation = Conversation::new();
+        for _ in 0..2000 {
+            conversation.add_input_message(user(&"x".repeat(10 * 1024)));
+        }
+        let shared = Mutex::new(conversation);
+        let start = std::time::Instant::now();
+        let expected = {
+            let conversation = shared.lock().unwrap();
+            classify::build_classifier_context(&conversation.items().collect::<Vec<_>>(), None)
+        };
+        eprintln!(
+            "20MB classifier old single lock + conversion: {:?}",
+            start.elapsed()
+        );
+        let start = std::time::Instant::now();
+        let snapshot = Conversation::request_snapshot(&shared);
+        let copied = start.elapsed();
+        let actual =
+            classify::build_classifier_context(&snapshot.items().collect::<Vec<_>>(), None);
+        eprintln!(
+            "20MB classifier new snapshot: {copied:?}; total including unlocked conversion: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(expected, actual);
+        let start = std::time::Instant::now();
+        let result = association_context(&shared);
+        eprintln!("20MB association new total: {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        let expected = association_context_from_snapshot(&shared.lock().unwrap());
+        eprintln!("20MB association old single lock: {:?}", start.elapsed());
+        assert_eq!(result, expected);
+        assert!(result.is_some());
+        let mut maximum = std::time::Duration::ZERO;
+        for index in 0..2000 {
+            let conversation = shared.lock().unwrap();
+            let start = std::time::Instant::now();
+            let item = conversation.items[index].clone();
+            drop(conversation);
+            maximum = maximum.max(start.elapsed());
+            std::hint::black_box(item);
+        }
+        eprintln!("20MB measured maximum one-item clone lock scope (10KB items): {maximum:?}");
     }
 
     #[test]

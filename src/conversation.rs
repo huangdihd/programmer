@@ -791,6 +791,13 @@ impl Conversation {
     /// Copy a stable prefix using one-item lock scopes. Conversion and JSON work
     /// must happen on the returned owned value, never under the shared UI lock.
     pub(crate) fn request_snapshot(shared: &std::sync::Mutex<Self>) -> Self {
+        Self::snapshot_with_observer(shared, |_| {})
+    }
+
+    fn snapshot_with_observer(
+        shared: &std::sync::Mutex<Self>,
+        mut copied_item: impl FnMut(usize),
+    ) -> Self {
         loop {
             let (mut snapshot, length, version) = {
                 let conversation = shared.lock().unwrap();
@@ -819,8 +826,11 @@ impl Conversation {
                     break;
                 }
                 snapshot.items.push(conversation.items[index].clone());
+                drop(conversation);
+                copied_item(index);
             }
-            if snapshot.items.len() == length {
+            if snapshot.items.len() == length && shared.lock().unwrap().mutation_version == version
+            {
                 return snapshot;
             }
         }
@@ -1086,6 +1096,71 @@ mod tests {
     use async_openai::types::responses::{
         AssistantRole, FunctionToolCall, OutputMessage, OutputMessageContent, OutputTextContent,
     };
+
+    #[test]
+    fn snapshot_recaptures_rewritten_or_truncated_prefix() {
+        for truncate in [false, true] {
+            let mut conversation = Conversation::new();
+            conversation.add_meta("old", "first");
+            conversation.add_meta("old", "second");
+            let shared = std::sync::Mutex::new(conversation);
+            let mut copies = 0;
+            let snapshot = Conversation::snapshot_with_observer(&shared, |_| {
+                copies += 1;
+                if copies == 1 {
+                    let mut conversation = shared.try_lock().expect("item copy released lock");
+                    if truncate {
+                        conversation.truncate(0);
+                    } else {
+                        conversation.clear();
+                    }
+                    conversation.add_input_message(ApiMessageItem::Input(InputMessage {
+                        role: InputRole::User,
+                        content: vec![InputContent::InputText("rewritten".into())],
+                        status: None,
+                    }));
+                }
+            });
+            assert_eq!(
+                copies, 2,
+                "abandoned prefix followed by one replacement item"
+            );
+            let current = shared.lock().unwrap();
+            assert_eq!(
+                serde_json::to_vec(&snapshot.to_input_param("test", None, None, None)).unwrap(),
+                serde_json::to_vec(&current.to_input_param("test", None, None, None)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_rechecks_version_after_the_last_item() {
+        let mut conversation = Conversation::new();
+        conversation.add_meta("old", "before");
+        let shared = std::sync::Mutex::new(conversation);
+        let mut copies = 0;
+        let snapshot = Conversation::snapshot_with_observer(&shared, |_| {
+            copies += 1;
+            if copies == 1 {
+                let mut conversation = shared.try_lock().unwrap();
+                conversation.items[0] = MessageItem::Compacted {
+                    summary: "replacement".into(),
+                };
+                conversation.mutation_version += 1;
+            }
+        });
+        assert_eq!(copies, 2);
+        assert_eq!(
+            serde_json::to_vec(&snapshot.to_input_param("test", None, None, None)).unwrap(),
+            serde_json::to_vec(
+                &shared
+                    .lock()
+                    .unwrap()
+                    .to_input_param("test", None, None, None)
+            )
+            .unwrap()
+        );
+    }
 
     fn system_text(input: InputParam) -> String {
         let InputParam::Items(items) = input else {

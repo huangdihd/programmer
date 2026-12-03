@@ -140,7 +140,7 @@ impl TurnRunner {
                     ),
                     RunnerPolicy::Llm(p) => {
                         let (light, full) = {
-                            let conv = conversation.lock().unwrap();
+                            let conv = Conversation::request_snapshot(conversation);
                             classify::with_security_context(
                                 classify::build_classifier_context(
                                     &conv.items().collect::<Vec<_>>(),
