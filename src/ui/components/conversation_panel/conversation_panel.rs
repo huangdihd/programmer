@@ -1150,6 +1150,12 @@ impl ConversationPanel {
     }
 
     pub(crate) fn pointer_dragged(&mut self, column: u16, row: u16) {
+        // Terminals re-report a held press on the same cell (touchpad jitter,
+        // button-event tracking). That is not movement: keep the press alive
+        // so release still activates what was pressed.
+        if self.pointer_position == Some((column, row)) {
+            return;
+        }
         self.pointer_moved(column, row);
         self.pointer_pressed = None;
     }
@@ -1481,6 +1487,15 @@ impl ConversationPanel {
 
     /// Mouse dragged with the left button held: extend the selection.
     pub fn selection_drag(&mut self, column: u16, row: u16) {
+        // Same rule as `pointer_dragged`: a drag report on the pressed cell is
+        // not a selection. Otherwise a stationary click would finish as
+        // `Copied` instead of activating the target under the cursor. Once a
+        // drag has started, returning to the anchor must still move the head.
+        if self.selection.as_ref().is_some_and(|selection| {
+            !selection.dragging && selection.screen_anchor == (column, row)
+        }) {
+            return;
+        }
         self.pressed_link = None;
         self.pressed_image = None;
         if let Some(selection) = self.selection.as_mut() {
@@ -2017,17 +2032,18 @@ impl ConversationPanel {
     /// placeholder) until the result arrives.
     pub(crate) fn queue_committed_markdown_jobs(&mut self, items: &[MessageItem], width: u16) {
         // Keep the single worker focused on the response currently arriving.
-        // Historical reflows can wait until the turn boundary; otherwise a
-        // large resize backlog could delay the live reasoning snapshot.
-        // Historical reasoning still needs to reflow when a request is only
-        // connecting. In that state there are no live output items competing
-        // for the worker, and skipping these jobs makes an expand/collapse
-        // click leave the item stuck on the old front snapshot.
+        // While live output items exist, a resize backlog must wait for the
+        // turn boundary, or it could delay the live reasoning snapshot. An
+        // expand/collapse click is a different matter: it is one job, and
+        // skipping it leaves the clicked block stuck on its old front snapshot
+        // until the response finishes — the toggle registers, the screen does
+        // not, and the user keeps clicking. Items without a snapshot stay
+        // deferred; they are mid-reflow after a resize.
         let live_output_started = self
             .receiving_response
             .as_ref()
             .is_some_and(|response| !response.message_item_refs().is_empty());
-        if width == 0 || self.live_markdown_history_keys.is_empty() || live_output_started {
+        if width == 0 || self.live_markdown_history_keys.is_empty() {
             return;
         }
         let generation = self.live_markdown_generation;
@@ -2046,7 +2062,8 @@ impl ConversationPanel {
                 continue;
             }
             let expanded = self.expand_all || self.expanded_items.contains(&index);
-            if self.live_markdown_front.get(key).is_some_and(|snapshot| {
+            let snapshot = self.live_markdown_front.get(key);
+            if snapshot.is_some_and(|snapshot| {
                 let required_revision = self
                     .live_markdown_history_revisions
                     .get(&index)
@@ -2057,6 +2074,10 @@ impl ConversationPanel {
                     && !snapshot.in_progress
                     && snapshot.revision >= required_revision
             }) {
+                continue;
+            }
+            let expansion_toggled = snapshot.is_some_and(|snapshot| snapshot.expanded != expanded);
+            if live_output_started && !expansion_toggled {
                 continue;
             }
             if self.live_markdown_history_last_job.get(&index) == Some(&(width, expanded)) {
@@ -2966,6 +2987,17 @@ mod tests {
     }
 
     #[test]
+    fn dragging_back_to_the_anchor_moves_the_head_back() {
+        let mut panel = ConversationPanel::new();
+        panel.view_area = Rect::new(0, 0, 40, 10);
+        panel.selection_begin(3, 4);
+        let anchor = panel.selection.as_ref().unwrap().anchor;
+        panel.selection_drag(8, 4);
+        panel.selection_drag(3, 4);
+        assert_eq!(panel.selection.as_ref().unwrap().head, anchor);
+    }
+
+    #[test]
     fn stationary_link_keeps_the_pressed_destination_during_streaming() {
         let mut panel = ConversationPanel::new();
         panel.view_area = Rect::new(0, 0, 40, 10);
@@ -3044,6 +3076,86 @@ mod tests {
             panel.live_markdown_history_last_job.get(&0),
             Some(&(80, false))
         );
+    }
+
+    /// A finished front snapshot as the live worker leaves it for a
+    /// committed history item after `commit_live`.
+    fn committed_snapshot(key: &str, width: u16, expanded: bool) -> LiveMarkdownSnapshot {
+        LiveMarkdownSnapshot {
+            key: key.into(),
+            request_id: 1,
+            generation: 1,
+            revision: 0,
+            width,
+            paragraph: Arc::new(Paragraph::new("")),
+            incremental: None,
+            height: 1,
+            copy_buttons: Arc::new(Vec::new()),
+            reasoning_text: None,
+            in_progress: false,
+            expanded,
+        }
+    }
+
+    /// A committed reasoning block at index 0 while a new response is already
+    /// streaming its own reasoning item.
+    fn streaming_panel_with_committed_reasoning() -> (ConversationPanel, Vec<MessageItem>) {
+        let mut panel = ConversationPanel::new();
+        panel
+            .live_markdown_history_keys
+            .insert(0, "generation:1:reasoning:done".into());
+        let mut partial = PartialResponse::new(CancellationToken::new());
+        partial
+            .items
+            .push(Some(OutputItem::Reasoning(ReasoningItem {
+                id: Some("live".into()),
+                summary: Vec::new(),
+                content: None,
+                encrypted_content: None,
+                status: None,
+            })));
+        panel.receiving_response = Some(partial);
+        let items = vec![MessageItem::Output(OutputItem::Reasoning(ReasoningItem {
+            id: Some("done".into()),
+            summary: Vec::new(),
+            content: None,
+            encrypted_content: None,
+            status: None,
+        }))];
+        (panel, items)
+    }
+
+    #[test]
+    fn streaming_still_reflows_a_committed_block_the_user_toggled() {
+        let (mut panel, items) = streaming_panel_with_committed_reasoning();
+        // The front snapshot still shows the block expanded; the click has
+        // already removed it from `expanded_items`.
+        panel.live_markdown_front.insert(
+            "generation:1:reasoning:done".into(),
+            committed_snapshot("generation:1:reasoning:done", 80, true),
+        );
+
+        panel.queue_committed_markdown_jobs(&items, 80);
+
+        assert_eq!(
+            panel.live_markdown_history_last_job.get(&0),
+            Some(&(80, false))
+        );
+    }
+
+    #[test]
+    fn streaming_defers_committed_reflows_the_user_did_not_ask_for() {
+        let (mut panel, items) = streaming_panel_with_committed_reasoning();
+        // A resize invalidated the snapshot; the expansion state is unchanged,
+        // so this is backlog rather than a click waiting for its result.
+        panel.live_markdown_front.insert(
+            "generation:1:reasoning:done".into(),
+            committed_snapshot("generation:1:reasoning:done", 60, false),
+        );
+
+        panel.queue_committed_markdown_jobs(&items, 80);
+
+        assert_eq!(panel.live_markdown_history_last_job.get(&0), None);
     }
 
     #[test]
