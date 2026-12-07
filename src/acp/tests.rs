@@ -1,4 +1,8 @@
 //! ACP wire-level tests using local mock model responses.
+#[path = "background_tests.rs"]
+mod background_tests;
+#[path = "completion_tests.rs"]
+mod completion_tests;
 #[path = "isolation_tests.rs"]
 mod isolation_tests;
 use agent_client_protocol::{Channel, TransportFrame};
@@ -144,7 +148,7 @@ impl Harness {
             assert!(
                 matches!(
                     message["method"].as_str(),
-                    Some("session/update" | "$/cancel_request")
+                    Some("session/update" | "$/cancel_request" | "_programmer/status")
                 ),
                 "unexpected message while waiting for response: {message}"
             );
@@ -536,6 +540,7 @@ done
     harness.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":harness.workspace,"mcpServers":[{"name":"wire","command":"/bin/sh","args":["-c",script,"wire-fixture",harness.workspace.join("mcp.pid")],"env":[]}]}}));
     let created = harness.response(2).await;
     assert!(created.get("error").is_none(), "{created}");
+    wait_for_status(&mut harness, &created["result"]["sessionId"], "mcp", "info").await;
     harness.prompt(&created["result"]["sessionId"]);
     assert_eq!(
         harness.response(3).await["result"]["stopReason"],
@@ -724,6 +729,7 @@ async fn client_http_mcp_server_exposes_tools_to_model() {
     }}));
     let created = harness.response(2).await;
     assert!(created.get("error").is_none(), "{created}");
+    wait_for_status(&mut harness, &created["result"]["sessionId"], "mcp", "info").await;
     harness.prompt(&created["result"]["sessionId"]);
     assert_eq!(
         harness.response(3).await["result"]["stopReason"],
@@ -785,4 +791,149 @@ async fn close_unknown_session_returns_invalid_params() {
     harness.initialize().await;
     harness.send(json!({"jsonrpc":"2.0","id":20,"method":"session/close","params":{"sessionId":"missing-session"}}));
     assert_eq!(harness.response(20).await["error"]["code"], -32602);
+}
+
+async fn wait_for_status(
+    harness: &mut Harness,
+    session: &Value,
+    source: &str,
+    level: &str,
+) -> Value {
+    let matches = |message: &Value| {
+        message["method"] == "_programmer/status"
+            && message["params"]["sessionId"] == *session
+            && message["params"]["source"] == source
+            && message["params"]["level"] == level
+    };
+    if let Some(message) = harness
+        .notifications
+        .iter()
+        .find(|message| matches(message))
+    {
+        return message.clone();
+    }
+    loop {
+        let message = harness.receive().await;
+        let found = matches(&message);
+        harness.notifications.push(message.clone());
+        if found {
+            return message;
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_mcp_reports_idle_status_without_assistant_text() {
+    let mut harness = Harness::new(vec![final_text()]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    harness.initialize().await;
+    harness.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{
+        "cwd":harness.workspace,"mcpServers":[{"type":"http","name":"broken","url":format!("http://{address}/mcp"),"headers":[]}]
+    }}));
+    let created = harness.response(2).await;
+    let session = &created["result"]["sessionId"];
+    let status = wait_for_status(&mut harness, session, "mcp", "warning").await;
+    assert!(
+        status["params"]["message"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
+    assert!(
+        !harness
+            .notifications
+            .iter()
+            .any(|message| message["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+    );
+    harness.prompt(session);
+    assert_eq!(
+        harness.response(3).await["result"]["stopReason"],
+        "end_turn"
+    );
+    let text: String = harness
+        .notifications
+        .iter()
+        .filter(|message| message["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|message| message["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert_eq!(text, "Hello");
+}
+
+#[tokio::test]
+async fn slow_mcp_attaches_between_steps_of_the_same_prompt() {
+    let mut harness = Harness::new(vec![write_call(), final_text()]).await;
+    let (url, server) = crate::mcp::tests::spawn_mock_http_server().await;
+    let target = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let proxy = tokio::spawn(async move {
+        released.await.unwrap();
+        loop {
+            let (mut incoming, _) = listener.accept().await.unwrap();
+            let target = target.clone();
+            tokio::spawn(async move {
+                let mut outgoing = tokio::net::TcpStream::connect(target).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await;
+            });
+        }
+    });
+    struct Fixtures(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>);
+    impl Drop for Fixtures {
+        fn drop(&mut self) {
+            self.0.abort();
+            self.1.abort();
+        }
+    }
+    let _fixtures = Fixtures(server, proxy);
+    harness.initialize().await;
+    harness.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{
+        "cwd":harness.workspace,"mcpServers":[{"type":"http","name":"slow","url":format!("http://{address}/mcp"),"headers":[]}]
+    }}));
+    let created = harness.response(2).await;
+    let session = &created["result"]["sessionId"];
+    harness.prompt(session);
+    let permission = loop {
+        let message = harness.receive().await;
+        if message["method"] == "session/request_permission" {
+            break message;
+        }
+        assert_ne!(
+            message["id"], 3,
+            "prompt ended before permission: {message}"
+        );
+        harness.notifications.push(message);
+    };
+    let first = harness.requests.recv().await.unwrap();
+    assert!(
+        !first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "mcp__slow__echo")
+    );
+    release.send(()).unwrap();
+    wait_for_status(&mut harness, session, "mcp", "info").await;
+    harness.send(json!({"jsonrpc":"2.0","id":permission["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}));
+    assert_eq!(
+        harness.response(3).await["result"]["stopReason"],
+        "end_turn"
+    );
+    let second = harness.requests.recv().await.unwrap();
+    assert!(
+        second["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "mcp__slow__echo"),
+        "missing late MCP tools: {}",
+        second["tools"]
+    );
 }

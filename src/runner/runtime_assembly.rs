@@ -38,8 +38,14 @@ pub(crate) struct RuntimeAssembly {
     pub tasks: crate::tasks::TaskManager,
     pub activated_skills: Vec<String>,
     pub provider_manager: crate::providers::ProviderManager,
+    pub startup_warnings: Vec<String>,
+    pub(crate) tool_state: RuntimeTools,
+}
+
+pub(crate) struct RuntimeTools {
     tool_providers: Vec<Arc<dyn ToolProvider>>,
     child_runtime: crate::agents::AgentRuntime,
+    agents: crate::agents::AgentManager,
     agent_provider_index: usize,
     mcp_provider_index: Option<usize>,
 }
@@ -241,8 +247,15 @@ impl RuntimeAssembly {
         .build_with_providers();
         let agent_provider_index = tool_providers.len() - 1;
         runner.team_inbox = Some((agents.clone(), None));
-        for pattern in runner.set_tool_filter(tool_filter) {
-            eprintln!("warning: tool pattern '{pattern}' matches no available tools");
+        let startup_warnings: Vec<_> = runner
+            .set_tool_filter(tool_filter)
+            .into_iter()
+            .map(|pattern| format!("tool pattern '{pattern}' matches no available tools"))
+            .collect();
+        if matches!(startup, RuntimeStartup::DiscoverAndConnect) {
+            for warning in &startup_warnings {
+                eprintln!("warning: {warning}");
+            }
         }
 
         Ok(Self {
@@ -254,22 +267,47 @@ impl RuntimeAssembly {
             model,
             skill_prompt,
             initialization_prompt,
-            agents,
+            agents: agents.clone(),
             memory_enabled: config.memory.enabled,
             todos: todo_store,
             tasks,
             activated_skills,
             provider_manager,
-            tool_providers,
-            child_runtime,
-            agent_provider_index,
-            mcp_provider_index,
+            startup_warnings,
+            tool_state: RuntimeTools {
+                tool_providers,
+                child_runtime,
+                agents: agents.clone(),
+                agent_provider_index,
+                mcp_provider_index,
+            },
         })
     }
 
-    /// Attach a completed background connection at an idle turn boundary. Both
-    /// the parent registry and subsequently spawned children see the same MCP.
     pub(crate) fn install_mcp(&mut self, manager: Arc<crate::mcp::McpManager>) {
+        self.runner.tools = self.tool_state.install_mcp(manager);
+    }
+
+    pub(crate) fn configure_children(
+        &mut self,
+        configure: impl FnOnce(&mut crate::agents::AgentRuntime),
+    ) {
+        self.runner.tools = self.tool_state.configure_children(configure);
+    }
+}
+
+impl RuntimeTools {
+    #[cfg(test)]
+    pub(crate) fn child_runtime(&self) -> crate::agents::AgentRuntime {
+        self.child_runtime.clone()
+    }
+
+    /// Attach a completed background connection at a model request boundary. Both
+    /// the parent registry and subsequently spawned children see the same MCP.
+    pub(crate) fn install_mcp(
+        &mut self,
+        manager: Arc<crate::mcp::McpManager>,
+    ) -> Arc<crate::tools::provider::ToolRegistry> {
         self.child_runtime.mcp_manager = Some(manager.clone());
         let provider = Arc::new(crate::tools::provider::McpToolProvider::new(manager));
         if let Some(index) = self.mcp_provider_index {
@@ -278,22 +316,22 @@ impl RuntimeAssembly {
             self.mcp_provider_index = Some(self.tool_providers.len());
             self.tool_providers.push(provider);
         }
-        self.configure_children(|_| {});
+        self.configure_children(|_| {})
     }
 
     /// Keep future child agents synchronized with frontend model/policy changes.
     pub(crate) fn configure_children(
         &mut self,
         configure: impl FnOnce(&mut crate::agents::AgentRuntime),
-    ) {
+    ) -> Arc<crate::tools::provider::ToolRegistry> {
         configure(&mut self.child_runtime);
         self.tool_providers[self.agent_provider_index] = Arc::new(AgentToolProvider::new(
             self.agents.clone(),
             self.child_runtime.clone(),
         ));
-        self.runner.tools = Arc::new(crate::tools::provider::ToolRegistry::new(
+        Arc::new(crate::tools::provider::ToolRegistry::new(
             self.tool_providers.clone(),
-        ));
+        ))
     }
 }
 
@@ -365,18 +403,23 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(runtime.child_runtime.mcp_manager.is_none());
-        assert!(runtime.mcp_provider_index.is_none());
+        assert!(runtime.tool_state.child_runtime.mcp_manager.is_none());
+        assert!(runtime.tool_state.mcp_provider_index.is_none());
         assert_eq!(runtime.conversation.lock().unwrap().workspace(), workspace);
         let manager = connect_mcp(&configuration.mcp_servers, &workspace)
             .await
             .unwrap();
         runtime.install_mcp(manager.clone());
-        let provider_count = runtime.tool_providers.len();
+        let provider_count = runtime.tool_state.tool_providers.len();
         runtime.install_mcp(manager.clone());
-        assert_eq!(runtime.tool_providers.len(), provider_count);
+        assert_eq!(runtime.tool_state.tool_providers.len(), provider_count);
         assert!(Arc::ptr_eq(
-            runtime.child_runtime.mcp_manager.as_ref().unwrap(),
+            runtime
+                .tool_state
+                .child_runtime
+                .mcp_manager
+                .as_ref()
+                .unwrap(),
             &manager
         ));
         assert!(

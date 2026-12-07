@@ -4,6 +4,7 @@
 //! ACP owns the wire; the shared runner owns agent execution.
 mod input;
 mod runtime;
+mod status;
 mod surface;
 
 use std::collections::HashMap;
@@ -23,6 +24,7 @@ struct Session {
     cwd: PathBuf,
     active: Mutex<Option<CancellationToken>>,
     idle: tokio::sync::Notify,
+    status_cancel: CancellationToken,
 }
 
 struct State {
@@ -31,6 +33,7 @@ struct State {
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
     workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     elicitation: std::sync::atomic::AtomicBool,
+    shutdown: CancellationToken,
 }
 
 impl State {
@@ -47,6 +50,7 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         for session in self.sessions.lock().unwrap().values() {
+            session.status_cancel.cancel();
             if let Some(cancel) = session.active.lock().unwrap().as_ref() {
                 cancel.cancel();
             }
@@ -71,6 +75,7 @@ async fn serve(
         sessions: Mutex::new(HashMap::new()),
         workers: Mutex::new(Vec::new()),
         elicitation: std::sync::atomic::AtomicBool::new(false),
+        shutdown: CancellationToken::new(),
     });
     let initialize_state = state.clone();
     let new_state = state.clone();
@@ -83,7 +88,7 @@ async fn serve(
     let result = Agent
         .v1()
         .on_receive_request(
-            async move |request: InitializeRequest, responder, _connection| {
+            async move |request: InitializeRequest, responder, connection| {
                 initialize_state.elicitation.store(
                     request
                         .client_capabilities
@@ -98,6 +103,7 @@ async fn serve(
                             .protocol_version
                             .min(agent_client_protocol::schema::ProtocolVersion::V1),
                     )
+                    .meta(status::advertisement())
                     .agent_capabilities(
                         AgentCapabilities::new()
                             .load_session(true)
@@ -109,7 +115,9 @@ async fn serve(
                                 PromptCapabilities::new().image(true).embedded_context(true),
                             ),
                     ),
-                )
+                )?;
+                status::StatusNotification::new(None, "acp", "info", "ACP connection initialized.")
+                    .send(&connection)
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -140,12 +148,19 @@ async fn serve(
                                 let _ = runtime.shutdown().await;
                                 return;
                             }
+                            let status_cancel = spawn_background_status(
+                                &state,
+                                &runtime,
+                                id.clone(),
+                                connection.clone(),
+                            );
                             let configuration = runtime.discovery_configuration();
                             let session = Arc::new(Session {
                                 runtime: tokio::sync::Mutex::new(runtime),
                                 cwd: request.cwd,
                                 active: Mutex::new(None),
                                 idle: tokio::sync::Notify::new(),
+                                status_cancel,
                             });
                             state
                                 .sessions
@@ -156,6 +171,15 @@ async fn serve(
                             let discovery = tokio::spawn(async move {
                                 let providers =
                                     crate::providers::ProviderManager::new(&configuration).await;
+                                for error in &providers.startup_errors {
+                                    let _ = status::StatusNotification::new(
+                                        Some(id.clone()),
+                                        "models",
+                                        "warning",
+                                        error,
+                                    )
+                                    .send(&connection);
+                                }
                                 let mut runtime = session.runtime.lock().await;
                                 runtime.apply_discovery(providers);
                                 let _ = connection.send_notification(SessionNotification::new(
@@ -168,6 +192,13 @@ async fn serve(
                             state.workers.lock().unwrap().push(discovery);
                         }
                         Err(error) => {
+                            let _ = status::StatusNotification::new(
+                                None,
+                                "session",
+                                "error",
+                                error.to_string(),
+                            )
+                            .send(&connection);
                             let _ = responder.respond_with_error(
                                 Error::internal_error().data(error.to_string()),
                             );
@@ -205,6 +236,13 @@ async fn serve(
                     let runtime = match result {
                         Ok(runtime) => runtime,
                         Err(error) => {
+                            let _ = status::StatusNotification::new(
+                                Some(request.session_id.clone()),
+                                "session",
+                                "error",
+                                error.to_string(),
+                            )
+                            .send(&connection);
                             let _ = responder.respond_with_error(
                                 Error::invalid_params().data(error.to_string()),
                             );
@@ -244,12 +282,19 @@ async fn serve(
                     let response = LoadSessionResponse::new()
                         .modes(runtime.modes())
                         .config_options(runtime.config_options());
+                    let status_cancel = spawn_background_status(
+                        &state,
+                        &runtime,
+                        request.session_id.clone(),
+                        connection.clone(),
+                    );
                     let configuration = runtime.discovery_configuration();
                     let session = Arc::new(Session {
                         runtime: tokio::sync::Mutex::new(runtime),
                         cwd: request.cwd,
                         active: Mutex::new(None),
                         idle: tokio::sync::Notify::new(),
+                        status_cancel,
                     });
                     state
                         .sessions
@@ -260,6 +305,15 @@ async fn serve(
                     let discovery = tokio::spawn(async move {
                         let providers =
                             crate::providers::ProviderManager::new(&configuration).await;
+                        for error in &providers.startup_errors {
+                            let _ = status::StatusNotification::new(
+                                Some(request.session_id.clone()),
+                                "models",
+                                "warning",
+                                error,
+                            )
+                            .send(&connection);
+                        }
                         let mut runtime = session.runtime.lock().await;
                         runtime.apply_discovery(providers);
                         let _ = connection.send_notification(SessionNotification::new(
@@ -403,6 +457,11 @@ async fn serve(
                                         bridge_cancel.cancel();
                                     }
                                 }
+                                SurfaceMessage::Status(status) => {
+                                    if status.send(&connection).is_err() {
+                                        bridge_cancel.cancel();
+                                    }
+                                }
                                 SurfaceMessage::Elicitation { request, response } => {
                                     let connection = connection.clone();
                                     let cancel = bridge_cancel.clone();
@@ -474,7 +533,7 @@ async fn serve(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: CloseSessionRequest, responder, _connection| {
+            async move |request: CloseSessionRequest, responder, connection| {
                 let session = close_state
                     .sessions
                     .lock()
@@ -487,6 +546,7 @@ async fn serve(
                 if let Some(cancel) = session.active.lock().unwrap().as_ref() {
                     cancel.cancel();
                 }
+                session.status_cancel.cancel();
                 let worker = tokio::spawn(async move {
                     // A prompt reserves `active` before its worker acquires the runtime.
                     // Wait for that reservation too, not just the runtime mutex.
@@ -500,6 +560,15 @@ async fn serve(
                     let result = {
                         let mut runtime = session.runtime.lock().await;
                         let shutdown = runtime.shutdown().await;
+                        for notice in runtime.background_status().drain_statuses() {
+                            let _ = status::StatusNotification::new(
+                                Some(request.session_id.clone()),
+                                notice.source,
+                                notice.level,
+                                notice.message,
+                            )
+                            .send(&connection);
+                        }
                         let saved = runtime.persist();
                         shutdown.and(saved)
                     };
@@ -533,7 +602,9 @@ async fn serve(
         )
         .connect_to(transport)
         .await;
+    state.shutdown.cancel();
     for session in state.sessions.lock().unwrap().values() {
+        session.status_cancel.cancel();
         if let Some(cancel) = session.active.lock().unwrap().as_ref() {
             cancel.cancel();
         }
@@ -558,8 +629,62 @@ async fn serve(
         if let Err(error) = runtime.persist() {
             cleanup_error.get_or_insert_with(|| Error::internal_error().data(error.to_string()));
         }
+        for notice in runtime.background_status().drain_statuses() {
+            status::StatusNotification::new(
+                Some(SessionId::new(runtime.session_id().to_owned())),
+                notice.source,
+                notice.level,
+                notice.message,
+            )
+            .log();
+        }
     }
     result.and(cleanup_error.map_or(Ok(()), Err))
+}
+
+fn spawn_background_status(
+    state: &State,
+    runtime: &AcpRuntime,
+    session_id: SessionId,
+    connection: agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Client>,
+) -> CancellationToken {
+    let background = runtime.background_status();
+    let shutdown = state.shutdown.clone();
+    let cancel = CancellationToken::new();
+    let worker_cancel = cancel.clone();
+    let worker = tokio::spawn(async move {
+        loop {
+            if worker_cancel.is_cancelled() || shutdown.is_cancelled() {
+                break;
+            }
+            let mut disconnected = false;
+            for notice in background.drain_statuses() {
+                let status = status::StatusNotification::new(
+                    Some(session_id.clone()),
+                    notice.source,
+                    notice.level,
+                    notice.message,
+                );
+                if disconnected {
+                    status.log();
+                } else {
+                    disconnected = status.send(&connection).is_err();
+                }
+            }
+            if disconnected {
+                return;
+            }
+            if worker_cancel
+                .wait_or(tokio::time::sleep(std::time::Duration::from_millis(50)))
+                .await
+                .is_none()
+            {
+                break;
+            }
+        }
+    });
+    state.workers.lock().unwrap().push(worker);
+    cancel
 }
 
 fn expand_prompt(

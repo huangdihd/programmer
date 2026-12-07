@@ -21,6 +21,7 @@ use crate::tool_outcome::CallInterruption;
 /// fails closed; the runner never interprets transport failure as consent.
 pub(super) enum SurfaceMessage {
     Notification(acp::SessionNotification),
+    Status(super::status::StatusNotification),
     Elicitation {
         request: acp::CreateElicitationRequest,
         response: oneshot::Sender<acp::CreateElicitationResponse>,
@@ -88,6 +89,28 @@ impl AcpSurface {
             compactor: None,
             todos: None,
         }
+    }
+
+    fn status(&self, source: &str, level: &str, message: &str) {
+        let _ = self.sender.send(SurfaceMessage::Status(
+            super::status::StatusNotification::new(
+                Some(self.session_id.clone()),
+                source,
+                level,
+                message,
+            ),
+        ));
+    }
+
+    fn compaction_status(&self, phase: &str, error: Option<&str>) {
+        let detail = error.map(|error| format!(": {error}")).unwrap_or_default();
+        let message = format!("Context compaction {phase}{detail}");
+        self.status(
+            "compaction",
+            if error.is_some() { "error" } else { "info" },
+            &message,
+        );
+        self.text(&format!("\n[Programmer] {message}\n"), true);
     }
 
     pub(super) fn with_skill_prompt(mut self, skill_prompt: Option<String>) -> Self {
@@ -495,11 +518,7 @@ impl AgentSurface for AcpSurface {
                     &self.conversation,
                     &self.cancel,
                     |phase, error| {
-                        let detail = error.map(|error| format!(": {error}")).unwrap_or_default();
-                        self.text(
-                            &format!("\n[Programmer] Context compaction {phase}{detail}\n"),
-                            true,
-                        );
+                        self.compaction_status(phase, error);
                     },
                 )
                 .await?;
@@ -602,7 +621,16 @@ impl AgentSurface for AcpSurface {
             RunnerEvent::ResponseCommitted
             | RunnerEvent::ResponseAborted { .. }
             | RunnerEvent::UsageSafePoint { .. } => self.flush(),
-            RunnerEvent::Notice(text) => self.text(&format!("\n[Programmer] {text}\n"), false),
+            RunnerEvent::Notice("Waiting for active sub-agents to finish.") => {
+                self.status("agent", "info", "Waiting for active sub-agents to finish.");
+                self.text(
+                    "\n[Programmer] Waiting for active sub-agents to finish.\n",
+                    true,
+                );
+            }
+            RunnerEvent::Notice(text) => {
+                self.status("runner", "warning", text);
+            }
             _ => {}
         }
     }
@@ -719,6 +747,59 @@ mod tests {
             PathBuf::from("/project"),
         );
         (surface, receiver)
+    }
+
+    #[test]
+    fn operational_notice_is_status_but_waiting_is_thought() {
+        let (surface, mut receiver) = setup();
+        surface.on_event(RunnerEvent::Notice("MCP startup failed"));
+        let SurfaceMessage::Status(status) = receiver.try_recv().unwrap() else {
+            panic!("diagnostic must not become assistant text");
+        };
+        let payload = serde_json::to_value(status).unwrap();
+        assert_eq!(payload["sessionId"], "test");
+        assert_eq!(payload["message"], "MCP startup failed");
+        assert!(receiver.try_recv().is_err());
+
+        surface.on_event(RunnerEvent::Notice(
+            "Waiting for active sub-agents to finish.",
+        ));
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            SurfaceMessage::Status(_)
+        ));
+        let SurfaceMessage::Notification(notification) = receiver.try_recv().unwrap() else {
+            panic!("waiting remains a thought");
+        };
+        assert!(matches!(
+            notification.update,
+            acp::SessionUpdate::AgentThoughtChunk(_)
+        ));
+    }
+
+    #[test]
+    fn compaction_status_preserves_thought_for_success_and_failure() {
+        for error in [None, Some("provider offline")] {
+            let (surface, mut receiver) = setup();
+            surface.compaction_status("finished", error);
+            let SurfaceMessage::Status(status) = receiver.try_recv().unwrap() else {
+                panic!("compaction needs a dedicated status");
+            };
+            let payload = serde_json::to_value(status).unwrap();
+            assert_eq!(payload["source"], "compaction");
+            assert_eq!(
+                payload["level"],
+                if error.is_some() { "error" } else { "info" }
+            );
+            let SurfaceMessage::Notification(notification) = receiver.try_recv().unwrap() else {
+                panic!("compaction remains a thought");
+            };
+            assert!(matches!(
+                notification.update,
+                acp::SessionUpdate::AgentThoughtChunk(_)
+            ));
+            assert!(receiver.try_recv().is_err());
+        }
     }
 
     fn call() -> FunctionToolCall {

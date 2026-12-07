@@ -426,11 +426,19 @@ impl TurnRunner {
         unmatched
     }
 
+    #[cfg(test)]
     pub(crate) fn available_tools(&self) -> Vec<async_openai::types::responses::Tool> {
+        self.available_tools_from(&self.tools)
+    }
+
+    fn available_tools_from(
+        &self,
+        tools: &crate::tools::provider::ToolRegistry,
+    ) -> Vec<async_openai::types::responses::Tool> {
         if self.team_inbox.as_ref().is_none_or(|(manager, id)| {
             id.is_none_or(|id| manager.current_tool_filter(id).is_none())
         }) {
-            return self.tool_filter.select(self.tools.tools());
+            return self.tool_filter.select(tools.tools());
         }
         let filter = self
             .step_tool_filter
@@ -438,7 +446,7 @@ impl TurnRunner {
             .unwrap()
             .clone()
             .unwrap_or_else(|| self.tool_filter.clone());
-        self.tools
+        tools
             .tools()
             .into_iter()
             .filter(|tool| match tool {
@@ -474,7 +482,19 @@ impl TurnRunner {
         cancel: &CancellationToken,
         surface: &dyn AgentSurface,
     ) -> Result<TurnResult, RunnerError> {
-        self.run_turn_inner(conversation, cancel, surface, None)
+        self.run_turn_inner(conversation, cancel, surface, None, None)
+            .await
+    }
+
+    /// Snapshot frontend updates before each model request, never mid-tool batch.
+    pub(crate) async fn run_turn_with_boundary(
+        &self,
+        conversation: &Mutex<Conversation>,
+        cancel: &CancellationToken,
+        surface: &dyn AgentSurface,
+        boundary: &mut (dyn FnMut() -> Arc<crate::tools::provider::ToolRegistry> + Send),
+    ) -> Result<TurnResult, RunnerError> {
+        self.run_turn_inner(conversation, cancel, surface, None, Some(boundary))
             .await
     }
 
@@ -487,8 +507,14 @@ impl TurnRunner {
         checkpoint: RunnerCheckpoint,
         answer: String,
     ) -> Result<TurnResult, RunnerError> {
-        self.run_turn_inner(conversation, cancel, surface, Some((checkpoint, answer)))
-            .await
+        self.run_turn_inner(
+            conversation,
+            cancel,
+            surface,
+            Some((checkpoint, answer)),
+            None,
+        )
+        .await
     }
 
     async fn run_turn_inner(
@@ -497,6 +523,9 @@ impl TurnRunner {
         cancel: &CancellationToken,
         surface: &dyn AgentSurface,
         resume: Option<(RunnerCheckpoint, String)>,
+        mut boundary: Option<
+            &mut (dyn FnMut() -> Arc<crate::tools::provider::ToolRegistry> + Send),
+        >,
     ) -> Result<TurnResult, RunnerError> {
         if resume.is_none() {
             conversation.lock().unwrap().recalled_memories = Some(0);
@@ -611,6 +640,9 @@ impl TurnRunner {
                     );
                 }
             }
+            let tools = boundary
+                .as_mut()
+                .map_or_else(|| self.tools.clone(), |boundary| boundary());
             let skill_prompt = surface.skill_prompt();
             let req = {
                 let ctx = request::SystemContext {
@@ -627,7 +659,7 @@ impl TurnRunner {
                     &snapshot,
                     &ctx,
                     self.model_name.clone(),
-                    self.available_tools(),
+                    self.available_tools_from(&tools),
                 )
             };
             surface.on_event(RunnerEvent::Phase(RunnerPhase::Streaming));
@@ -820,8 +852,15 @@ impl TurnRunner {
                     post_edit_reminder_added,
                     programmer_md_edited,
                 );
-                self.run_suspendable_batch(conversation, cancel, surface, &mut checkpoint, None)
-                    .await?;
+                self.run_suspendable_batch_with_tools(
+                    conversation,
+                    cancel,
+                    surface,
+                    &mut checkpoint,
+                    None,
+                    &tools,
+                )
+                .await?;
                 post_edit_reminder_added = checkpoint.post_edit_reminder_added;
                 programmer_md_edited = checkpoint.programmer_md_edited;
                 continue;
@@ -859,7 +898,9 @@ impl TurnRunner {
                 .await?;
             }
 
-            let outputs = self.run_calls(conversation, calls, cancel, surface).await;
+            let outputs = self
+                .run_calls_with_tools(conversation, calls, cancel, surface, &tools)
+                .await;
             match outputs {
                 Some(outputs) => {
                     let edited = outputs
@@ -924,12 +965,25 @@ impl TurnRunner {
     /// `None` if cancelled). Interactive tools are pre-denied before
     /// classification when the surface has no UI, so they cannot block forever
     /// on a dead answer channel.
+    #[cfg(test)]
     async fn run_calls(
         &self,
         conversation: &Mutex<Conversation>,
         calls: Vec<FunctionToolCall>,
         cancel: &CancellationToken,
         surface: &dyn AgentSurface,
+    ) -> Option<Vec<crate::tools::ToolOutput>> {
+        self.run_calls_with_tools(conversation, calls, cancel, surface, &self.tools)
+            .await
+    }
+
+    async fn run_calls_with_tools(
+        &self,
+        conversation: &Mutex<Conversation>,
+        calls: Vec<FunctionToolCall>,
+        cancel: &CancellationToken,
+        surface: &dyn AgentSurface,
+        tools: &Arc<crate::tools::provider::ToolRegistry>,
     ) -> Option<Vec<crate::tools::ToolOutput>> {
         // Interactive tools need a front-end to answer them. A surface that
         // provides a question endpoint (the TUI) can; without one (headless),
@@ -950,9 +1004,9 @@ impl TurnRunner {
             if !self.permits_step_tool(&filter, &call.name) {
                 let reason = format!("tool not available in this run: {}", call.name);
                 denied.push(classify::invalid_tool_call_output(&call, &reason));
-            } else if let Err(reason) = self.tools.validate(&call) {
+            } else if let Err(reason) = tools.validate(&call) {
                 denied.push(classify::invalid_tool_call_output(&call, &reason));
-            } else if self.tools.requires_interaction(&call.name) && questions.is_none() {
+            } else if tools.requires_interaction(&call.name) && questions.is_none() {
                 denied.push(classify::approval_unavailable_output(
                     &call,
                     surface.approval_unavailable_context(),
@@ -969,7 +1023,7 @@ impl TurnRunner {
         let mut auto_allowed: Vec<FunctionToolCall> = Vec::new();
         let mut to_classify: Vec<FunctionToolCall> = Vec::new();
         for call in classifiable {
-            match self.tools.approval(&call.name, &call.arguments) {
+            match tools.approval(&call.name, &call.arguments) {
                 crate::tools::provider::ToolApproval::AutoApprove => auto_allowed.push(call),
                 crate::tools::provider::ToolApproval::Classify => to_classify.push(call),
             }
@@ -991,7 +1045,7 @@ impl TurnRunner {
                     let items: Vec<&MessageItem> = snapshot.items().collect();
                     classify::with_security_context(
                         classify::build_classifier_context(&items, snapshot.delegated_task_index),
-                        &self.tools.security_context(),
+                        &tools.security_context(),
                     )
                 };
                 let ctx = crate::classifier::ClassifyContext {
@@ -1052,7 +1106,7 @@ impl TurnRunner {
             cancel.clone(),
             surface.approval_label(),
             questions.unwrap_or_default(),
-            self.tools.clone(),
+            tools.clone(),
             op_id,
             surface,
         )

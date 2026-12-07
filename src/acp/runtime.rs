@@ -32,7 +32,7 @@ pub(crate) struct AcpRuntime {
     tasks: crate::tasks::TaskManager,
     mcp_updates: tokio::sync::mpsc::UnboundedReceiver<crate::mcp::McpManager>,
     mcp_manager: crate::mcp::McpManager,
-    task_events: tokio::sync::mpsc::UnboundedReceiver<crate::tasks::TaskLifecycleEvent>,
+    background: BackgroundStatus,
     security: Arc<crate::security::SecurityHandle>,
     activated_skills: Vec<String>,
     mode: WorkMode,
@@ -43,7 +43,100 @@ pub(crate) struct AcpRuntime {
     skills: crate::skills::SkillRegistry,
 }
 
+pub(crate) struct BackgroundNotice {
+    pub source: &'static str,
+    pub level: &'static str,
+    pub message: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct BackgroundStatus {
+    state: Arc<Mutex<BackgroundState>>,
+    notices: Arc<Mutex<Vec<BackgroundNotice>>>,
+    agents: crate::agents::AgentManager,
+}
+
+struct BackgroundState {
+    task_events: tokio::sync::mpsc::UnboundedReceiver<crate::tasks::TaskLifecycleEvent>,
+    pending_tasks: Vec<crate::tasks::TaskLifecycleEvent>,
+    reported_agents: HashSet<(u64, std::time::Duration)>,
+}
+
+impl BackgroundStatus {
+    pub(crate) fn drain_statuses(&self) -> Vec<BackgroundNotice> {
+        let mut notices = std::mem::take(&mut *self.notices.lock().unwrap());
+        let mut state = self.state.lock().unwrap();
+        while let Ok(event) = state.task_events.try_recv() {
+            if event.new_status == crate::tasks::TaskStatus::Running {
+                continue;
+            }
+            notices.push(BackgroundNotice {
+                source: "task",
+                level: "info",
+                message: format!(
+                    "Task #{} ({}) {}.",
+                    event.task_id,
+                    event.name,
+                    event.new_status.label()
+                ),
+            });
+            state.pending_tasks.push(event);
+        }
+        for agent in self.agents.snapshot_all() {
+            if agent.status.is_terminal() && state.reported_agents.insert((agent.id, agent.elapsed))
+            {
+                notices.push(BackgroundNotice {
+                    source: "agent",
+                    level: "info",
+                    message: format!(
+                        "Sub-agent #{} ({}) {}.",
+                        agent.id,
+                        agent.name,
+                        agent.status.label()
+                    ),
+                });
+            }
+        }
+        notices
+    }
+
+    fn append_completions(&self, conversation: &Mutex<Conversation>) {
+        // Collect events even when the idle status pump has not polled yet.
+        let notices = self.drain_statuses();
+        self.notices.lock().unwrap().extend(notices);
+        let events = std::mem::take(&mut self.state.lock().unwrap().pending_tasks);
+        for event in events {
+            if !event.should_notify_agent() {
+                continue;
+            }
+            conversation.lock().unwrap().add_meta("Background task", format!(
+                "[Runtime note, not written by the user] Task #{} ({}) {:?}; exit code {:?}.\n{}\n{}",
+                event.task_id, event.name, event.new_status, event.exit_code, event.stdout_tail, event.stderr_tail,
+            ));
+        }
+        for agent in self.agents.snapshot_all() {
+            if !agent.status.is_terminal() || !self.agents.should_notify_parent(agent.id) {
+                continue;
+            }
+            conversation.lock().unwrap().add_meta(
+                "Sub-agent",
+                format!(
+                    "[Runtime note, not written by the user] Sub-agent #{} ({}) {}.\n{}",
+                    agent.id,
+                    agent.name,
+                    agent.status.label(),
+                    agent.result.unwrap_or_default(),
+                ),
+            );
+            self.agents.consume_notification(agent.id);
+        }
+    }
+}
+
 impl AcpRuntime {
+    pub(crate) fn background_status(&self) -> BackgroundStatus {
+        self.background.clone()
+    }
     #[cfg(test)]
     pub(crate) fn test_runner(&self) -> &crate::runner::TurnRunner {
         &self.assembly.runner
@@ -206,6 +299,18 @@ impl AcpRuntime {
         // Each server connects independently; slow handshakes cannot hide tools
         // from servers that are already ready.
         let (mcp_sender, mcp_updates) = tokio::sync::mpsc::unbounded_channel();
+        let notices = Arc::new(Mutex::new(
+            assembly
+                .startup_warnings
+                .iter()
+                .map(|message| BackgroundNotice {
+                    source: "startup",
+                    level: "warning",
+                    message: message.clone(),
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let startup_notices = notices.clone();
         let mcp_startup = if config.mcp_servers.is_empty() {
             None
         } else {
@@ -226,6 +331,18 @@ impl AcpRuntime {
                     })
                     .collect();
                 while let Some(manager) = pending.next().await {
+                    let mut notices = startup_notices.lock().unwrap();
+                    for error in &manager.startup_errors {
+                        notices.push(BackgroundNotice {
+                            source: "mcp",
+                            level: "warning",
+                            message: error.clone(),
+                        });
+                    }
+                    if manager.startup_errors.is_empty() {
+                        notices.push(BackgroundNotice { source: "mcp", level: "info", message: "MCP server connected; tools will be available at the next model request.".into() });
+                    }
+                    drop(notices);
                     if mcp_sender.send(manager).is_err() {
                         break;
                     }
@@ -237,7 +354,21 @@ impl AcpRuntime {
         let mut runtime = Self {
             mcp_updates,
             mcp_manager: crate::mcp::McpManager::default(),
-            task_events,
+            background: BackgroundStatus {
+                state: Arc::new(Mutex::new(BackgroundState {
+                    task_events,
+                    pending_tasks: Vec::new(),
+                    reported_agents: assembly
+                        .agents
+                        .snapshot_all()
+                        .into_iter()
+                        .filter(|agent| agent.status.is_terminal())
+                        .map(|agent| (agent.id, agent.elapsed))
+                        .collect(),
+                })),
+                notices,
+                agents: assembly.agents.clone(),
+            },
             conversation: assembly.conversation.clone(),
             skill_prompt: assembly.skill_prompt.clone(),
             compactor: assembly.compactor.clone(),
@@ -461,6 +592,7 @@ impl AcpRuntime {
     }
 
     pub(crate) async fn shutdown(&self) -> Result<()> {
+        self.queue_for_dream();
         if let Some(startup) = &self.mcp_startup {
             startup.abort();
         }
@@ -476,6 +608,34 @@ impl AcpRuntime {
         agents.and(tasks).map_err(|error| eyre!(error))
     }
 
+    fn queue_for_dream(&self) {
+        self.queue_for_dream_with(crate::memory::MemoryManager::for_workspace);
+    }
+
+    fn queue_for_dream_with(
+        &self,
+        manager: impl FnOnce(&std::path::Path) -> Result<crate::memory::MemoryManager, String>,
+    ) {
+        if !self.assembly.memory_enabled {
+            return;
+        }
+        let items = self
+            .conversation
+            .lock()
+            .unwrap()
+            .items()
+            .cloned()
+            .collect::<Vec<_>>();
+        let transcript = crate::app::dream_transcript(&items);
+        if transcript.trim().is_empty() {
+            return;
+        }
+        let workspace = self.security.snapshot().workspace_path().to_path_buf();
+        if let Ok(manager) = manager(&workspace) {
+            let _ = manager.enqueue_dream(self.session_id(), &transcript);
+        }
+    }
+
     pub(crate) fn session_id(&self) -> &str {
         &self.session.snapshot.uuid
     }
@@ -485,22 +645,7 @@ impl AcpRuntime {
         surface: &dyn AgentSurface,
         cancel: CancellationToken,
     ) -> Result<TurnResult, RunnerError> {
-        if let Some(startup) = self.mcp_startup.as_mut() {
-            // Give fast local servers one short readiness window. A remote
-            // handshake may continue in the background across prompt turns.
-            if let Ok(result) = cancel
-                .wait_or(tokio::time::timeout(
-                    std::time::Duration::from_millis(100),
-                    startup,
-                ))
-                .await
-                .ok_or(RunnerError::Cancelled)?
-            {
-                self.mcp_startup = None;
-                result.map_err(|error| runtime_error(format!("MCP startup failed: {error}")))?;
-            }
-        }
-        self.apply_mcp_updates(surface);
+        self.apply_mcp_updates();
         if self.diagnostics_enabled
             && self
                 .assembly
@@ -529,11 +674,7 @@ impl AcpRuntime {
         }
         self.drain_agent_completions();
         self.assembly.agents.parent_started();
-        let mut result = self
-            .assembly
-            .runner
-            .run_turn(&self.conversation, &cancel, surface)
-            .await;
+        let mut result = self.run_at_boundaries(surface, &cancel).await;
         if result.is_ok()
             && let Err(error) = self.wait_for_agents(surface, &cancel).await
         {
@@ -545,23 +686,19 @@ impl AcpRuntime {
             result = Err(error);
         }
         self.assembly.agents.parent_finished();
-        if cancel.is_cancelled() {
+        if result.is_err() || cancel.is_cancelled() {
             self.assembly.agents.cancel_all();
-            if let Err(error) = self.assembly.agents.shutdown().await {
+            if let Err(error) = self.assembly.agents.cancel_and_reap().await {
                 surface.on_event(crate::runner::RunnerEvent::Notice(&error));
             }
         }
-        self.apply_mcp_updates(surface);
-        self.drain_agent_completions();
+        self.apply_mcp_updates();
         result
     }
 
-    fn apply_mcp_updates(&mut self, surface: &dyn AgentSurface) {
+    fn apply_mcp_updates(&mut self) {
         let mut changed = false;
         while let Ok(manager) = self.mcp_updates.try_recv() {
-            for error in &manager.startup_errors {
-                surface.on_event(crate::runner::RunnerEvent::Notice(error));
-            }
             self.mcp_manager.merge(manager);
             changed = true;
         }
@@ -630,12 +767,9 @@ impl AcpRuntime {
                     status: Some(OutputStatus::Completed),
                 }),
             );
-            self.apply_mcp_updates(surface);
+            self.apply_mcp_updates();
             self.assembly.agents.parent_started();
-            self.assembly
-                .runner
-                .run_turn(&self.conversation, cancel, surface)
-                .await?;
+            self.run_at_boundaries(surface, cancel).await?;
             self.wait_for_agents(surface, cancel).await?;
             self.drain_agent_completions();
             self.persist()
@@ -651,33 +785,38 @@ impl AcpRuntime {
     }
 
     fn drain_agent_completions(&mut self) {
-        while let Ok(event) = self.task_events.try_recv() {
-            if event.new_status == crate::tasks::TaskStatus::Running || !event.should_notify_agent()
-            {
-                continue;
-            }
-            self.conversation.lock().unwrap().add_meta("Background task", format!(
-                "[Runtime note, not written by the user] Task #{} ({}) {:?}; exit code {:?}.\n{}\n{}",
-                event.task_id, event.name, event.new_status, event.exit_code,
-                event.stdout_tail, event.stderr_tail,
-            ));
-        }
-        for agent in self.assembly.agents.snapshot_all() {
-            if !agent.status.is_terminal() || !self.assembly.agents.should_notify_parent(agent.id) {
-                continue;
-            }
-            self.conversation.lock().unwrap().add_meta(
-                "Sub-agent",
-                format!(
-                    "[Runtime note, not written by the user] Sub-agent #{} ({}) {}.\n{}",
-                    agent.id,
-                    agent.name,
-                    agent.status.label(),
-                    agent.result.unwrap_or_default(),
-                ),
-            );
-            self.assembly.agents.consume_notification(agent.id);
-        }
+        self.background.append_completions(&self.conversation);
+    }
+
+    async fn run_at_boundaries(
+        &mut self,
+        surface: &dyn AgentSurface,
+        cancel: &CancellationToken,
+    ) -> Result<TurnResult, RunnerError> {
+        let conversation = &self.conversation;
+        let background = &self.background;
+        let updates = &mut self.mcp_updates;
+        let manager = &mut self.mcp_manager;
+        let tool_state = &mut self.assembly.tool_state;
+        let mut tools = self.assembly.runner.tools.clone();
+        let result = self
+            .assembly
+            .runner
+            .run_turn_with_boundary(conversation, cancel, surface, &mut || {
+                let mut changed = false;
+                while let Ok(update) = updates.try_recv() {
+                    manager.merge(update);
+                    changed = true;
+                }
+                if changed {
+                    tools = tool_state.install_mcp(Arc::new(manager.clone()));
+                }
+                background.append_completions(conversation);
+                tools.clone()
+            })
+            .await;
+        self.assembly.runner.tools = tools;
+        result
     }
 
     /// Call after each turn, including cancellation and runner failures.
@@ -1057,6 +1196,195 @@ mod tests {
         assert!(!runtime.assembly.memory_enabled);
         assert!(runtime.assembly.runner.team_inbox.is_some());
         assert!(runtime.assembly.peers.is_some());
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn completion_status_is_idle_and_model_delivery_is_once_at_boundary() {
+        let workspace = Workspace::new();
+        let runtime = AcpRuntime::build(
+            workspace.0.clone(),
+            &arguments(),
+            ProgrammerConfig::default(),
+        )
+        .await
+        .unwrap();
+        runtime
+            .tasks
+            .spawn(
+                "printf boundary-completion",
+                Some(workspace.0.to_str().unwrap()),
+                Some("boundary-test"),
+            )
+            .unwrap();
+        let status = runtime.background_status();
+        let notices = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let notices = status.drain_statuses();
+                if !notices.is_empty() {
+                    break notices;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].source, "task");
+        assert!(notices[0].message.contains("completed"));
+        assert!(
+            runtime
+                .conversation
+                .lock()
+                .unwrap()
+                .items()
+                .next()
+                .is_none()
+        );
+        status.append_completions(&runtime.conversation);
+        let count = runtime.conversation.lock().unwrap().items().count();
+        assert_eq!(count, 1);
+        status.append_completions(&runtime.conversation);
+        assert_eq!(runtime.conversation.lock().unwrap().items().count(), count);
+        assert!(status.drain_statuses().is_empty());
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dream_close_obeys_memory_prose_dedup_and_workspace() {
+        let workspace = Workspace::new();
+        let other_workspace = Workspace::new();
+        // Memory identity follows the nearest repository root. Both temporary
+        // directories live inside this repository, so give each its own root.
+        std::fs::create_dir(workspace.0.join(".git")).unwrap();
+        std::fs::create_dir(other_workspace.0.join(".git")).unwrap();
+        let mut runtime = AcpRuntime::build(
+            workspace.0.clone(),
+            &arguments(),
+            ProgrammerConfig::default(),
+        )
+        .await
+        .unwrap();
+        let manager =
+            crate::memory::MemoryManager::new(other_workspace.0.clone(), workspace.0.clone());
+        let factory = |path: &std::path::Path| {
+            assert_eq!(path, workspace.0);
+            Ok(crate::memory::MemoryManager::new(
+                other_workspace.0.clone(),
+                path.to_path_buf(),
+            ))
+        };
+        runtime.queue_for_dream_with(factory);
+        assert!(manager.dream_queue_snapshot().unwrap().is_empty());
+        use async_openai::types::responses::{InputContent, InputMessage, InputRole, OutputStatus};
+        runtime.conversation.lock().unwrap().add_input_message(
+            async_openai::types::responses::MessageItem::Input(InputMessage {
+                role: InputRole::User,
+                content: vec![InputContent::InputText(
+                    "Explain the workspace lifecycle.".into(),
+                )],
+                status: Some(OutputStatus::Completed),
+            }),
+        );
+        runtime.queue_for_dream_with(factory);
+        assert!(manager.dream_queue_snapshot().unwrap().is_empty());
+        runtime.assembly.memory_enabled = true;
+        runtime.queue_for_dream_with(factory);
+        runtime.queue_for_dream_with(factory);
+        let queued = manager.dream_queue_snapshot().unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].session_id, runtime.session_id());
+        assert!(queued[0].transcript.contains("workspace lifecycle"));
+        assert!(
+            crate::memory::MemoryManager::new(other_workspace.0.clone(), other_workspace.0.clone())
+                .dream_queue_snapshot()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_parent_turn_reaps_active_child_and_allows_next_spawn() {
+        struct Surface;
+        #[async_trait::async_trait]
+        impl AgentSurface for Surface {
+            fn on_event(&self, _: crate::runner::RunnerEvent<'_>) {}
+            async fn review(
+                &self,
+                _: &async_openai::types::responses::FunctionToolCall,
+                _: &str,
+                _: (usize, usize),
+            ) -> crate::runner::ReviewDecision {
+                panic!("step limit must precede tools")
+            }
+        }
+        let workspace = Workspace::new();
+        let mut runtime = AcpRuntime::build(
+            workspace.0.clone(),
+            &arguments(),
+            ProgrammerConfig::default(),
+        )
+        .await
+        .unwrap();
+        // Accept a child's real model connection but never answer it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut child_runtime = runtime.assembly.tool_state.child_runtime();
+        child_runtime.client = async_openai::Client::with_config(
+            async_openai::config::OpenAIConfig::new()
+                .with_api_base(format!("http://{address}/v1"))
+                .with_api_key("test"),
+        );
+        let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
+        let child = runtime
+            .assembly
+            .agents
+            .spawn(
+                "wait for response".into(),
+                None,
+                child_runtime.clone(),
+                sender.clone(),
+            )
+            .unwrap();
+        let (_connection, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            !runtime
+                .assembly
+                .agents
+                .snapshot(child)
+                .unwrap()
+                .status
+                .is_terminal()
+        );
+        runtime.assembly.runner.max_steps = Some(0);
+        let cancellation = CancellationToken::new();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            runtime.run(&Surface, cancellation.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(RunnerError::StepLimit { limit: 0 })));
+        assert!(!cancellation.is_cancelled());
+        assert!(
+            runtime
+                .assembly
+                .agents
+                .snapshot(child)
+                .unwrap()
+                .status
+                .is_terminal()
+        );
+        let next = runtime
+            .assembly
+            .agents
+            .spawn("next turn".into(), None, child_runtime, sender)
+            .unwrap();
+        assert!(next > child);
         runtime.shutdown().await.unwrap();
     }
 

@@ -78,7 +78,28 @@ impl TurnRunner {
         cancel: &CancellationToken,
         surface: &dyn AgentSurface,
         state: &mut RunnerCheckpoint,
+        answer: Option<String>,
+    ) -> Result<(), RunnerError> {
+        self.run_suspendable_batch_with_tools(
+            conversation,
+            cancel,
+            surface,
+            state,
+            answer,
+            &self.tools,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_suspendable_batch_with_tools(
+        &self,
+        conversation: &Mutex<Conversation>,
+        cancel: &CancellationToken,
+        surface: &dyn AgentSurface,
+        state: &mut RunnerCheckpoint,
         mut answer: Option<String>,
+        tools: &crate::tools::provider::ToolRegistry,
     ) -> Result<(), RunnerError> {
         if !state.before_hooks_done {
             self.run_hooks(
@@ -127,9 +148,9 @@ impl TurnRunner {
                     &call,
                     "tool not available in this run",
                 ));
-            } else if let Err(reason) = self.tools.validate(&call) {
+            } else if let Err(reason) = tools.validate(&call) {
                 output = Some(classify::invalid_tool_call_output(&call, &reason));
-            } else if self.tools.approval(&call.name, &call.arguments) == ToolApproval::Classify {
+            } else if tools.approval(&call.name, &call.arguments) == ToolApproval::Classify {
                 surface.on_event(RunnerEvent::Phase(RunnerPhase::Classifying));
                 let outcome = match &self.policy {
                     RunnerPolicy::Yolo => Some(classify::ClassificationOutcome::default()),
@@ -146,7 +167,7 @@ impl TurnRunner {
                                     &conv.items().collect::<Vec<_>>(),
                                     conv.delegated_task_index,
                                 ),
-                                &self.tools.security_context(),
+                                &tools.security_context(),
                             )
                         };
                         classify::classify_llm_with_ask(
@@ -209,9 +230,9 @@ impl TurnRunner {
                     surface.on_event(RunnerEvent::Phase(RunnerPhase::RunningTools));
                     let execution = async {
                         if call.name == "command" {
-                            Some(self.tools.call(&call, &ctx).await)
+                            Some(tools.call(&call, &ctx).await)
                         } else {
-                            cancel.wait_or(self.tools.call(&call, &ctx)).await
+                            cancel.wait_or(tools.call(&call, &ctx)).await
                         }
                     };
                     tokio::pin!(execution);
