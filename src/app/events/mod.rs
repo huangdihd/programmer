@@ -354,7 +354,7 @@ async fn handle_app_event(app: &mut App<'_>, app_event: AppEvent) {
                     "Wait for the user's next instruction."
                 };
                 let note = format!(
-                    "[Runtime note, not written by the user] The user interrupted (Esc) your previous turn before it finished. Your last message may be truncated, and tool calls that were in progress were interrupted or not executed. Background tasks and sub-agents started earlier keep running. {ending}"
+                    "[Runtime note, not written by the user] The user interrupted your previous turn before it finished. Your last message may be truncated, and tool calls that were in progress were interrupted or not executed. Background tasks and sub-agents started earlier keep running. {ending}"
                 );
                 app.agent_loop
                     .session
@@ -3088,6 +3088,42 @@ mod tests {
                 .as_ref()
                 .map(|request| request.text.as_str()),
             Some("later")
+        );
+    }
+
+    #[tokio::test]
+    async fn ctrl_z_interrupts_the_turn_only_when_a_message_is_queued() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let ctrl_z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        let cancel_sent = |app: &mut crate::app::App<'_>| {
+            std::iter::from_fn(|| app.events.try_next())
+                .any(|event| matches!(event, Event::App(AppEvent::Cancel)))
+        };
+
+        let mut app = cancellation_test_app().await;
+        while app.events.try_next().is_some() {}
+        super::keys::handle_key_events(&mut app, ctrl_z)
+            .await
+            .unwrap();
+        assert!(
+            !cancel_sent(&mut app),
+            "nothing queued: Ctrl+Z must not cancel"
+        );
+
+        app.agent_loop.pending_request = Some(crate::app::scheduling::UserRequest {
+            text: "send this now".into(),
+            images: Vec::new(),
+            queued_messages: Vec::new(),
+        });
+        super::keys::handle_key_events(&mut app, ctrl_z)
+            .await
+            .unwrap();
+        assert!(cancel_sent(&mut app), "queued message: Ctrl+Z must cancel");
+        handle_cancel(&mut app).await;
+        cancelled_terminal(&mut app, 7).await;
+        assert!(
+            app.agent_loop.pending_request.is_none(),
+            "the queued message must be dispatched once the turn ends"
         );
     }
 

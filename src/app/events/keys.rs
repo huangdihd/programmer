@@ -67,15 +67,28 @@ pub(crate) async fn handle_key_events(
     // ---- Ctrl+Z while a command tool is running: keep its process alive as
     // a background task. Do this before modal routing so the foreground turn
     // can finish and the promoted task can appear in the sidebar immediately.
-    if is_promote_shortcut(key_event)
-        && app
+    //
+    // ---- Ctrl+Z with a queued message: interrupt the active turn so the
+    // queued message is sent right away. The cancelled turn's completion
+    // dispatches `pending_request` through the normal queue path, exactly as
+    // after Esc. A running command is promoted first so it is not killed.
+    if is_promote_shortcut(key_event) {
+        let promoted = app
             .agent_loop
             .session
             .tasks
             .promote_running_command()
-            .is_some()
-    {
-        return Ok(());
+            .is_some();
+        if app.agent_loop.pending_request.is_some()
+            && app.agent_loop.cancel.active_id.is_some()
+            && app.agent_loop.peer_consent.is_none()
+        {
+            app.events.send(AppEvent::Cancel);
+            return Ok(());
+        }
+        if promoted {
+            return Ok(());
+        }
     }
 
     // ---- interactive terminal panel (fully modal; grabs input) ----

@@ -33,7 +33,7 @@ impl<'a> PendingMessage<'a> {
             "↳",
             palette::YELLOW,
             palette::MUTED,
-            format!("Queued  {}  ·  ↑ edit", self.text),
+            format!("Queued  {}  ·  ↑ edit  ·  Ctrl+Z send now", self.text),
         )
     }
 }
