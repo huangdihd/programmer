@@ -45,6 +45,8 @@ pub(crate) struct Args {
 pub(crate) enum Command {
     /// Run the agent without the terminal UI.
     Run(RunArgs),
+    /// Serve editor clients over ACP JSON-RPC on stdin/stdout.
+    Acp(AcpArgs),
     /// Initialize PROGRAMMER.md and project diagnostics with the agent.
     Init(InitArgs),
     /// Run configured project diagnostics without calling a model.
@@ -144,6 +146,12 @@ pub(crate) struct RunArgs {
     #[arg(long, value_enum, default_value_t = AgentOutputFormat::Text)]
     pub format: AgentOutputFormat,
 
+    #[command(flatten)]
+    pub agent: AgentArgs,
+}
+
+#[derive(Debug, Clone, ClapArgs)]
+pub(crate) struct AcpArgs {
     #[command(flatten)]
     pub agent: AgentArgs,
 }

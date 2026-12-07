@@ -1088,6 +1088,27 @@ directory, from the platform config directory's
 resolve in this order: project > Programmer global > shared > built-in. The
 active skill set is saved with the session.
 
+### ACP editor integration
+
+Start `programmer acp` as an editor-managed subprocess. Standard input/output
+carry only newline-delimited ACP JSON-RPC; diagnostics go to stderr. Shared
+options such as `--model`, `--work-mode`, `--thinking`, `--config`, tool filters,
+and security overrides use the same configuration as `run`.
+
+This first implementation supports `initialize`, `session/new`, `session/prompt`
+and `session/cancel`, streaming text/thought/tool updates, and client approval
+requests. Each session uses its requested absolute `cwd`, without changing the
+process directory, and is saved in the ordinary session format for TUI
+`--resume UUID`. Images follow the existing vision setting/model capability gate.
+
+Not yet supported: loading sessions through ACP, mode/model changes, client MCP
+servers, client filesystem/terminal operations, or plan updates. Session memory,
+compaction, sub-agents and peer-session tools are not enabled in this initial
+adapter. Explicit compaction thresholds are rejected. `session/new.cwd` is
+authoritative (the shared `--cwd` option is not used); `--timeout` applies per
+prompt. Tool results are published at runner safe points; full-file diffs are
+not reconstructed from replacement snippets.
+
 ### Headless mode
 
 Use `run` for a one-shot agent operation without starting the TUI:

@@ -23,6 +23,12 @@
 
 - `src/headless_peers.rs` polls peer questions during saved headless runs; transient/read-only runs have no presence or peer tool. `src/peers/inbox.rs` shares exact TUI follow-up text and Exchange readiness. Normal main-task completion permits at most 3 follow-up rounds before diagnostics, within the run timeout; result/text retain the main response and `peer_follow_up_rounds` counts rounds started. Failures/suspension and excess rounds leave durable Exchanges. Delegations and Status envelopes remain untouched. Online questions run in independent tasks. Shutdown releases presence before a concurrent offline drain with one 90-second total budget. Per-question file locks serialize receivers with asker withdrawal: when presence disappears, successfully withdrawn questions fall back to the saved-session lock and offline answer path; already claimed questions wait for delivery. Debug CLI tests isolate peer storage using PROGRAMMER_TEST_CONFIG_DIR.
 
+## ACP execution
+
+- `programmer acp` uses official `agent-client-protocol` v1 types/transport (crate 5.6.1). `src/acp/mod.rs` owns dispatch and cancellation; `runtime.rs` assembles the shared `AgentSpec`/`TurnRunner`; `surface.rs` translates streaming events and approval reviews. It never calls the stdout-printing headless output path.
+- Sessions own explicit workspace security handles, workspace-loaded skills, scoped diagnostics and ordinary locked `HeadlessSession` snapshots. No process cwd changes. Saves happen after turns including failure/cancellation; EOF cancels active turns, drains workers, shuts down tasks and saves.
+- Initial scope excludes ACP load/mode/model changes, client MCP/fs/terminal and plan updates. Memory (whose backend still uses process cwd), compaction, delegation and peer tools are not enabled. `src/acp/tests.rs` exercises the wire in memory with fake Responses providers; unit tests isolate session storage beneath their workspace.
+
 ## TUI session persistence
 
 - `src/app/session.rs` submits ordinary saves to a per-session background writer. UI capture records history length and mutation version without cloning items. The worker copies the captured prefix under one short conversation lock per item; an in-place mutation invalidates the attempt and schedules a fresh capture. Archive loading, JSON serialization and atomic replacement run without the conversation lock. Changes during a write coalesce into the next idle capture; revision checks prevent an old completion from clearing newer dirty state. Failed writes wait for a new change or explicit save.

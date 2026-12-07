@@ -20,6 +20,7 @@ use app::App;
 use std::io::{self, Write};
 use std::path::Path;
 
+mod acp;
 mod agents;
 mod app;
 mod cancel;
@@ -325,6 +326,9 @@ async fn async_main(mut args: cli::Args) -> color_eyre::Result<()> {
     if let Some(command) = args.command.take() {
         let result = match command {
             cli::Command::Run(run) => headless::run(run).await,
+            cli::Command::Acp(args) => acp::run(args)
+                .await
+                .map(|_| headless::HeadlessOutcome::Completed),
             cli::Command::Init(init) => headless::init(init).await,
             cli::Command::Diagnostics(diagnostics) => headless::diagnostics(diagnostics).await,
             cli::Command::Mcp(mcp) => run_mcp(mcp)

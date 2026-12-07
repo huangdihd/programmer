@@ -23,6 +23,28 @@ pub(crate) struct HeadlessSession {
 }
 
 impl HeadlessSession {
+    /// Create a writable session without changing or inheriting the process cwd.
+    pub(crate) fn create_in_workspace(
+        manager: SessionManager,
+        workspace: &std::path::Path,
+    ) -> Result<Self> {
+        let workspace = workspace.canonicalize()?;
+        if !workspace.is_dir() {
+            return Err(eyre!("session workspace must be a directory"));
+        }
+        let mut snapshot = manager.create();
+        snapshot.working_dir = workspace.display().to_string();
+        let lock = lock(&manager, &snapshot.uuid)?;
+        Ok(Self {
+            uuid: snapshot.uuid.clone(),
+            snapshot,
+            manager,
+            _lock: lock,
+            writable: true,
+            restored: false,
+        })
+    }
+
     /// `None` means a new transient invocation. Missing resume/continue sources
     /// are errors, never a silent new conversation. Fork reads the last persisted
     /// source without locking it, and always persists via `SessionManager::fork`;
@@ -220,6 +242,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn explicit_workspace_is_persisted_without_changing_process_directory() {
+        let store = Store::new();
+        let workspace = store.0.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let original = std::env::current_dir().unwrap();
+        let mut session =
+            HeadlessSession::create_in_workspace(store.manager(), &workspace).unwrap();
+        assert_eq!(std::env::current_dir().unwrap(), original);
+        assert_eq!(
+            std::path::PathBuf::from(&session.snapshot.working_dir),
+            workspace.canonicalize().unwrap(),
+        );
+        session.save().unwrap();
+        let saved = store
+            .manager()
+            .load(session.session_id().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.working_dir, session.snapshot.working_dir);
+        assert!(!session.restored());
+        assert!(
+            store
+                .open(session.session_id(), false, false, false)
+                .is_err()
+        );
     }
 
     #[test]

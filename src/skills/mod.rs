@@ -53,6 +53,11 @@ pub struct SkillRegistry {
 impl SkillRegistry {
     /// Load every skill source in increasing precedence order.
     pub(crate) fn load() -> Self {
+        Self::load_for_workspace(std::path::Path::new("."))
+    }
+
+    /// Discover project skills relative to an explicit session workspace.
+    pub(crate) fn load_for_workspace(workspace: &std::path::Path) -> Self {
         let mut registry = SkillRegistry::default();
 
         // Built-ins are the lowest-precedence source.
@@ -66,7 +71,7 @@ impl SkillRegistry {
             registry.scan_dir(&dir, SkillSource::Global);
         }
         // Project skills override every other source.
-        let project_dir = project_skills_dir();
+        let project_dir = workspace.join(project_skills_dir());
         registry.scan_dir(&project_dir, SkillSource::Project);
 
         // Skills are available by default. Users can still disable individual
@@ -251,6 +256,25 @@ fn global_skills_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_workspace_loads_its_project_skills() {
+        let workspace =
+            std::env::temp_dir().join(format!("programmer-skills-{}", uuid::Uuid::new_v4()));
+        let directory = workspace.join(".programmer/skills/acp-workspace-test");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("SKILL.md"),
+            "---\nname: acp-workspace-test\ndescription: Workspace isolation test\n---\nSession-local instructions.\n",
+        ).unwrap();
+        let original = std::env::current_dir().unwrap();
+        let registry = SkillRegistry::load_for_workspace(&workspace);
+        assert_eq!(std::env::current_dir().unwrap(), original);
+        let skill = registry.get("acp-workspace-test").unwrap();
+        assert_eq!(skill.source, SkillSource::Project);
+        assert!(registry.is_active("acp-workspace-test"));
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
 
     #[test]
     fn empty_registry_has_no_active() {
