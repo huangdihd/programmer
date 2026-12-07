@@ -103,6 +103,10 @@ pub(crate) async fn run_with_security_scope(
     match tokio::fs::write(&path, &args.content).await {
         Ok(()) => {
             security.record_read_scoped(scope, &path, args.content.as_bytes());
+            // Binary prior contents cannot be represented faithfully as an ACP text diff.
+            if let Ok(old_text) = current.as_deref().map(std::str::from_utf8).transpose() {
+                super::record_file_diff(&path, old_text, &args.content);
+            }
             Ok(format!(
                 "wrote {} bytes to {} successfully. This confirms the file write only, not build or test success.",
                 args.content.len(),

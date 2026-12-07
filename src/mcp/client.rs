@@ -66,13 +66,42 @@ impl McpClient {
         env: &std::collections::HashMap<String, String>,
         workspace_root: &str,
     ) -> Result<Self, String> {
+        Self::spawn_with_context(
+            command,
+            args,
+            env,
+            workspace_root,
+            crate::security::active().as_deref(),
+            false,
+        )
+    }
+
+    /// ACP sessions supply their own security boundary and never inherit process cwd.
+    pub(crate) fn spawn_with_security(
+        command: &str,
+        args: &[String],
+        env: &std::collections::HashMap<String, String>,
+        workspace_root: &str,
+        security: &crate::security::SecurityManager,
+    ) -> Result<Self, String> {
+        Self::spawn_with_context(command, args, env, workspace_root, Some(security), true)
+    }
+
+    fn spawn_with_context(
+        command: &str,
+        args: &[String],
+        env: &std::collections::HashMap<String, String>,
+        workspace_root: &str,
+        security: Option<&crate::security::SecurityManager>,
+        session_cwd: bool,
+    ) -> Result<Self, String> {
         // Resolve `.cmd`/`.bat`/`.ps1` shims (npm global installs, PS Gallery
         // scripts) on Windows so a bare name like `codegraph` is found; the
         // `.ps1` case comes back as a `powershell.exe -File …` invocation
         // whose prefix args must precede the server's own. A no-op elsewhere.
         let (program, mut argv) = crate::tools::resolve_program(command);
         argv.extend(args.iter().cloned());
-        let sandbox = crate::security::active()
+        let sandbox = security
             .map(|security| {
                 security.sandbox_program_invocation(&program, &argv, Some(workspace_root))
             })
@@ -87,6 +116,9 @@ impl McpClient {
             command.args(&argv);
             command
         };
+        if session_cwd {
+            cmd.current_dir(workspace_root);
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -420,6 +452,16 @@ mod tests {
     use super::{response_message, server_request};
 
     #[cfg(unix)]
+    struct Workspace(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn stdio_timeout_does_not_claim_remote_work_stopped() {
         let client = super::McpClient::spawn(
@@ -482,6 +524,92 @@ mod tests {
         });
 
         assert!(server_request(&raw).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scoped_servers_use_their_own_cwd_without_changing_process_directory() {
+        use tokio::io::AsyncBufReadExt;
+
+        let original = std::env::current_dir().unwrap();
+        let root = original
+            .join(".programmer")
+            .join(format!("mcp-cwd-test-{}", uuid::Uuid::new_v4()));
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let _workspace = Workspace(root);
+        let mut configuration = crate::security::SecurityConfig::default();
+        configuration.sandbox.enabled = false;
+        for workspace in [&first, &second] {
+            let security =
+                crate::security::SecurityManager::new(configuration.clone(), workspace.clone())
+                    .unwrap();
+            let mut client = super::McpClient::spawn_with_security(
+                "sh",
+                &[
+                    "-c".into(),
+                    "pwd -P; printf '%s:%s\\n' \"$MCP_TEST_VALUE\" \"$1\"".into(),
+                    "test".into(),
+                    "argument".into(),
+                ],
+                &std::collections::HashMap::from([("MCP_TEST_VALUE".into(), "environment".into())]),
+                workspace.to_str().unwrap(),
+                &security,
+            )
+            .unwrap();
+            let mut output = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.stdout_lines.lock().await.read_line(&mut output),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                std::path::Path::new(output.trim()),
+                workspace.canonicalize().unwrap()
+            );
+            output.clear();
+            client
+                .stdout_lines
+                .lock()
+                .await
+                .read_line(&mut output)
+                .await
+                .unwrap();
+            assert_eq!(output.trim(), "environment:argument");
+            assert!(client.child.wait().await.unwrap().success());
+            assert_eq!(std::env::current_dir().unwrap(), original);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scoped_server_rejects_cwd_outside_its_security_workspace() {
+        let original = std::env::current_dir().unwrap();
+        let workspace = original
+            .join(".programmer")
+            .join(format!("mcp-security-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let _workspace = Workspace(workspace.clone());
+        let mut configuration = crate::security::SecurityConfig::default();
+        configuration.sandbox.enabled = true;
+        let security =
+            crate::security::SecurityManager::new(configuration, workspace.clone()).unwrap();
+        let result = super::McpClient::spawn_with_security(
+            "sh",
+            &["-c".into(), "exit 99".into()],
+            &std::collections::HashMap::new(),
+            original.to_str().unwrap(),
+            &security,
+        );
+        let error = result
+            .err()
+            .expect("session security must reject the process cwd");
+        assert!(error.contains("outside"), "{error}");
+        assert_eq!(std::env::current_dir().unwrap(), original);
     }
 
     #[cfg(unix)]

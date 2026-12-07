@@ -262,6 +262,27 @@ impl McpManager {
     pub(crate) async fn from_config_with_updates<F>(
         configs: &[McpServerConfig],
         workspace_root: &str,
+        on_update: F,
+    ) -> Self
+    where
+        F: FnMut(String, McpConnectionState),
+    {
+        Self::connect_config(configs, workspace_root, None, on_update).await
+    }
+
+    /// Connect session-owned servers without consulting process-global security.
+    pub(crate) async fn from_config_with_security(
+        configs: &[McpServerConfig],
+        workspace_root: &str,
+        security: &crate::security::SecurityManager,
+    ) -> Self {
+        Self::connect_config(configs, workspace_root, Some(security), |_, _| {}).await
+    }
+
+    async fn connect_config<F>(
+        configs: &[McpServerConfig],
+        workspace_root: &str,
+        security: Option<&crate::security::SecurityManager>,
         mut on_update: F,
     ) -> Self
     where
@@ -272,9 +293,12 @@ impl McpManager {
         let mut pending: FuturesUnordered<_> = configs
             .iter()
             .enumerate()
-            .map(
-                |(index, cfg)| async move { (index, Self::connect_one(cfg, workspace_root).await) },
-            )
+            .map(|(index, cfg)| async move {
+                (
+                    index,
+                    Self::connect_one(cfg, workspace_root, security).await,
+                )
+            })
             .collect();
         let mut results: Vec<Option<Result<McpServer, String>>> =
             configs.iter().map(|_| None).collect();
@@ -309,19 +333,27 @@ impl McpManager {
         }
     }
 
-    async fn connect_one(cfg: &McpServerConfig, workspace_root: &str) -> Result<McpServer, String> {
+    async fn connect_one(
+        cfg: &McpServerConfig,
+        workspace_root: &str,
+        security: Option<&crate::security::SecurityManager>,
+    ) -> Result<McpServer, String> {
         let client = match &cfg.url {
             // Remote server: Streamable HTTP; `env` doubles as extra headers.
             Some(url) => McpConn::Http(McpHttpClient::new(url, &cfg.env)?),
             None if cfg.command.trim().is_empty() => {
                 return Err("no command or url configured".to_string());
             }
-            None => McpConn::Stdio(McpClient::spawn(
-                &cfg.command,
-                &cfg.args,
-                &cfg.env,
-                workspace_root,
-            )?),
+            None => McpConn::Stdio(match security {
+                Some(security) => McpClient::spawn_with_security(
+                    &cfg.command,
+                    &cfg.args,
+                    &cfg.env,
+                    workspace_root,
+                    security,
+                )?,
+                None => McpClient::spawn(&cfg.command, &cfg.args, &cfg.env, workspace_root)?,
+            }),
         };
 
         // Step 1: initialize — declare roots capability.

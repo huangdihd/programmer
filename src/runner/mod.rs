@@ -938,6 +938,7 @@ impl TurnRunner {
             .clone()
             .unwrap_or_else(|| self.tool_filter.clone());
         for call in calls {
+            surface.tool_pending(&call);
             // Only an explicit per-run filter changes dispatch; unfiltered runs
             // keep the registry's own validation and wording.
             if !self.permits_step_tool(&filter, &call.name) {
@@ -1039,7 +1040,7 @@ impl TurnRunner {
             .collect::<Vec<_>>()
             .join(", ");
         surface.on_event(RunnerEvent::Activity(&format!("tool batch: {tool_names}")));
-        let outputs = tools::run_tool_batch(
+        let outputs = tools::run_tool_batch_observed(
             allowed,
             denied,
             cancel.clone(),
@@ -1047,6 +1048,7 @@ impl TurnRunner {
             questions.unwrap_or_default(),
             self.tools.clone(),
             op_id,
+            surface,
         )
         .await;
         if waiting_subagents {

@@ -1,6 +1,6 @@
 //! Translate runner progress into ACP without coupling the runner to its transport.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -32,6 +32,8 @@ struct SurfaceState {
     calls: HashSet<String>,
     results: HashSet<String>,
     streamed_text: bool,
+    diffs: HashMap<String, Vec<acp::ToolCallContent>>,
+    last_plan: Option<acp::Plan>,
 }
 
 pub(super) struct AcpSurface {
@@ -43,6 +45,7 @@ pub(super) struct AcpSurface {
     state: Mutex<SurfaceState>,
     skill_prompt: Option<String>,
     plan: bool,
+    todos: Option<Arc<Mutex<crate::todos::TodoList>>>,
 }
 
 impl AcpSurface {
@@ -75,6 +78,7 @@ impl AcpSurface {
             state: Mutex::new(state),
             skill_prompt: None,
             plan: false,
+            todos: None,
         }
     }
 
@@ -88,9 +92,148 @@ impl AcpSurface {
         self
     }
 
+    pub(super) fn with_todos(mut self, todos: Arc<Mutex<crate::todos::TodoList>>) -> Self {
+        self.todos = Some(todos);
+        self
+    }
+
+    pub(super) fn publish_plan(&self) {
+        let Some(todos) = &self.todos else { return };
+        let entries = todos
+            .lock()
+            .unwrap()
+            .todos
+            .iter()
+            .filter_map(|todo| {
+                let status = match todo.status {
+                    crate::todos::TodoStatus::Pending => acp::PlanEntryStatus::Pending,
+                    crate::todos::TodoStatus::InProgress => acp::PlanEntryStatus::InProgress,
+                    crate::todos::TodoStatus::Completed => acp::PlanEntryStatus::Completed,
+                    // ACP has no cancelled status; omit cancelled work rather than claim success.
+                    crate::todos::TodoStatus::Cancelled => return None,
+                };
+                let content = match &todo.description {
+                    Some(description) => format!("{}: {description}", todo.title),
+                    None => todo.title.clone(),
+                };
+                Some(acp::PlanEntry::new(
+                    content,
+                    acp::PlanEntryPriority::Medium,
+                    status,
+                ))
+            })
+            .collect();
+        let plan = acp::Plan::new(entries);
+        let mut state = self.state.lock().unwrap();
+        if state.last_plan.as_ref() == Some(&plan) {
+            return;
+        }
+        state.last_plan = Some(plan.clone());
+        self.notify(acp::SessionUpdate::Plan(plan));
+    }
+
+    /// Replay only user-visible history, in its persisted order.
+    pub(super) fn replay_history(&self) {
+        let conversation = self.conversation.lock().unwrap();
+        for item in conversation.items() {
+            match item {
+                MessageItem::Input(input) => {
+                    let Ok(value) = serde_json::to_value(input) else {
+                        continue;
+                    };
+                    if value.get("role").and_then(|role| role.as_str()) != Some("user") {
+                        continue;
+                    }
+                    if let Some(text) = value.get("content").and_then(|content| content.as_str()) {
+                        self.notify(acp::SessionUpdate::UserMessageChunk(
+                            acp::ContentChunk::new(text.to_owned().into()),
+                        ));
+                    } else if let Some(parts) =
+                        value.get("content").and_then(|content| content.as_array())
+                    {
+                        for part in parts {
+                            let content = match part.get("type").and_then(|kind| kind.as_str()) {
+                                Some("input_text") => part
+                                    .get("text")
+                                    .and_then(|text| text.as_str())
+                                    .map(|text| acp::ContentBlock::from(text.to_owned())),
+                                Some("input_image") => part
+                                    .get("image_url")
+                                    .and_then(|url| url.as_str())
+                                    .and_then(|url| {
+                                        let (mime_type, data) =
+                                            url.strip_prefix("data:")?.split_once(";base64,")?;
+                                        Some(acp::ContentBlock::Image(acp::ImageContent::new(
+                                            data.to_owned(),
+                                            mime_type.to_owned(),
+                                        )))
+                                    }),
+                                _ => None,
+                            };
+                            if let Some(content) = content {
+                                self.notify(acp::SessionUpdate::UserMessageChunk(
+                                    acp::ContentChunk::new(content),
+                                ));
+                            }
+                        }
+                    }
+                }
+                MessageItem::Output(OutputItem::Message(message)) => {
+                    for content in &message.content {
+                        match content {
+                            async_openai::types::responses::OutputMessageContent::OutputText(
+                                text,
+                            ) => self.text(&text.text, false),
+                            async_openai::types::responses::OutputMessageContent::Refusal(
+                                refusal,
+                            ) => self.text(&refusal.refusal, false),
+                        }
+                    }
+                }
+                MessageItem::Output(OutputItem::FunctionCall(call)) => {
+                    self.notify(acp::SessionUpdate::ToolCall(self.tool_call(call)))
+                }
+                MessageItem::ToolOutput { output, failed, .. } => {
+                    self.publish_result(output, *failed)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn publish_result(
+        &self,
+        output: &async_openai::types::responses::FunctionCallOutputItemParam,
+        failed: bool,
+    ) {
+        let mut fields = acp::ToolCallUpdateFields::new().status(if failed {
+            acp::ToolCallStatus::Failed
+        } else {
+            acp::ToolCallStatus::Completed
+        });
+        let mut content = self
+            .state
+            .lock()
+            .unwrap()
+            .diffs
+            .remove(&output.call_id)
+            .unwrap_or_default();
+        if let FunctionCallOutput::Text(text) = &output.output {
+            content.push(acp::ToolCallContent::from(acp::ContentBlock::from(
+                text.clone(),
+            )));
+        }
+        fields = fields.content(content);
+        if let Ok(value) = serde_json::to_value(&output.output) {
+            fields = fields.raw_output(value);
+        }
+        self.notify(acp::SessionUpdate::ToolCallUpdate(
+            acp::ToolCallUpdate::new(output.call_id.clone(), fields),
+        ));
+    }
+
     /// Publish a full-file diff supplied by an authorized tool observer. The
     /// adapter never reads the filesystem to reconstruct private file contents.
-    #[allow(dead_code)]
     pub(super) fn publish_diff(
         &self,
         call_id: &str,
@@ -103,11 +246,19 @@ impl AcpSurface {
         } else {
             self.working_directory.join(path)
         };
+        let content: acp::ToolCallContent = acp::Diff::new(path.clone(), new_text)
+            .old_text(old_text)
+            .into();
+        self.state
+            .lock()
+            .unwrap()
+            .diffs
+            .entry(call_id.to_owned())
+            .or_default()
+            .push(content.clone());
         let fields = acp::ToolCallUpdateFields::new()
-            .locations(vec![acp::ToolCallLocation::new(path.clone())])
-            .content(vec![
-                acp::Diff::new(path, new_text).old_text(old_text).into(),
-            ]);
+            .locations(vec![acp::ToolCallLocation::new(path)])
+            .content(vec![content]);
         self.notify(acp::SessionUpdate::ToolCallUpdate(
             acp::ToolCallUpdate::new(call_id.to_owned(), fields),
         ));
@@ -186,22 +337,10 @@ impl AcpSurface {
                 MessageItem::ToolOutput { output, failed, .. }
                     if state.results.insert(output.call_id.clone()) =>
                 {
-                    let mut fields = acp::ToolCallUpdateFields::new().status(if *failed {
-                        acp::ToolCallStatus::Failed
-                    } else {
-                        acp::ToolCallStatus::Completed
-                    });
-                    if let FunctionCallOutput::Text(text) = &output.output {
-                        fields = fields.content(vec![acp::ToolCallContent::from(
-                            acp::ContentBlock::from(text.clone()),
-                        )]);
-                    }
-                    if let Ok(value) = serde_json::to_value(&output.output) {
-                        fields = fields.raw_output(value);
-                    }
-                    self.notify(acp::SessionUpdate::ToolCallUpdate(
-                        acp::ToolCallUpdate::new(output.call_id.clone(), fields),
-                    ));
+                    // Release the deduplication lock before publishing content.
+                    drop(state);
+                    self.publish_result(output, *failed);
+                    state = self.state.lock().unwrap();
                 }
                 _ => {}
             }
@@ -211,6 +350,49 @@ impl AcpSurface {
 
 #[async_trait::async_trait]
 impl AgentSurface for AcpSurface {
+    fn observes_file_diffs(&self) -> bool {
+        true
+    }
+
+    fn tool_diff(&self, call: &FunctionToolCall, diff: crate::tools::FileDiff) {
+        self.publish_diff(&call.call_id, diff.path, diff.old_text, diff.new_text);
+    }
+
+    fn tool_pending(&self, call: &FunctionToolCall) {
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .calls
+            .insert(call.call_id.clone())
+        {
+            self.notify(acp::SessionUpdate::ToolCall(self.tool_call(call)));
+        }
+    }
+
+    fn tool_started(&self, call: &FunctionToolCall) {
+        self.tool_pending(call);
+        self.notify(acp::SessionUpdate::ToolCallUpdate(
+            acp::ToolCallUpdate::new(
+                call.call_id.clone(),
+                acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::InProgress),
+            ),
+        ));
+    }
+
+    fn tool_finished(&self, output: &crate::tools::ToolOutput) {
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .results
+            .insert(output.param.call_id.clone())
+        {
+            self.publish_result(&output.param, output.failed);
+            self.publish_plan();
+        }
+    }
+
     fn plan_prompt(&self) -> Option<&str> {
         self.plan.then_some(crate::prompts::PLAN_PLANNING_PROMPT)
     }
@@ -371,6 +553,174 @@ mod tests {
             "arguments": "{\"path\":\"file.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}"
         }))
         .unwrap()
+    }
+
+    fn next_update(receiver: &mut mpsc::UnboundedReceiver<SurfaceMessage>) -> acp::SessionUpdate {
+        let SurfaceMessage::Notification(notification) = receiver.try_recv().unwrap() else {
+            panic!("expected notification");
+        };
+        notification.update
+    }
+
+    #[test]
+    fn plan_maps_statuses_omits_cancelled_and_deduplicates() {
+        use crate::todos::{TodoList, TodoStatus};
+
+        let (surface, mut receiver) = setup();
+        let todos = Arc::new(Mutex::new(TodoList::default()));
+        for (title, status) in [
+            ("pending", TodoStatus::Pending),
+            ("active", TodoStatus::InProgress),
+            ("done", TodoStatus::Completed),
+            ("cancelled", TodoStatus::Cancelled),
+        ] {
+            let mut list = todos.lock().unwrap();
+            list.add(title.into(), Some("details".into()));
+            list.todos.last_mut().unwrap().status = status;
+        }
+        let surface = surface.with_todos(todos.clone());
+        surface.publish_plan();
+        surface.publish_plan();
+        let acp::SessionUpdate::Plan(plan) = next_update(&mut receiver) else {
+            panic!()
+        };
+        assert_eq!(plan.entries.len(), 3);
+        assert_eq!(plan.entries[0].content, "pending: details");
+        assert_eq!(plan.entries[0].status, acp::PlanEntryStatus::Pending);
+        assert_eq!(plan.entries[1].status, acp::PlanEntryStatus::InProgress);
+        assert_eq!(plan.entries[2].status, acp::PlanEntryStatus::Completed);
+        assert!(receiver.try_recv().is_err());
+
+        todos.lock().unwrap().todos.clear();
+        surface.publish_plan();
+        surface.publish_plan();
+        let acp::SessionUpdate::Plan(plan) = next_update(&mut receiver) else {
+            panic!()
+        };
+        assert!(
+            plan.entries.is_empty(),
+            "clearing todos must clear the client plan"
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn full_file_diff_survives_completion_and_flush_deduplication() {
+        let (surface, mut receiver) = setup();
+        let call = call();
+        let old_text = "unchanged header\na\nunchanged footer\n";
+        let new_text = "unchanged header\nb\nunchanged footer\n";
+        surface.tool_pending(&call);
+        surface.tool_started(&call);
+        surface.publish_diff(
+            &call.call_id,
+            "file.rs".into(),
+            Some(old_text.into()),
+            new_text.into(),
+        );
+        let output = crate::tools::make_tool_output_for_call(
+            &call,
+            Ok(FunctionCallOutput::Text("edited".into())),
+        );
+        surface.tool_finished(&output);
+        {
+            let mut conversation = surface.conversation.lock().unwrap();
+            conversation.add_output(OutputItem::FunctionCall(call));
+            conversation.add_tool_output(output);
+        }
+        surface.flush();
+        assert!(matches!(
+            next_update(&mut receiver),
+            acp::SessionUpdate::ToolCall(_)
+        ));
+        let acp::SessionUpdate::ToolCallUpdate(started) = next_update(&mut receiver) else {
+            panic!()
+        };
+        assert_eq!(started.fields.status, Some(acp::ToolCallStatus::InProgress));
+        for status in [None, Some(acp::ToolCallStatus::Completed)] {
+            let acp::SessionUpdate::ToolCallUpdate(update) = next_update(&mut receiver) else {
+                panic!()
+            };
+            assert_eq!(update.fields.status, status);
+            let content = update.fields.content.unwrap();
+            let value = serde_json::to_value(&content[0]).unwrap();
+            assert_eq!(value["type"], "diff");
+            assert_eq!(value["path"], "/project/file.rs");
+            assert_eq!(value["oldText"], old_text);
+            assert_eq!(value["newText"], new_text);
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn replay_preserves_visible_history_order_without_replaying_private_context() {
+        let (surface, mut receiver) = setup();
+        {
+            let mut conversation = surface.conversation.lock().unwrap();
+            for value in [
+                serde_json::json!({"type":"message", "role":"system", "content":[{"type":"input_text", "text":"private instructions"}]}),
+                serde_json::json!({"type":"message", "role":"user", "content":[
+                    {"type":"input_text", "text":"question"},
+                    {"type":"input_image", "image_url":"data:image/png;base64,aGVsbG8=", "detail":"auto"}
+                ]}),
+            ] {
+                conversation.add_input_message(serde_json::from_value(value).unwrap());
+            }
+            conversation.add_info_string("private runtime notice");
+            conversation.add_output(
+                serde_json::from_value(serde_json::json!({
+                    "type":"message", "id":"message-1", "role":"assistant", "status":"completed",
+                    "content":[{"type":"output_text", "text":"answer", "annotations":[]}]
+                }))
+                .unwrap(),
+            );
+            conversation.add_output(OutputItem::FunctionCall(call()));
+            conversation.add_tool_output(crate::tools::make_tool_output_for_call(
+                &call(),
+                Err("failure".into()),
+            ));
+        }
+        // Loading constructs a fresh surface whose normal flush suppresses history.
+        let surface = AcpSurface::new(
+            surface.session_id,
+            surface.sender,
+            surface.cancel,
+            surface.conversation,
+            surface.working_directory,
+        );
+        surface.flush();
+        assert!(receiver.try_recv().is_err());
+        surface.replay_history();
+        let updates: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|message| {
+                let SurfaceMessage::Notification(notification) = message else {
+                    panic!()
+                };
+                notification.update
+            })
+            .collect();
+        assert_eq!(updates.len(), 5);
+        assert!(matches!(
+            &updates[0],
+            acp::SessionUpdate::UserMessageChunk(_)
+        ));
+        let acp::SessionUpdate::UserMessageChunk(image) = &updates[1] else {
+            panic!()
+        };
+        assert!(matches!(&image.content, acp::ContentBlock::Image(_)));
+        assert!(matches!(
+            &updates[2],
+            acp::SessionUpdate::AgentMessageChunk(_)
+        ));
+        assert!(matches!(&updates[3], acp::SessionUpdate::ToolCall(_)));
+        let acp::SessionUpdate::ToolCallUpdate(result) = &updates[4] else {
+            panic!()
+        };
+        assert_eq!(result.fields.status, Some(acp::ToolCallStatus::Failed));
+        let serialized = serde_json::to_string(&updates).unwrap();
+        assert!(serialized.contains("question"));
+        assert!(serialized.contains("answer"));
+        assert!(!serialized.contains("private"));
     }
 
     #[test]

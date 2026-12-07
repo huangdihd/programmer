@@ -64,6 +64,15 @@ pub(crate) trait AgentSurface: Send + Sync {
     /// it inline between iterations.
     fn on_event(&self, event: RunnerEvent<'_>);
 
+    /// Detailed lifecycle observations. Defaults keep existing front-ends unchanged.
+    fn tool_pending(&self, _call: &FunctionToolCall) {}
+    fn tool_started(&self, _call: &FunctionToolCall) {}
+    fn tool_finished(&self, _output: &crate::tools::ToolOutput) {}
+    fn observes_file_diffs(&self) -> bool {
+        false
+    }
+    fn tool_diff(&self, _call: &FunctionToolCall, _diff: crate::tools::FileDiff) {}
+
     /// Reach a response boundary where the front-end may need to compact
     /// before the runner sends another request. Non-interactive surfaces keep
     /// the historical non-blocking behaviour. An error stops the turn, including
