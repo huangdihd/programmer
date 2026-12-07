@@ -1090,24 +1090,56 @@ active skill set is saved with the session.
 
 ### ACP editor integration
 
-Start `programmer acp` as an editor-managed subprocess. Standard input/output
-carry only newline-delimited ACP JSON-RPC; diagnostics go to stderr. Shared
-options such as `--model`, `--work-mode`, `--thinking`, `--config`, tool filters,
-and security overrides use the same configuration as `run`.
+`programmer acp` runs Programmer as an [Agent Client Protocol](https://agentclientprotocol.com)
+agent, so editors such as Zed can drive it. The editor starts it as a
+subprocess; stdin/stdout carry only ACP JSON-RPC, and diagnostics go to stderr.
 
-This first implementation supports `initialize`, `session/new`, `session/prompt`
-and `session/cancel`, streaming text/thought/tool updates, and client approval
-requests. Each session uses its requested absolute `cwd`, without changing the
-process directory, and is saved in the ordinary session format for TUI
-`--resume UUID`. Images follow the existing vision setting/model capability gate.
+```json
+// Zed settings.json
+{
+  "agent_servers": {
+    "Programmer": {
+      "type": "custom",
+      "command": "/absolute/path/to/programmer",
+      "args": ["acp"],
+      "env": {}
+    }
+  }
+}
+```
 
-Not yet supported: loading sessions through ACP, mode/model changes, client MCP
-servers, client filesystem/terminal operations, or plan updates. Session memory,
-compaction, sub-agents and peer-session tools are not enabled in this initial
-adapter. Explicit compaction thresholds are rejected. `session/new.cwd` is
-authoritative (the shared `--cwd` option is not used); `--timeout` applies per
-prompt. Tool results are published at runner safe points; full-file diffs are
-not reconstructed from replacement snippets.
+Each ACP session runs the same runtime as `programmer run`: memory,
+compaction, sub-agents and teams, peer sessions, background tasks, skills and
+diagnostics. A session works in the `cwd` the editor sends, without changing
+the process directory, so one process can serve several projects. Sessions are
+saved in the ordinary format, so `programmer --resume <UUID>` opens them in the
+TUI, and `session/load` reopens TUI sessions in the editor.
+
+What the editor sees:
+
+- streamed replies and reasoning, and tool calls as they go from pending to
+  running to done, with full before/after diffs for file edits;
+- the todo list as an ACP plan;
+- approval prompts for calls the classifier flags (allow once or reject);
+- `ask_user` questions as an ACP elicitation form, or as permission options
+  when the editor has no form support;
+- work modes (manual, auto, plan, yolo) and a model picker, filled in once
+  model discovery finishes;
+- skills as slash commands;
+- MCP servers from both the config file and the editor (stdio and HTTP),
+  joining as soon as they connect, even mid-turn.
+
+Runtime status such as MCP failures, background task completion and
+compaction is reported in a `_programmer/status` notification
+(`sessionId`, `level`, `source`, `message`) declared in the `initialize`
+response's `_meta`, never in the reply text.
+
+Options shared with `run` (`--model`, `--work-mode`, `--thinking`, `--config`,
+tool filters, security overrides) apply to every session; `--timeout` applies
+per prompt, and `--cwd` is ignored in favour of each session's `cwd`. The
+editor's filesystem and terminal capabilities are not used: Programmer reads,
+writes and runs commands with its own tools. Restoring a session restores
+records of its sub-agents and background tasks but does not restart them.
 
 ### Headless mode
 

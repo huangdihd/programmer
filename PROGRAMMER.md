@@ -25,9 +25,12 @@
 
 ## ACP execution
 
-- `programmer acp` uses official `agent-client-protocol` v1 types/transport (crate 5.6.1). `src/acp/mod.rs` owns dispatch and cancellation; `runtime.rs` assembles the shared `AgentSpec`/`TurnRunner`; `surface.rs` translates streaming events and approval reviews. It never calls the stdout-printing headless output path.
-- Sessions own explicit workspace security handles, workspace-loaded skills, scoped diagnostics and ordinary locked `HeadlessSession` snapshots. No process cwd changes. Saves happen after turns including failure/cancellation; EOF cancels active turns, drains workers, shuts down tasks and saves.
-- Initial scope excludes ACP load/mode/model changes, client MCP/fs/terminal and plan updates. Memory (whose backend still uses process cwd), compaction, delegation and peer tools are not enabled. `src/acp/tests.rs` exercises the wire in memory with fake Responses providers; unit tests isolate session storage beneath their workspace.
+- `programmer acp` uses the official `agent-client-protocol` crate (v1 schema). `src/acp/mod.rs` owns dispatch, per-session prompt/cancel state and shutdown; `runtime.rs` wraps one session; `surface.rs` maps `RunnerEvent`s and tool lifecycle hooks to `session/update`; `status.rs` owns the `_programmer/status` extension notification; `input.rs` converts prompt content blocks. Nothing on the ACP path may print to stdout.
+- Sessions are built from `src/runner/runtime_assembly.rs`, the same assembly `programmer run` uses (memory, compaction, agents/team, peers, tasks). The session workspace is passed explicitly (security handle, `Conversation::new_in`, `MemoryManager::for_workspace`, `SkillRegistry::load_for_workspace`, session `create_in`); process-cwd entry points remain only as thin wrappers for the TUI and CLI. Keep it that way: one ACP process serves several workspaces, so new turn-reachable code must not read `std::env::current_dir`.
+- MCP connection and model discovery run in the background. `TurnRunner::run_turn_with_boundary` takes a fresh tool registry snapshot before each model request (never mid-batch), which is how MCP tools join mid-turn. Other surfaces use `run_turn` and the fixed registry.
+- Tool lifecycle (`tool_pending`/`tool_started`/`tool_finished`) and file diffs (`tools::FILE_DIFFS` task-local, filled by edit/write tools) are optional `AgentSurface` hooks; only ACP observes them.
+- Completions arriving while idle go out as status immediately and are injected at the next prompt; mid-turn completions are injected once at the next step boundary. A non-cancel turn error reaps sub-agents with `AgentManager::cancel_and_reap` (admission stays open). Dream is queued on `session/close` or stdin EOF.
+- Tests: `tests.rs` drives the wire in memory with fake Responses providers; `isolation_tests.rs` checks two workspaces in one process; `background_tests.rs` and `completion_tests.rs` cover MCP joining and completion notices.
 
 ## TUI session persistence
 
