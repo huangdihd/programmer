@@ -290,9 +290,22 @@ impl MemoryManager {
     #[cfg(not(test))]
     pub(crate) fn for_current_dir() -> Result<Self, String> {
         let cwd = std::env::current_dir().map_err(|error| format!("current directory: {error}"))?;
+        Self::for_workspace(&cwd)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_workspace(_workspace: &Path) -> Result<Self, String> {
+        Self::for_current_dir()
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn for_workspace(workspace: &Path) -> Result<Self, String> {
         let config_dir = dirs::config_dir()
             .ok_or_else(|| "cannot locate the platform config directory".to_string())?;
-        Ok(Self::new(config_dir.join("programmer"), cwd))
+        Ok(Self::new(
+            config_dir.join("programmer"),
+            workspace.to_path_buf(),
+        ))
     }
 
     /// Build a store at explicit roots. Split from [`Self::for_current_dir`]
@@ -847,6 +860,74 @@ mod tests {
     fn implicit_memory_configuration_is_disabled_in_unit_tests() {
         let error = MemoryManager::for_current_dir().unwrap_err();
         assert!(error.contains("real memory configuration is disabled in unit tests"));
+    }
+
+    #[test]
+    fn two_workspaces_isolate_project_memory_and_share_only_global_memory() {
+        let original = std::env::current_dir().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "programmer-memory-isolation-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let first_workspace = root.join("first");
+        let second_workspace = root.join("second");
+        std::fs::create_dir_all(&first_workspace).unwrap();
+        std::fs::create_dir_all(&second_workspace).unwrap();
+        let first = MemoryManager::new(root.join("config"), first_workspace.clone());
+        let second = MemoryManager::new(root.join("config"), second_workspace);
+        let entry = first
+            .remember(
+                MemoryScope::Project,
+                MemoryKind::Decision,
+                "Use first project storage".into(),
+                vec![],
+            )
+            .unwrap();
+        second
+            .remember(
+                MemoryScope::Project,
+                MemoryKind::Decision,
+                "Use second project storage".into(),
+                vec![],
+            )
+            .unwrap();
+        first
+            .remember(
+                MemoryScope::Global,
+                MemoryKind::Preference,
+                "Prefer explicit names".into(),
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(
+            first.list(Some(MemoryScope::Project)).unwrap()[0].content,
+            "Use first project storage"
+        );
+        assert_eq!(
+            second.list(Some(MemoryScope::Project)).unwrap()[0].content,
+            "Use second project storage"
+        );
+        assert!(
+            second
+                .update(&entry.id, Some("Wrong workspace".into()), None, None)
+                .is_err()
+        );
+        second.touch(std::slice::from_ref(&entry.id)).unwrap();
+        assert_eq!(
+            first.list(Some(MemoryScope::Project)).unwrap()[0].use_count,
+            0
+        );
+        assert_eq!(
+            second.list(Some(MemoryScope::Global)).unwrap()[0].content,
+            "Prefer explicit names"
+        );
+        let reopened = MemoryManager::new(root.join("config"), first_workspace);
+        assert_eq!(
+            reopened.list(Some(MemoryScope::Project)).unwrap()[0].id,
+            entry.id
+        );
+        assert_eq!(std::env::current_dir().unwrap(), original);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

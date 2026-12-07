@@ -13,7 +13,7 @@ use crate::conversation::Conversation;
 use crate::peers::{PeerEnvelope, PeerKind, inbox, online::Presence, store::Store};
 use crate::response::message_item::MessageItem;
 
-pub(super) struct PeerRuntime {
+pub(crate) struct PeerRuntime {
     state: Arc<State>,
     presence: Mutex<Option<Presence>>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -31,7 +31,7 @@ struct State {
 }
 
 impl PeerRuntime {
-    pub(super) fn start(
+    pub(crate) fn start(
         session: String,
         conversation: Arc<Mutex<Conversation>>,
         client: Client<OpenAIConfig>,
@@ -96,7 +96,7 @@ impl PeerRuntime {
         })
     }
 
-    pub(super) async fn ready(&self) -> Result<Vec<PeerEnvelope>, String> {
+    pub(crate) async fn ready(&self) -> Result<Vec<PeerEnvelope>, String> {
         let (sender, receiver) = oneshot::channel();
         self.flush
             .send(sender)
@@ -110,14 +110,14 @@ impl PeerRuntime {
     }
 
     /// Acknowledge only after the follow-up and its history have been saved.
-    pub(super) fn acknowledge(&self, exchanges: &[PeerEnvelope]) -> Result<(), String> {
+    pub(crate) fn acknowledge(&self, exchanges: &[PeerEnvelope]) -> Result<(), String> {
         for exchange in exchanges {
             self.state.inbox.remove(&self.state.session, &exchange.id)?;
         }
         Ok(())
     }
 
-    pub(super) async fn close(&self) {
+    pub(crate) async fn close(&self) {
         let worker = self.worker.lock().unwrap().take();
         if let Some(worker) = worker {
             worker.abort();

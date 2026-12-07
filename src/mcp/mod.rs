@@ -29,7 +29,7 @@ pub mod types;
 use client::McpClient;
 use http_client::McpHttpClient;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use types::{CallToolResult, McpServerConfig, McpTool};
 
@@ -222,8 +222,9 @@ impl McpServer {
 }
 
 /// Manages all configured MCP server connections.
+#[derive(Clone, Default)]
 pub struct McpManager {
-    servers: HashMap<String, McpServer>,
+    servers: HashMap<String, Arc<McpServer>>,
     pub(crate) startup_errors: Vec<String>,
 }
 
@@ -256,6 +257,12 @@ impl McpServerStatus {
 }
 
 impl McpManager {
+    /// Combine independently connected servers without duplicating connections.
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.servers.extend(other.servers);
+        self.startup_errors.extend(other.startup_errors);
+    }
+
     /// Initialise all configured MCP servers concurrently and report each
     /// connection as it completes, so one slow or hung server delays startup
     /// by its own handshake timeout rather than adding to every other server's.
@@ -315,12 +322,12 @@ impl McpManager {
 
         // Assemble in configuration order so errors are reported
         // deterministically and a duplicated name resolves as before.
-        let mut servers: HashMap<String, McpServer> = HashMap::new();
+        let mut servers: HashMap<String, Arc<McpServer>> = HashMap::new();
         let mut startup_errors: Vec<String> = Vec::new();
         for (cfg, result) in configs.iter().zip(results) {
             match result {
                 Some(Ok(server)) => {
-                    servers.insert(cfg.name.clone(), server);
+                    servers.insert(cfg.name.clone(), Arc::new(server));
                 }
                 Some(Err(e)) => startup_errors.push(format!("MCP server '{}': {e}", cfg.name)),
                 None => {}

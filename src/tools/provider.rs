@@ -493,9 +493,14 @@ impl ToolProvider for LocalToolProvider {
                 .or(self.conversation_history.as_ref())
                 .map(|conversation| conversation.lock().unwrap().context_memory_ids())
                 .unwrap_or_default();
-            memory::run_excluding(&call.arguments, self.memory_model.as_ref(), &excluded)
-                .await
-                .map(FunctionCallOutput::Text)
+            memory::run_excluding_in(
+                &call.arguments,
+                self.memory_model.as_ref(),
+                &excluded,
+                &self.security.snapshot().workspace_path(),
+            )
+            .await
+            .map(FunctionCallOutput::Text)
         } else if call.name == conversation_history::NAME {
             let conversation = self.conversation_history.as_ref().ok_or_else(|| {
                 "error: this session has no compacted conversation history".to_string()

@@ -92,6 +92,12 @@ impl UsageSummary {
 impl Default for Conversation {
     fn default() -> Self {
         let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("unknown"));
+        Self::new_in(workspace)
+    }
+}
+
+impl Conversation {
+    pub fn new_in(workspace: PathBuf) -> Self {
         Self {
             system_environment_info: crate::tools::environment_info_for_workspace(&workspace),
             system_prompt_workspace: workspace.clone(),
@@ -109,6 +115,10 @@ impl Default for Conversation {
 }
 
 impl Conversation {
+    pub fn workspace(&self) -> &std::path::Path {
+        &self.actual_workspace
+    }
+
     /// Initialize a newly spawned conversation before its first request.
     pub fn initialize_workspace(&mut self, workspace: PathBuf) {
         self.actual_workspace = workspace;

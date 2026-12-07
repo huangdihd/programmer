@@ -26,6 +26,7 @@ pub(crate) mod assembly;
 pub(crate) mod classify;
 pub(crate) mod hooks;
 pub(crate) mod request;
+pub(crate) mod runtime_assembly;
 pub(crate) mod stream;
 pub(crate) mod surface;
 mod suspension;
@@ -280,10 +281,13 @@ fn spawn_memory_association(
     context: String,
     query: String,
     excluded: std::collections::HashSet<String>,
+    workspace: std::path::PathBuf,
 ) -> MemoryAssociationTask {
     MemoryAssociationTask {
         handle: Some(tokio::spawn(async move {
-            model.associate(&context, &query, &excluded).await
+            model
+                .associate_in(&context, &query, &excluded, &workspace)
+                .await
         })),
     }
 }
@@ -514,11 +518,13 @@ impl TurnRunner {
             .filter(|_| resume.is_none())
             .and_then(|memory_model| {
                 association_context(conversation).map(|(context, query)| {
+                    let conversation = conversation.lock().unwrap();
                     spawn_memory_association(
                         memory_model.clone(),
                         context,
                         query,
-                        conversation.lock().unwrap().context_memory_ids(),
+                        conversation.context_memory_ids(),
+                        conversation.workspace().to_path_buf(),
                     )
                 })
             });

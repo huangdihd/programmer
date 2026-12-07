@@ -433,10 +433,14 @@ impl SessionManager {
 
     /// Create a brand-new session with a random UUID.
     pub(crate) fn create(&self) -> SessionSnapshot {
+        let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.create_in(&workspace)
+    }
+
+    pub(crate) fn create_in(&self, workspace: &std::path::Path) -> SessionSnapshot {
         let uuid = uuid_v4();
         let now = now_secs();
-        let working_dir =
-            std::env::current_dir().map_or_else(|_| ".".to_string(), |p| p.display().to_string());
+        let working_dir = workspace.display().to_string();
         SessionSnapshot {
             uuid,
             title: String::new(),

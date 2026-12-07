@@ -35,6 +35,27 @@ impl HeadlessSession {
         no_save: bool,
         save_session: bool,
     ) -> Result<Option<Self>> {
+        let workspace = std::env::current_dir()?;
+        Self::open_in(
+            manager,
+            resume,
+            continue_session,
+            fork,
+            no_save,
+            save_session,
+            &workspace,
+        )
+    }
+
+    pub(crate) fn open_in(
+        manager: SessionManager,
+        resume: Option<&str>,
+        continue_session: bool,
+        fork: bool,
+        no_save: bool,
+        save_session: bool,
+        workspace: &std::path::Path,
+    ) -> Result<Option<Self>> {
         if resume.is_some() && continue_session {
             return Err(eyre!("--resume conflicts with --continue"));
         }
@@ -44,13 +65,13 @@ impl HeadlessSession {
         if (fork || no_save) && resume.is_none() && !continue_session {
             return Err(eyre!("--fork and --no-save require --resume or --continue"));
         }
-        let cwd = std::env::current_dir()?;
+        let cwd = workspace;
         let source = if let Some(uuid) = resume {
             Some(uuid::Uuid::parse_str(uuid)?.to_string())
         } else if continue_session {
             let sessions = manager.list_all().map_err(|e| eyre!(e))?;
             Some(
-                sessions_for_working_dir(&sessions, &cwd)
+                sessions_for_working_dir(&sessions, cwd)
                     .first()
                     .ok_or_else(|| eyre!("no saved session in {} to continue", cwd.display()))?
                     .uuid
@@ -74,7 +95,7 @@ impl HeadlessSession {
                 (snapshot, lock)
             }
         } else if save_session {
-            let snapshot = manager.create();
+            let snapshot = manager.create_in(workspace);
             let lock = lock(&manager, &snapshot.uuid)?;
             (snapshot, lock)
         } else {
@@ -220,6 +241,63 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn explicit_workspace_save_and_continue_are_isolated() {
+        let store = Store::new();
+        let workspace = store.0.join("workspace");
+        let mut session =
+            HeadlessSession::open_in(store.manager(), None, false, false, false, true, &workspace)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            session.snapshot.working_dir,
+            workspace.display().to_string()
+        );
+        session.save().unwrap();
+        let id = session.snapshot.uuid.clone();
+        drop(session);
+        assert!(store.open(None, true, false, false).is_err());
+        let resumed =
+            HeadlessSession::open_in(store.manager(), None, true, false, false, false, &workspace)
+                .unwrap()
+                .unwrap();
+        assert_eq!(resumed.snapshot.uuid, id);
+        let other_workspace = store.0.join("other-workspace");
+        let mut other = HeadlessSession::open_in(
+            store.manager(),
+            None,
+            false,
+            false,
+            false,
+            true,
+            &other_workspace,
+        )
+        .unwrap()
+        .unwrap();
+        let other_id = other.snapshot.uuid.clone();
+        other.save().unwrap();
+        drop(other);
+        drop(resumed);
+        let other_resumed = HeadlessSession::open_in(
+            store.manager(),
+            None,
+            true,
+            false,
+            false,
+            false,
+            &other_workspace,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(other_resumed.snapshot.uuid, other_id);
+        assert_ne!(other_resumed.snapshot.uuid, id);
+        let first_resumed =
+            HeadlessSession::open_in(store.manager(), None, true, false, false, false, &workspace)
+                .unwrap()
+                .unwrap();
+        assert_eq!(first_resumed.snapshot.uuid, id);
     }
 
     #[test]

@@ -1,4 +1,6 @@
 //! ACP wire-level tests using local mock model responses.
+#[path = "isolation_tests.rs"]
+mod isolation_tests;
 use agent_client_protocol::{Channel, TransportFrame};
 use clap::Parser;
 use futures::StreamExt;
@@ -742,6 +744,39 @@ async fn client_http_mcp_server_exposes_tools_to_model() {
     harness.send(json!({"jsonrpc":"2.0","id":20,"method":"session/close","params":{"sessionId":created["result"]["sessionId"]}}));
     let closed = harness.response(20).await;
     assert!(closed.get("error").is_none(), "{closed}");
+}
+
+#[tokio::test]
+async fn model_discovery_updates_options_without_blocking_session_creation() {
+    let mut harness = Harness::new(vec![]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let provider = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let length = socket.read(&mut request).await.unwrap();
+        assert!(String::from_utf8_lossy(&request[..length]).starts_with("GET /models"));
+        released.await.unwrap();
+        let body = r#"{"object":"list","data":[{"id":"discovered","object":"model","created":0,"owned_by":"test"}]}"#;
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    });
+    let configuration = harness.configuration.providers.get_mut("mock").unwrap();
+    configuration.models = None;
+    configuration.base_url = format!("http://{address}");
+    harness.reconnect().await;
+    let session = harness.session().await;
+    release.send(()).unwrap();
+    loop {
+        let notification = harness.receive().await;
+        if notification["params"]["sessionId"] == session
+            && notification["params"]["update"]["sessionUpdate"] == "config_option_update"
+        {
+            assert!(notification.to_string().contains("mock/discovered"));
+            break;
+        }
+    }
+    provider.await.unwrap();
 }
 
 #[tokio::test]

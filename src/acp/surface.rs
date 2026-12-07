@@ -21,6 +21,10 @@ use crate::tool_outcome::CallInterruption;
 /// fails closed; the runner never interprets transport failure as consent.
 pub(super) enum SurfaceMessage {
     Notification(acp::SessionNotification),
+    Elicitation {
+        request: acp::CreateElicitationRequest,
+        response: oneshot::Sender<acp::CreateElicitationResponse>,
+    },
     Permission {
         request: acp::RequestPermissionRequest,
         response: oneshot::Sender<acp::RequestPermissionResponse>,
@@ -45,6 +49,8 @@ pub(super) struct AcpSurface {
     state: Mutex<SurfaceState>,
     skill_prompt: Option<String>,
     plan: bool,
+    elicitation: bool,
+    compactor: Option<Arc<crate::runner::runtime_assembly::compaction::Compactor>>,
     todos: Option<Arc<Mutex<crate::todos::TodoList>>>,
 }
 
@@ -78,12 +84,27 @@ impl AcpSurface {
             state: Mutex::new(state),
             skill_prompt: None,
             plan: false,
+            elicitation: false,
+            compactor: None,
             todos: None,
         }
     }
 
     pub(super) fn with_skill_prompt(mut self, skill_prompt: Option<String>) -> Self {
         self.skill_prompt = skill_prompt;
+        self
+    }
+
+    pub(super) fn with_compactor(
+        mut self,
+        compactor: Arc<crate::runner::runtime_assembly::compaction::Compactor>,
+    ) -> Self {
+        self.compactor = Some(compactor);
+        self
+    }
+
+    pub(super) fn with_elicitation(mut self, enabled: bool) -> Self {
+        self.elicitation = enabled;
         self
     }
 
@@ -348,8 +369,161 @@ impl AcpSurface {
     }
 }
 
+async fn answer_question(
+    question: crate::tools::ask_user::QuestionRequest,
+    session_id: acp::SessionId,
+    sender: mpsc::UnboundedSender<SurfaceMessage>,
+    cancel: CancellationToken,
+    elicitation: bool,
+) {
+    use crate::tools::ask_user::{QUESTION_DISMISSED, QUESTION_UNAVAILABLE, QuestionKind};
+    if elicitation {
+        let description = match &question.question.kind {
+            QuestionKind::Choice {
+                options,
+                other_index,
+            } => options
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| index != other_index)
+                .map(|(_, option)| option.as_str())
+                .collect::<Vec<_>>()
+                .join("; "),
+            QuestionKind::Text => String::new(),
+        };
+        let schema = acp::ElicitationSchema::new().property(
+            "answer",
+            acp::StringPropertySchema::new()
+                .description(format!("Answer in your own words or choose: {description}")),
+            true,
+        );
+        let request = acp::CreateElicitationRequest::new(
+            acp::ElicitationFormMode::new(acp::ElicitationSessionScope::new(session_id), schema),
+            question.question.text,
+        );
+        let (response, receiver) = oneshot::channel();
+        if sender
+            .send(SurfaceMessage::Elicitation { request, response })
+            .is_err()
+        {
+            return;
+        }
+        let Some(Ok(response)) = cancel.wait_or(receiver).await else {
+            return;
+        };
+        let answer = match response.action {
+            acp::ElicitationAction::Accept(accepted) => accepted
+                .content
+                .and_then(|mut content| content.remove("answer"))
+                .and_then(|answer| match answer {
+                    acp::ElicitationContentValue::String(answer) => Some(answer),
+                    _ => None,
+                }),
+            acp::ElicitationAction::Decline | acp::ElicitationAction::Cancel => {
+                Some(QUESTION_DISMISSED.into())
+            }
+            _ => None,
+        };
+        if let Some(answer) = answer {
+            let _ = question.answer.send(answer);
+        }
+        return;
+    }
+    let QuestionKind::Choice {
+        options,
+        other_index,
+    } = question.question.kind
+    else {
+        let _ = question.answer.send(QUESTION_UNAVAILABLE.into());
+        return;
+    };
+    let choices = options
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != other_index)
+        .map(|(index, option)| {
+            acp::PermissionOption::new(
+                format!("answer_{index}"),
+                option.clone(),
+                acp::PermissionOptionKind::AllowOnce,
+            )
+        })
+        .collect();
+    let request = acp::RequestPermissionRequest::new(
+        session_id,
+        acp::ToolCallUpdate::new(
+            format!("question-{}", uuid::Uuid::new_v4()),
+            acp::ToolCallUpdateFields::new().title(question.question.text),
+        ),
+        choices,
+    );
+    let (response, receiver) = oneshot::channel();
+    if sender
+        .send(SurfaceMessage::Permission { request, response })
+        .is_err()
+    {
+        return;
+    }
+    let Some(Ok(response)) = cancel.wait_or(receiver).await else {
+        return;
+    };
+    let answer = match response.outcome {
+        acp::RequestPermissionOutcome::Selected(selected) => selected
+            .option_id
+            .0
+            .strip_prefix("answer_")
+            .and_then(|index| index.parse::<usize>().ok())
+            .filter(|index| *index != other_index)
+            .and_then(|index| options.get(index))
+            .cloned(),
+        acp::RequestPermissionOutcome::Cancelled => Some(QUESTION_DISMISSED.into()),
+        _ => None,
+    };
+    if let Some(answer) = answer {
+        let _ = question.answer.send(answer);
+    }
+}
+
 #[async_trait::async_trait]
 impl AgentSurface for AcpSurface {
+    async fn usage_safe_point(&self, input_tokens: u32) -> Result<(), crate::runner::RunnerError> {
+        self.flush();
+        if let Some(compactor) = &self.compactor {
+            compactor
+                .run_with_events(
+                    input_tokens,
+                    &self.conversation,
+                    &self.cancel,
+                    |phase, error| {
+                        let detail = error.map(|error| format!(": {error}")).unwrap_or_default();
+                        self.text(
+                            &format!("\n[Programmer] Context compaction {phase}{detail}\n"),
+                            true,
+                        );
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn questions(&self) -> Option<crate::tools::ask_user::QuestionHandler> {
+        let sender = self.sender.clone();
+        let session_id = self.session_id.clone();
+        let cancel = self.cancel.clone();
+        let elicitation = self.elicitation;
+        Some(crate::tools::ask_user::QuestionHandler::new(
+            move |question| {
+                let sender = sender.clone();
+                let session_id = session_id.clone();
+                let cancel = cancel.clone();
+                tokio::spawn(async move {
+                    answer_question(question, session_id, sender, cancel, elicitation).await;
+                });
+            },
+        ))
+    }
+
     fn observes_file_diffs(&self) -> bool {
         true
     }
@@ -798,6 +972,88 @@ mod tests {
         };
         let (decision, ()) = tokio::join!(surface.review(&call, "needs approval", (1, 1)), client);
         assert!(matches!(decision, ReviewDecision::Deny { .. }));
+    }
+
+    #[tokio::test]
+    async fn questions_use_elicitation_for_text_and_permissions_for_choices() {
+        use crate::tools::ask_user;
+        for elicitation in [false, true] {
+            let (surface, mut receiver) = setup();
+            let surface = surface.with_elicitation(elicitation);
+            let handler = surface.questions().unwrap();
+            let run = ask_user::run(
+                r#"{"question":"Proceed?","kind":"yes_no"}"#,
+                &handler,
+                &surface.cancel,
+                crate::cancel::OperationId::UNTAGGED,
+            );
+            let client = async {
+                match receiver.recv().await.unwrap() {
+                    SurfaceMessage::Elicitation { request, response } => {
+                        assert!(elicitation);
+                        assert_eq!(request.message, "Proceed?");
+                        response
+                            .send(acp::CreateElicitationResponse::new(
+                                acp::ElicitationAcceptAction::new().content(
+                                    std::collections::BTreeMap::from([(
+                                        "answer".into(),
+                                        acp::ElicitationContentValue::String("Yes".into()),
+                                    )]),
+                                ),
+                            ))
+                            .unwrap();
+                    }
+                    SurfaceMessage::Permission { request, response } => {
+                        assert!(!elicitation);
+                        assert_eq!(request.options.len(), 2);
+                        response
+                            .send(acp::RequestPermissionResponse::new(
+                                acp::RequestPermissionOutcome::Selected(
+                                    acp::SelectedPermissionOutcome::new("answer_0"),
+                                ),
+                            ))
+                            .unwrap();
+                    }
+                    _ => panic!("expected question"),
+                }
+            };
+            let (answer, ()) = tokio::join!(run, client);
+            assert_eq!(answer.unwrap(), "Yes");
+        }
+    }
+
+    #[tokio::test]
+    async fn text_question_without_elicitation_fails_explicitly() {
+        let (surface, _receiver) = setup();
+        let answer = crate::tools::ask_user::run(
+            r#"{"question":"Explain","kind":"text"}"#,
+            &surface.questions().unwrap(),
+            &surface.cancel,
+            crate::cancel::OperationId::UNTAGGED,
+        )
+        .await;
+        assert!(
+            answer
+                .unwrap_err()
+                .contains("does not support form elicitation")
+        );
+    }
+
+    #[test]
+    fn characterization_surface_preserves_workspace_and_default_context() {
+        let (surface, _receiver) = setup();
+        assert!(surface.observes_file_diffs());
+        assert!(!surface.suspend_enabled());
+        assert!(surface.skill_prompt().is_none());
+        assert!(surface.plan_prompt().is_none());
+        let call = FunctionToolCall {
+            arguments: r#"{"path":"nested/file.txt"}"#.into(),
+            ..call()
+        };
+        assert_eq!(
+            surface.tool_call(&call).locations[0].path,
+            surface.working_directory.join("nested/file.txt")
+        );
     }
 
     #[test]

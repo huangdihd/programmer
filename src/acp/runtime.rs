@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema as acp;
 use color_eyre::eyre::{Result, eyre};
@@ -14,18 +14,25 @@ use crate::cancel::CancellationToken;
 use crate::classifier::WorkMode;
 use crate::config::programmer_config::ProgrammerConfig;
 use crate::conversation::Conversation;
-use crate::runner::assembly::{AgentSpec, PolicySpec};
-use crate::runner::{AgentSurface, RunnerError, TurnResult, TurnRunner};
+use crate::runner::assembly::PolicySpec;
+use crate::runner::runtime_assembly::{RuntimeAssembly, RuntimeStartup};
+use crate::runner::{AgentSurface, RunnerError, TurnResult};
 use crate::session::{SessionLock, SessionManager, SessionSnapshot};
-use crate::tools::provider::LocalToolProvider;
 
 pub(crate) struct AcpRuntime {
     pub(crate) conversation: Arc<Mutex<Conversation>>,
     pub(crate) skill_prompt: Option<String>,
-    runner: TurnRunner,
+    assembly: RuntimeAssembly,
+    pub(crate) compactor: Arc<crate::runner::runtime_assembly::compaction::Compactor>,
+    configuration: ProgrammerConfig,
+    diagnostics_enabled: bool,
+    mcp_startup: Option<tokio::task::JoinHandle<()>>,
     session: SavedSession,
     pub(crate) todos: Arc<Mutex<crate::todos::TodoList>>,
     tasks: crate::tasks::TaskManager,
+    mcp_updates: tokio::sync::mpsc::UnboundedReceiver<crate::mcp::McpManager>,
+    mcp_manager: crate::mcp::McpManager,
+    task_events: tokio::sync::mpsc::UnboundedReceiver<crate::tasks::TaskLifecycleEvent>,
     security: Arc<crate::security::SecurityHandle>,
     activated_skills: Vec<String>,
     mode: WorkMode,
@@ -37,6 +44,16 @@ pub(crate) struct AcpRuntime {
 }
 
 impl AcpRuntime {
+    #[cfg(test)]
+    pub(crate) fn test_runner(&self) -> &crate::runner::TurnRunner {
+        &self.assembly.runner
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_security(&self) -> &Arc<crate::security::SecurityHandle> {
+        &self.security
+    }
+
     #[cfg(test)]
     pub(crate) async fn build(
         cwd: PathBuf,
@@ -116,15 +133,19 @@ impl AcpRuntime {
             }
             config.mcp_servers.push(server);
         }
-        if args.compact_tokens.is_some() || args.mandatory_compact_tokens.is_some() {
-            return Err(eyre!(
-                "ACP does not yet support context compaction overrides"
-            ));
+        if args.no_compact {
+            config.auto_compact_tokens = 0;
+            config.mandatory_compact_tokens = 0;
+        } else {
+            if let Some(tokens) = args.compact_tokens {
+                config.auto_compact_tokens = tokens;
+            }
+            if let Some(tokens) = args.mandatory_compact_tokens {
+                config.mandatory_compact_tokens = tokens;
+            }
         }
-        if config.memory.enabled && !args.no_memory {
-            eprintln!(
-                "warning: ACP persistent memory is disabled until its backend supports per-session workspaces"
-            );
+        if args.no_memory {
+            config.memory.enabled = false;
         }
         if args.vision || args.no_vision {
             config.vision_enabled = args.vision;
@@ -157,15 +178,6 @@ impl AcpRuntime {
             security.restore_snapshots(&session.snapshot.file_snapshots);
         }
         let security = Arc::new(crate::security::SecurityHandle::new(Arc::new(security)));
-        let providers = crate::providers::ProviderManager::from_config(&config);
-        let model = args
-            .model
-            .clone()
-            .unwrap_or_else(|| providers.default_model());
-        let (client, model_name) = providers
-            .resolve(&model)
-            .map(|(client, name)| (client.clone(), name))
-            .ok_or_else(|| eyre!("unknown provider/model: {model}"))?;
         let mode = args.work_mode.unwrap_or(WorkMode::Auto);
         if mode == WorkMode::Yolo && !allow_yolo {
             return Err(eyre!("saved YOLO mode requires explicit authorization"));
@@ -174,19 +186,6 @@ impl AcpRuntime {
             .classifier_model
             .clone()
             .or(config.classifier_model.clone());
-        let classifier_model = args
-            .classifier_model
-            .as_deref()
-            .or(config.classifier_model.as_deref())
-            .unwrap_or(&model);
-        let policy = PolicySpec::resolve(
-            mode,
-            &providers,
-            classifier_model,
-            config.classifier_top_logprobs,
-            Arc::new(Mutex::new(HashSet::new())),
-        )
-        .ok_or_else(|| eyre!("unknown classifier provider/model: {classifier_model}"))?;
         let mut skills = crate::skills::SkillRegistry::load_for_workspace(&cwd);
         if id.is_some()
             && (session.snapshot.skill_selection_saved
@@ -194,103 +193,108 @@ impl AcpRuntime {
         {
             skills.set_activated(&session.snapshot.activated_skills);
         }
-        let skill_prompt = skills.catalog_prompt();
-        let activated_skills = skills.activated_names().to_vec();
-        let mut conversation = Conversation::new();
-        conversation.initialize_workspace(cwd.clone());
-        let conversation = Arc::new(Mutex::new(conversation));
-        if id.is_some() {
-            let mut conversation = conversation.lock().unwrap();
-            conversation.restore_items(SessionManager::into_items(session.snapshot.clone()));
-            conversation.last_request_input_tokens = session.snapshot.last_request_input_tokens;
-            crate::tool_outcome::restore_unfinished_calls(&mut conversation);
-            if let Some(note) = crate::tool_outcome::restored_workers_note(
-                &session.snapshot.tasks,
-                &session.snapshot.agents,
-            ) {
-                conversation.add_meta("▸ System", note);
-            }
-        }
-        let todos = Arc::new(Mutex::new(crate::todos::TodoList {
-            todos: session.snapshot.todos.clone(),
-        }));
-        let tasks = crate::tasks::TaskManager::default();
-        tasks.restore(&session.snapshot.tasks);
-        let diagnostics_state = Arc::new(Mutex::new(crate::runner::DiagnosticsState::default()));
-        // The memory backend still resolves its project from process cwd. Do not
-        // expose it until it accepts the session workspace explicitly.
-        let local = LocalToolProvider::new(todos.clone(), security.clone())
-            .with_tasks(tasks.clone())
-            .with_diagnostics_state(diagnostics_state.clone())
-            .with_memory_enabled(false);
-        let mcp = if config.mcp_servers.is_empty() {
+        let assembly = RuntimeAssembly::build(
+            args,
+            config.clone(),
+            security.clone(),
+            id.map(|_| session.snapshot.clone()),
+            Some(session.snapshot.uuid.clone()),
+            RuntimeStartup::ConfiguredOnly,
+            |_| {},
+        )
+        .await?;
+        // Each server connects independently; slow handshakes cannot hide tools
+        // from servers that are already ready.
+        let (mcp_sender, mcp_updates) = tokio::sync::mpsc::unbounded_channel();
+        let mcp_startup = if config.mcp_servers.is_empty() {
             None
         } else {
-            let manager = crate::mcp::McpManager::from_config_with_security(
-                &config.mcp_servers,
-                &cwd.to_string_lossy(),
-                &security.snapshot(),
-            )
-            .await;
-            if !servers.is_empty() && !manager.startup_errors.is_empty() {
-                return Err(eyre!(
-                    "MCP startup failed: {}",
-                    manager.startup_errors.join("; ")
-                ));
-            }
-            for error in &manager.startup_errors {
-                eprintln!("warning: {error}");
-            }
-            Some(Arc::new(manager))
+            let servers = config.mcp_servers.clone();
+            let security = security.clone();
+            Some(tokio::spawn(async move {
+                use futures::stream::{FuturesUnordered, StreamExt};
+                let workspace = cwd.to_string_lossy().into_owned();
+                let security = security.snapshot();
+                let mut pending: FuturesUnordered<_> = servers
+                    .iter()
+                    .map(|server| {
+                        crate::mcp::McpManager::from_config_with_security(
+                            std::slice::from_ref(server),
+                            &workspace,
+                            &security,
+                        )
+                    })
+                    .collect();
+                while let Some(manager) = pending.next().await {
+                    if mcp_sender.send(manager).is_err() {
+                        break;
+                    }
+                }
+            }))
         };
-        let hooks = if args.no_diagnostics {
-            Vec::new()
-        } else {
-            crate::runner::hooks::standard_hooks_with_security(diagnostics_state, security.clone())
-        };
-        let mut runner = AgentSpec {
-            client,
-            model_name,
-            model_str: model,
-            local,
-            skills: skills.clone(),
-            mcp,
-            extra_providers: Vec::new(),
-            policy,
-            soul: config.soul,
-            coauthor: config.git_coauthor,
-            vision_enabled: config.vision_enabled,
-            thinking_level: args.thinking.unwrap_or_default(),
-            memory_model: None,
-            hooks,
-            stream_retrying: Arc::new(AtomicBool::new(false)),
-            max_steps: args.max_steps,
-        }
-        .build();
-        for pattern in runner.set_tool_filter(crate::runner::ToolFilter {
-            allowed: args.allowed_tools.clone(),
-            disallowed: args.disallowed_tools.clone(),
-        }) {
-            eprintln!("warning: tool pattern '{pattern}' matches no available tools");
-        }
+        let (task_sender, task_events) = tokio::sync::mpsc::unbounded_channel();
+        assembly.tasks.install_event_sink(task_sender);
         let mut runtime = Self {
-            conversation,
-            skill_prompt,
-            runner,
+            mcp_updates,
+            mcp_manager: crate::mcp::McpManager::default(),
+            task_events,
+            conversation: assembly.conversation.clone(),
+            skill_prompt: assembly.skill_prompt.clone(),
+            compactor: assembly.compactor.clone(),
+            todos: assembly.todos.clone(),
+            tasks: assembly.tasks.clone(),
+            activated_skills: assembly.activated_skills.clone(),
+            providers: assembly.provider_manager.clone(),
+            assembly,
             session,
-            todos,
-            tasks,
             security,
-            activated_skills,
             mode,
-            providers,
             classifier_model: classifier_override,
             classifier_top_logprobs: config.classifier_top_logprobs,
             allow_yolo,
             skills,
+            configuration: config,
+            diagnostics_enabled: !args.no_diagnostics,
+            mcp_startup,
         };
         runtime.persist()?;
         Ok(runtime)
+    }
+
+    pub(crate) fn discovery_configuration(&self) -> ProgrammerConfig {
+        self.configuration.clone()
+    }
+
+    pub(crate) fn apply_discovery(&mut self, providers: crate::providers::ProviderManager) {
+        self.providers = providers.clone();
+        self.assembly.provider_manager = providers.clone();
+        self.assembly
+            .configure_children(|child| child.provider_manager = Arc::new(providers));
+        self.refresh_compactor();
+    }
+
+    fn refresh_compactor(&mut self) {
+        self.compactor = Arc::new(crate::runner::runtime_assembly::compaction::Compactor::new(
+            &self.configuration,
+            self.model(),
+            &self.providers,
+            self.assembly.runner.thinking_level,
+        ));
+        self.assembly.compactor = self.compactor.clone();
+    }
+
+    fn refresh_children(&mut self, policy: PolicySpec) {
+        let client = self.assembly.runner.client.clone();
+        let model_name = self.assembly.runner.model_name.clone();
+        let model = self.model().to_owned();
+        let label = format!("approved by {} mode (ACP sub-agent)", self.mode.label());
+        self.assembly.configure_children(|child| {
+            child.client = client;
+            child.model_name = model_name;
+            child.model_str = model;
+            child.policy = policy;
+            child.approval_label = label;
+        });
     }
 
     pub(crate) fn mode(&self) -> WorkMode {
@@ -318,13 +322,14 @@ impl AcpRuntime {
         }
         let policy = self.policy(mode, self.model())?;
         let previous_mode = self.mode;
-        let previous_policy = std::mem::replace(&mut self.runner.policy, policy.build());
+        let previous_policy = std::mem::replace(&mut self.assembly.runner.policy, policy.build());
         self.mode = mode;
         if let Err(error) = self.persist() {
             self.mode = previous_mode;
-            self.runner.policy = previous_policy;
+            self.assembly.runner.policy = previous_policy;
             return Err(error);
         }
+        self.refresh_children(policy);
         Ok(())
     }
 
@@ -340,7 +345,7 @@ impl AcpRuntime {
     }
 
     pub(crate) fn model(&self) -> &str {
-        &self.runner.model_str
+        &self.assembly.runner.model_str
     }
 
     pub(crate) fn models(&self) -> Vec<String> {
@@ -393,23 +398,25 @@ impl AcpRuntime {
         let client = client.clone();
         let policy = self.policy(self.mode, model)?;
         let previous = (
-            self.runner.client.clone(),
-            self.runner.model_name.clone(),
-            self.runner.model_str.clone(),
+            self.assembly.runner.client.clone(),
+            self.assembly.runner.model_name.clone(),
+            self.assembly.runner.model_str.clone(),
         );
-        let previous_policy = std::mem::replace(&mut self.runner.policy, policy.build());
-        self.runner.client = client;
-        self.runner.model_name = name;
-        self.runner.model_str = model.to_owned();
+        let previous_policy = std::mem::replace(&mut self.assembly.runner.policy, policy.build());
+        self.assembly.runner.client = client;
+        self.assembly.runner.model_name = name;
+        self.assembly.runner.model_str = model.to_owned();
         if let Err(error) = self.persist() {
             (
-                self.runner.client,
-                self.runner.model_name,
-                self.runner.model_str,
+                self.assembly.runner.client,
+                self.assembly.runner.model_name,
+                self.assembly.runner.model_str,
             ) = previous;
-            self.runner.policy = previous_policy;
+            self.assembly.runner.policy = previous_policy;
             return Err(error);
         }
+        self.refresh_children(policy);
+        self.refresh_compactor();
         Ok(())
     }
 
@@ -454,10 +461,19 @@ impl AcpRuntime {
     }
 
     pub(crate) async fn shutdown(&self) -> Result<()> {
-        self.tasks
+        if let Some(startup) = &self.mcp_startup {
+            startup.abort();
+        }
+        self.assembly.agents.parent_finished();
+        let agents = self.assembly.agents.shutdown().await;
+        if let Some(peers) = &self.assembly.peers {
+            peers.close().await;
+        }
+        let tasks = self
+            .tasks
             .shutdown(std::time::Duration::from_secs(10))
-            .await
-            .map_err(|error| eyre!(error))
+            .await;
+        agents.and(tasks).map_err(|error| eyre!(error))
     }
 
     pub(crate) fn session_id(&self) -> &str {
@@ -465,13 +481,203 @@ impl AcpRuntime {
     }
 
     pub(crate) async fn run(
-        &self,
+        &mut self,
         surface: &dyn AgentSurface,
         cancel: CancellationToken,
     ) -> Result<TurnResult, RunnerError> {
-        self.runner
+        if let Some(startup) = self.mcp_startup.as_mut() {
+            // Give fast local servers one short readiness window. A remote
+            // handshake may continue in the background across prompt turns.
+            if let Ok(result) = cancel
+                .wait_or(tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    startup,
+                ))
+                .await
+                .ok_or(RunnerError::Cancelled)?
+            {
+                self.mcp_startup = None;
+                result.map_err(|error| runtime_error(format!("MCP startup failed: {error}")))?;
+            }
+        }
+        self.apply_mcp_updates(surface);
+        if self.diagnostics_enabled
+            && self
+                .assembly
+                .diagnostics_state
+                .lock()
+                .unwrap()
+                .baseline
+                .is_none()
+        {
+            let workspace = self.security.snapshot().workspace_path().to_path_buf();
+            let generation = self
+                .assembly
+                .diagnostics_state
+                .lock()
+                .unwrap()
+                .begin_update();
+            let snapshot = cancel
+                .wait_or(crate::diagnostics::collect(&workspace, &cancel))
+                .await
+                .flatten();
+            self.assembly
+                .diagnostics_state
+                .lock()
+                .unwrap()
+                .publish(generation, snapshot.as_ref());
+        }
+        self.drain_agent_completions();
+        self.assembly.agents.parent_started();
+        let mut result = self
+            .assembly
+            .runner
             .run_turn(&self.conversation, &cancel, surface)
-            .await
+            .await;
+        if result.is_ok()
+            && let Err(error) = self.wait_for_agents(surface, &cancel).await
+        {
+            result = Err(error);
+        }
+        if result.is_ok()
+            && let Err(error) = self.follow_up_peers(surface, &cancel).await
+        {
+            result = Err(error);
+        }
+        self.assembly.agents.parent_finished();
+        if cancel.is_cancelled() {
+            self.assembly.agents.cancel_all();
+            if let Err(error) = self.assembly.agents.shutdown().await {
+                surface.on_event(crate::runner::RunnerEvent::Notice(&error));
+            }
+        }
+        self.apply_mcp_updates(surface);
+        self.drain_agent_completions();
+        result
+    }
+
+    fn apply_mcp_updates(&mut self, surface: &dyn AgentSurface) {
+        let mut changed = false;
+        while let Ok(manager) = self.mcp_updates.try_recv() {
+            for error in &manager.startup_errors {
+                surface.on_event(crate::runner::RunnerEvent::Notice(error));
+            }
+            self.mcp_manager.merge(manager);
+            changed = true;
+        }
+        if changed {
+            self.assembly
+                .install_mcp(Arc::new(self.mcp_manager.clone()));
+        }
+    }
+
+    async fn wait_for_agents(
+        &self,
+        surface: &dyn AgentSurface,
+        cancel: &CancellationToken,
+    ) -> Result<(), RunnerError> {
+        self.assembly.agents.parent_finished();
+        let agents = self.assembly.agents.snapshot_all();
+        if agents.iter().any(|agent| !agent.status.is_terminal()) {
+            surface.on_event(crate::runner::RunnerEvent::Notice(
+                "Waiting for active sub-agents to finish.",
+            ));
+        }
+        for agent in agents {
+            while self
+                .assembly
+                .agents
+                .snapshot(agent.id)
+                .is_some_and(|agent| !agent.status.is_terminal())
+            {
+                cancel
+                    .wait_or(tokio::time::sleep(std::time::Duration::from_millis(50)))
+                    .await
+                    .ok_or(RunnerError::Cancelled)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn follow_up_peers(
+        &mut self,
+        surface: &dyn AgentSurface,
+        cancel: &CancellationToken,
+    ) -> Result<(), RunnerError> {
+        for _ in 0..3 {
+            let Some(peers) = &self.assembly.peers else {
+                return Ok(());
+            };
+            let exchanges = cancel
+                .wait_or(peers.ready())
+                .await
+                .ok_or(RunnerError::Cancelled)?
+                .map_err(runtime_error)?;
+            if exchanges.is_empty() {
+                return Ok(());
+            }
+            let text = crate::peers::inbox::follow_up_text(
+                &exchanges.iter().collect::<Vec<_>>(),
+                crate::peers::online::is_online,
+            );
+            use async_openai::types::responses::{
+                InputContent, InputMessage, InputRole, OutputStatus,
+            };
+            self.conversation.lock().unwrap().add_input_message(
+                async_openai::types::responses::MessageItem::Input(InputMessage {
+                    content: vec![InputContent::InputText(text.into())],
+                    role: InputRole::Developer,
+                    status: Some(OutputStatus::Completed),
+                }),
+            );
+            self.apply_mcp_updates(surface);
+            self.assembly.agents.parent_started();
+            self.assembly
+                .runner
+                .run_turn(&self.conversation, cancel, surface)
+                .await?;
+            self.wait_for_agents(surface, cancel).await?;
+            self.drain_agent_completions();
+            self.persist()
+                .map_err(|error| runtime_error(error.to_string()))?;
+            self.assembly
+                .peers
+                .as_ref()
+                .expect("peer runtime remains installed")
+                .acknowledge(&exchanges)
+                .map_err(runtime_error)?;
+        }
+        Ok(())
+    }
+
+    fn drain_agent_completions(&mut self) {
+        while let Ok(event) = self.task_events.try_recv() {
+            if event.new_status == crate::tasks::TaskStatus::Running || !event.should_notify_agent()
+            {
+                continue;
+            }
+            self.conversation.lock().unwrap().add_meta("Background task", format!(
+                "[Runtime note, not written by the user] Task #{} ({}) {:?}; exit code {:?}.\n{}\n{}",
+                event.task_id, event.name, event.new_status, event.exit_code,
+                event.stdout_tail, event.stderr_tail,
+            ));
+        }
+        for agent in self.assembly.agents.snapshot_all() {
+            if !agent.status.is_terminal() || !self.assembly.agents.should_notify_parent(agent.id) {
+                continue;
+            }
+            self.conversation.lock().unwrap().add_meta(
+                "Sub-agent",
+                format!(
+                    "[Runtime note, not written by the user] Sub-agent #{} ({}) {}.\n{}",
+                    agent.id,
+                    agent.name,
+                    agent.status.label(),
+                    agent.result.unwrap_or_default(),
+                ),
+            );
+            self.assembly.agents.consume_notification(agent.id);
+        }
     }
 
     /// Call after each turn, including cancellation and runner failures.
@@ -491,16 +697,33 @@ impl AcpRuntime {
         }
         snapshot.last_request_input_tokens = conversation.usage_summary().last_request_input_tokens;
         crate::session::SessionManager::set_items(snapshot, items);
-        snapshot.current_model = Some(self.runner.model_str.clone());
+        snapshot.current_model = Some(self.assembly.runner.model_str.clone());
         snapshot.work_mode = Some(self.mode);
-        snapshot.thinking_level = self.runner.thinking_level;
-        snapshot.vision_enabled = self.runner.vision_enabled;
+        snapshot.thinking_level = self.assembly.runner.thinking_level;
+        snapshot.vision_enabled = self.assembly.runner.vision_enabled;
         snapshot.todos = self.todos.lock().unwrap().todos.clone();
         snapshot.tasks = self.tasks.persist_all();
+        snapshot.agents = self.assembly.agents.persist_all();
         snapshot.activated_skills = self.activated_skills.clone();
         snapshot.skill_selection_saved = true;
         snapshot.file_snapshots = self.security.snapshot().persisted_snapshots();
         self.session.save()
+    }
+}
+
+fn runtime_error(message: String) -> RunnerError {
+    RunnerError::Api {
+        code: None,
+        message,
+    }
+}
+
+impl Drop for AcpRuntime {
+    fn drop(&mut self) {
+        if let Some(startup) = &self.mcp_startup {
+            startup.abort();
+        }
+        self.assembly.agents.cancel_all();
     }
 }
 
@@ -699,7 +922,7 @@ mod tests {
         assert!(serialized.contains(&format!("- Working directory: {}", workspace.0.display())));
         runtime.set_mode(WorkMode::Plan).unwrap();
         assert!(matches!(
-            runtime.runner.policy,
+            runtime.assembly.runner.policy,
             crate::runner::RunnerPolicy::Sync(_)
         ));
         assert!(runtime.set_mode(WorkMode::Yolo).is_err());
@@ -744,6 +967,97 @@ mod tests {
         assert_eq!(restored.mode(), WorkMode::Plan);
         assert_eq!(restored.model(), format!("{provider}/alternate"));
         assert!(restored.conversation.lock().unwrap().items().count() > 0);
+    }
+
+    #[tokio::test]
+    async fn restoration_preserves_todos_and_task_records() {
+        let workspace = Workspace::new();
+        let arguments = arguments();
+        let configuration = ProgrammerConfig::default();
+        let mut runtime = AcpRuntime::build(workspace.0.clone(), &arguments, configuration.clone())
+            .await
+            .unwrap();
+        let original = std::env::current_dir().unwrap();
+        super::super::input::append_prompt(
+            &mut runtime.conversation.lock().unwrap(),
+            vec![acp::ContentBlock::from("restoration marker")],
+        )
+        .unwrap();
+        runtime.persist().unwrap();
+        let id = runtime.session_id().to_owned();
+        let tasks = serde_json::to_value(&runtime.session.snapshot.tasks).unwrap();
+        let todos = serde_json::to_value(&runtime.session.snapshot.todos).unwrap();
+        drop(runtime);
+        let restored = AcpRuntime::load(workspace.0.clone(), &arguments, configuration, &id, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored.session.snapshot.tasks).unwrap(),
+            tasks
+        );
+        assert_eq!(
+            serde_json::to_value(&restored.session.snapshot.todos).unwrap(),
+            todos
+        );
+        assert_eq!(std::env::current_dir().unwrap(), original);
+        assert!(
+            serde_json::to_string(
+                &restored
+                    .conversation
+                    .lock()
+                    .unwrap()
+                    .to_input_param("model", None, None, None)
+            )
+            .unwrap()
+            .contains("restoration marker")
+        );
+        restored.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_creation_does_not_wait_for_mcp_handshake() {
+        let workspace = Workspace::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut arguments = arguments();
+        arguments.agent.no_mcp = false;
+        let server = acp::McpServer::Http(acp::McpServerHttp::new(
+            "delayed",
+            format!("http://{address}/mcp"),
+        ));
+        let runtime = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            AcpRuntime::build_with_servers(
+                workspace.0.clone(),
+                &arguments,
+                ProgrammerConfig::default(),
+                &[server],
+            ),
+        )
+        .await
+        .expect("session creation must not wait for MCP")
+        .unwrap();
+        assert!(runtime.mcp_startup.is_some());
+        assert!(!runtime.mcp_startup.as_ref().unwrap().is_finished());
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn compaction_and_memory_overrides_reach_shared_assembly() {
+        let workspace = Workspace::new();
+        let mut arguments = arguments();
+        arguments.agent.compact_tokens = Some(1234);
+        arguments.agent.mandatory_compact_tokens = Some(5678);
+        let runtime =
+            AcpRuntime::build(workspace.0.clone(), &arguments, ProgrammerConfig::default())
+                .await
+                .unwrap();
+        assert_eq!(runtime.configuration.auto_compact_tokens, 1234);
+        assert_eq!(runtime.configuration.mandatory_compact_tokens, 5678);
+        assert!(!runtime.assembly.memory_enabled);
+        assert!(runtime.assembly.runner.team_inbox.is_some());
+        assert!(runtime.assembly.peers.is_some());
+        runtime.shutdown().await.unwrap();
     }
 
     #[test]

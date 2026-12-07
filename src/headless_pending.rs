@@ -21,9 +21,14 @@ pub(crate) struct Pending {
 
 impl Pending {
     pub fn plan(text: String, session_id: String) -> Self {
+        let workspace = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        Self::plan_in(text, session_id, &workspace)
+    }
+
+    pub fn plan_in(text: String, session_id: String, workspace: &std::path::Path) -> Self {
         let id = uuid::Uuid::new_v4().to_string();
         Self {
-            resume_command: resume_command(&session_id, &id),
+            resume_command: resume_command(&session_id, &id, workspace),
             id,
             kind: "plan_review".into(),
             prompt: text,
@@ -40,16 +45,25 @@ impl Pending {
 
 impl Pending {
     pub fn tool(checkpoint: crate::runner::RunnerCheckpoint, session_id: String) -> Self {
+        let workspace = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        Self::tool_in(checkpoint, session_id, &workspace)
+    }
+
+    pub fn tool_in(
+        checkpoint: crate::runner::RunnerCheckpoint,
+        session_id: String,
+        workspace: &std::path::Path,
+    ) -> Self {
         let p = &checkpoint.pending;
         let kind = match p.kind {
             crate::runner::PendingKind::Review => "tool_approval",
             crate::runner::PendingKind::Question => "question",
             crate::runner::PendingKind::Permission => "permission",
         };
-        let mut result = Self::plan(p.prompt.clone(), session_id);
+        let mut result = Self::plan_in(p.prompt.clone(), session_id, workspace);
         result.id = p.id.clone();
         result.kind = kind.into();
-        result.resume_command = resume_command(&result.session_id, &result.id);
+        result.resume_command = resume_command(&result.session_id, &result.id, workspace);
         result.options = match p.kind {
             crate::runner::PendingKind::Review => vec![
                 serde_json::json!({"answer":"approve"}),
@@ -84,11 +98,10 @@ impl Pending {
 
 /// A copy-paste continuation that pins the workspace: answering re-runs the
 /// pending call with its original, possibly relative, arguments.
-fn resume_command(session_id: &str, id: &str) -> String {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+fn resume_command(session_id: &str, id: &str, workspace: &std::path::Path) -> String {
     format!(
         "programmer run --cwd {} --resume {session_id} --answer-id {} --answer '<ANSWER>'",
-        shell_quote(&cwd.to_string_lossy()),
+        shell_quote(&workspace.to_string_lossy()),
         shell_quote(id)
     )
 }
@@ -100,6 +113,29 @@ fn shell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_characterization_plan_envelope() {
+        let pending = Pending::plan("Review this".into(), "session".into());
+        assert_eq!(pending.kind, "plan_review");
+        assert_eq!(pending.prompt, "Review this");
+        assert_eq!(pending.session_id, "session");
+        assert!(pending.checkpoint.is_none());
+        assert_eq!(pending.options.len(), 4);
+        assert_eq!(pending.options[3]["answer"], "revise:<feedback>");
+        assert!(pending.resume_command.ends_with("--answer '<ANSWER>'"));
+    }
+
+    #[test]
+    fn explicit_workspace_resume_does_not_use_process_directory() {
+        let workspace = std::path::Path::new("/another project's/workspace");
+        let pending = Pending::plan_in("Review".into(), "sid".into(), workspace);
+        assert!(
+            pending.resume_command.starts_with(
+                "programmer run --cwd '/another project'\\''s/workspace' --resume sid"
+            )
+        );
+    }
 
     #[test]
     fn resume_command_pins_the_quoted_workspace() {

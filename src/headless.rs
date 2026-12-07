@@ -13,9 +13,7 @@ use async_openai::types::responses::{
 };
 use serde::Serialize;
 use serde_json::json;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -32,19 +30,12 @@ use crate::runner::{
     AgentSurface, DiagnosticsState, ReviewDecision, RunnerEvent, RunnerPhase, TurnResult,
     TurnRunner,
 };
-use crate::tools::provider::{AgentToolProvider, LocalToolProvider, ToolProvider};
 
-use crate::runner::assembly::{AgentSpec, PolicySpec, resolve_memory_model};
-
-#[path = "headless_compaction.rs"]
-mod compaction;
+use crate::runner::runtime_assembly::{RuntimeAssembly, RuntimeStartup, compaction, peers};
 
 #[path = "headless_pending.rs"]
 mod pending;
 use crate::headless_interaction as interaction;
-
-#[path = "headless_peers.rs"]
-mod peers;
 
 const OUTPUT_SCHEMA_VERSION: u32 = 1;
 
@@ -52,17 +43,11 @@ const OUTPUT_SCHEMA_VERSION: u32 = 1;
 /// go to stderr so stdout keeps its text/JSON/JSONL contract; a server that
 /// fails is simply absent, matching the TUI. Child processes are killed when
 /// the last `Arc` is dropped at the end of the run.
+#[cfg(test)]
 async fn connect_mcp(
     configs: &[crate::mcp::types::McpServerConfig],
 ) -> Option<Arc<crate::mcp::McpManager>> {
-    if configs.is_empty() {
-        return None;
-    }
-    let manager = crate::mcp::McpManager::from_config_with_updates(configs, ".", |_, _| {}).await;
-    for error in &manager.startup_errors {
-        eprintln!("warning: {error}");
-    }
-    Some(Arc::new(manager))
+    crate::runner::runtime_assembly::connect_mcp(configs, Path::new(".")).await
 }
 
 /// Stable process outcomes; values are an external scripting contract.
@@ -586,191 +571,21 @@ impl HeadlessAgent {
             .as_ref()
             .and_then(|s| s.session_id())
             .map(str::to_owned);
-        if let Some(saved) = &saved {
-            security.restore_snapshots(&saved.file_snapshots);
-        }
-
-        let provider_manager = crate::providers::ProviderManager::new(&config).await;
-        let model = args
-            .model
-            .clone()
-            .unwrap_or_else(|| provider_manager.default_model());
-        if format == AgentOutputFormat::Jsonl {
-            println!(
-                "{}",
-                json!({"schema_version": OUTPUT_SCHEMA_VERSION, "type": "start",
-                "model": model, "work_mode": mode_label(args.work_mode.unwrap_or(WorkMode::Auto)), "security": metadata, "session_id": session_id})
-            );
-        }
-        let (client, model_name) = provider_manager
-            .resolve(&model)
-            .map(|(client, name)| (client.clone(), name))
-            .ok_or_else(|| color_eyre::eyre::eyre!("unknown provider/model: {model}"))?;
-
-        let todo_store = Arc::new(Mutex::new(crate::todos::TodoList {
-            todos: saved.as_ref().map(|s| s.todos.clone()).unwrap_or_default(),
-        }));
         let security = Arc::new(crate::security::SecurityHandle::new(security));
-        let mut skill_registry = crate::skills::SkillRegistry::load();
-        if let Some(saved) = &saved
-            && (saved.skill_selection_saved || !saved.activated_skills.is_empty())
-        {
-            skill_registry.set_activated(&saved.activated_skills);
-        }
-        let activated_skills = skill_registry.activated_names().to_vec();
-        let skill_prompt = skill_registry.catalog_prompt();
-        let initialization_prompt = skill_registry
-            .prompt(crate::skills::INITIALIZE_PROJECT_SKILL)
-            .ok_or_else(|| {
-                color_eyre::eyre::eyre!("built-in initialize-project skill is unavailable")
-            })?;
-        let memory_model = resolve_memory_model(
-            &provider_manager,
-            config.memory.enabled,
-            config.memory_model.as_deref(),
-            &model,
-        );
-        let conversation = Arc::new(Mutex::new(Conversation::new()));
-        if let Some(saved) = &saved {
-            let mut conv = conversation.lock().unwrap();
-            conv.restore_items(crate::session::SessionManager::into_items(saved.clone()));
-            conv.last_request_input_tokens = saved.last_request_input_tokens;
-            // A suspended approval still owns its unresolved call and will resume it.
-            if saved.headless_pending.is_none() {
-                crate::tool_outcome::restore_unfinished_calls(&mut conv);
-            }
-            if let Some(note) =
-                crate::tool_outcome::restored_workers_note(&saved.tasks, &saved.agents)
-            {
-                conv.add_meta("▸ System", note);
-            }
-        }
-        let diagnostics_state = Arc::new(Mutex::new(DiagnosticsState::default()));
-        let tasks = crate::tasks::TaskManager::default();
-        if let Some(saved) = &saved {
-            tasks.restore(&saved.tasks);
-        }
-        let local = LocalToolProvider::new(todo_store.clone(), security.clone())
-            .with_diagnostics_state(diagnostics_state.clone())
-            .with_tasks(tasks.clone())
-            .with_memory_enabled(config.memory.enabled)
-            .with_memory_context(Some(conversation.clone()));
-        let classifier_model = args
-            .classifier_model
-            .as_deref()
-            .or(config.classifier_model.as_deref())
-            .unwrap_or(&model);
-        let policy = PolicySpec::resolve(
-            args.work_mode.unwrap_or(WorkMode::Auto),
-            &provider_manager,
-            classifier_model,
-            config.classifier_top_logprobs,
-            Arc::new(Mutex::new(HashSet::new())),
-        )
-        .ok_or_else(|| {
-            color_eyre::eyre::eyre!("unknown classifier provider/model: {classifier_model}")
-        })?;
-        // Connect only after the mode and classifier are validated, so a
-        // rejected run never spawns MCP server processes.
-        let mcp_manager = connect_mcp(&config.mcp_servers).await;
-        let mut base_providers: Vec<Arc<dyn ToolProvider>> = Vec::new();
-        if let Some(session_id) = &session_id {
-            base_providers.push(Arc::new(crate::peers::PeerSessionProvider::new(
-                session_id.clone(),
-                provider_manager.clone(),
-            )));
-        }
-        let peers = session_id
-            .as_ref()
-            .map(|session_id| {
-                peers::PeerRuntime::start(
-                    session_id.clone(),
-                    conversation.clone(),
-                    client.clone(),
-                    model_name.clone(),
-                )
-                .map_err(|error| color_eyre::eyre::eyre!(error))
-            })
-            .transpose()?;
-
-        let tool_filter = crate::runner::ToolFilter {
-            allowed: args.allowed_tools.clone(),
-            disallowed: args.disallowed_tools.clone(),
-        };
-        let agents = crate::agents::AgentManager::default();
-        if let Some(saved) = &saved {
-            agents.restore(&saved.agents);
-        }
-        let child_runtime = crate::agents::AgentRuntime {
-            tasks: tasks.clone(),
-            events: tokio::sync::mpsc::unbounded_channel().0,
-            provider_manager: Arc::new(provider_manager.clone()),
-            client: client.clone(),
-            model_name: model_name.clone(),
-            model_str: model.clone(),
-            todos: todo_store.clone(),
-            security: security.clone(),
-            mcp_manager: mcp_manager.clone(),
-            policy: policy.clone(),
-            soul: config.soul.clone(),
-            coauthor: config.git_coauthor.clone(),
-            vision_enabled: config.vision_enabled,
-            thinking_level: args.thinking.unwrap_or_default(),
-            memory_config: config.memory.clone(),
-            memory_model: config.memory_model.clone(),
-            skill_registry: skill_registry.clone(),
-            skill_prompt: skill_prompt.clone(),
-            approval_label: format!(
-                "approved by {} mode (headless sub-agent)",
-                args.work_mode.unwrap_or(WorkMode::Auto).label()
-            ),
-            checkpoint: None,
-            conversation_history: None,
-            tool_filter: tool_filter.clone(),
-        };
-        base_providers.push(Arc::new(AgentToolProvider::new(
-            agents.clone(),
-            child_runtime,
-        )));
-
-        let hooks: Vec<Arc<dyn crate::runner::hooks::TurnHook>> = if args.no_diagnostics {
-            Vec::new()
-        } else {
-            crate::runner::hooks::standard_hooks(diagnostics_state.clone())
-        };
-
-        let compactor = Arc::new(compaction::Compactor::new(
-            &config,
-            &model,
-            &provider_manager,
-            args.thinking.unwrap_or_default(),
-        ));
-        let mut runner = AgentSpec {
-            client,
-            model_name,
-            model_str: model.clone(),
-            local,
-            skills: skill_registry,
-            mcp: mcp_manager,
-            extra_providers: base_providers,
-            policy,
-            soul: config.soul,
-            coauthor: config.git_coauthor,
-            vision_enabled: config.vision_enabled,
-            thinking_level: args.thinking.unwrap_or_default(),
-            memory_model,
-            hooks,
-            stream_retrying: Arc::new(AtomicBool::new(false)),
-            max_steps: args.max_steps,
-        }
-        .build();
-        runner.team_inbox = Some((agents.clone(), None));
-        for pattern in runner.set_tool_filter(tool_filter) {
-            eprintln!("warning: tool pattern '{pattern}' matches no available tools");
-        }
+        let runtime = RuntimeAssembly::build(
+            args, config, security.clone(), saved.clone(), session_id.clone(),
+            RuntimeStartup::DiscoverAndConnect,
+            |model| {
+                if format == AgentOutputFormat::Jsonl {
+                    println!("{}", json!({"schema_version": OUTPUT_SCHEMA_VERSION, "type": "start",
+                        "model": model, "work_mode": mode_label(args.work_mode.unwrap_or(WorkMode::Auto)),
+                        "security": metadata, "session_id": session_id}));
+                }
+            },
+        ).await?;
 
         Ok(Self {
-            peers,
+            peers: runtime.peers,
             suspend,
             pending: Mutex::new(
                 saved
@@ -779,25 +594,25 @@ impl HeadlessAgent {
                     .map(serde_json::from_value)
                     .transpose()?,
             ),
-            compactor,
+            compactor: runtime.compactor,
             progress,
-            runner,
-            memory_enabled: config.memory.enabled,
+            runner: runtime.runner,
+            memory_enabled: runtime.memory_enabled,
             dream_session_id: session_id
                 .unwrap_or_else(|| format!("headless-{}", uuid::Uuid::new_v4().simple())),
             session,
-            todos: todo_store,
-            tasks,
+            todos: runtime.todos,
+            tasks: runtime.tasks,
             security,
-            activated_skills,
-            conversation,
-            diagnostics_state,
+            activated_skills: runtime.activated_skills,
+            conversation: runtime.conversation,
+            diagnostics_state: runtime.diagnostics_state,
             cancel,
-            model,
+            model: runtime.model,
             mode: args.work_mode.unwrap_or(WorkMode::Auto),
-            skill_prompt,
-            initialization_prompt,
-            agents,
+            skill_prompt: runtime.skill_prompt,
+            initialization_prompt: runtime.initialization_prompt,
+            agents: runtime.agents,
         })
     }
 
@@ -958,7 +773,8 @@ impl HeadlessAgent {
         if transcript.trim().is_empty() {
             return;
         }
-        if let Ok(manager) = crate::memory::MemoryManager::for_current_dir() {
+        let workspace = self.security.snapshot().workspace_path().to_path_buf();
+        if let Ok(manager) = crate::memory::MemoryManager::for_workspace(&workspace) {
             let _ = manager.enqueue_dream(&self.dream_session_id, &transcript);
         }
     }
@@ -1000,11 +816,11 @@ impl HeadlessAgent {
     }
 
     async fn refresh_diagnostics_baseline(&self) {
-        let cwd = current_dir();
+        let workspace = self.security.snapshot().workspace_path().to_path_buf();
         let generation = self.diagnostics_state.lock().unwrap().begin_update();
         let snapshot = self
             .cancel
-            .wait_or(crate::diagnostics::collect(&cwd, &self.cancel))
+            .wait_or(crate::diagnostics::collect(&workspace, &self.cancel))
             .await
             .flatten();
         self.diagnostics_state
@@ -1601,6 +1417,81 @@ fn normalize_answer(pending: &crate::runner::Pending, answer: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn headless_assembly_characterizes_parent_capabilities_and_compaction() {
+        for memory_enabled in [false, true] {
+            let mut configuration = crate::config::programmer_config::ProgrammerConfig::default();
+            configuration.providers.clear();
+            configuration.providers.insert(
+                "test".into(),
+                crate::config::programmer_config::ProviderConfig {
+                    base_url: "http://127.0.0.1:1".into(),
+                    api_key: "unused".into(),
+                    models: Some(vec!["main".into(), "memory".into(), "compact".into()]),
+                    default_model: Some("main".into()),
+                },
+            );
+            configuration.default_provider = "test".into();
+            configuration.memory.enabled = memory_enabled;
+            configuration.memory_model = Some("test/memory".into());
+            configuration.compact_model = Some("test/compact".into());
+            configuration.auto_compact_tokens = 1234;
+            configuration.mandatory_compact_tokens = 5678;
+            configuration.compact_keep_recent_turns = 3;
+            configuration.mcp_servers.clear();
+            let agent = super::HeadlessAgent::build(
+                &agent_args(&["--model", "test/main", "--max-steps", "7"]),
+                configuration,
+                crate::cancel::CancellationToken::new(),
+                Default::default(),
+                super::AgentOutputFormat::Json,
+                None,
+                Default::default(),
+                false,
+            )
+            .await
+            .unwrap();
+            let names: Vec<_> = agent
+                .runner
+                .tools
+                .tools()
+                .into_iter()
+                .filter_map(|tool| match tool {
+                    async_openai::types::responses::Tool::Function(function) => Some(function.name),
+                    _ => None,
+                })
+                .collect();
+            assert!(names.iter().any(|name| name == "agent"));
+            assert!(names.iter().any(|name| name == "read_file"));
+            assert!(
+                !names
+                    .iter()
+                    .any(|name| name == "team" || name == "peer_session")
+            );
+            assert_eq!(names.iter().any(|name| name == "memory"), memory_enabled);
+            assert_eq!(
+                agent
+                    .runner
+                    .memory_model
+                    .as_ref()
+                    .map(|model| model.model.as_str()),
+                memory_enabled.then_some("memory")
+            );
+            assert_eq!(agent.runner.max_steps, Some(7));
+            assert!(agent.runner.team_inbox.is_some());
+            assert!(!agent.runner.hooks.is_empty());
+            assert_eq!(agent.compactor.model, "test/compact");
+            assert_eq!(agent.compactor.target.as_ref().unwrap().1, "compact");
+            assert_eq!(agent.compactor.auto_tokens, 1234);
+            assert_eq!(agent.compactor.mandatory_tokens, 5678);
+            assert_eq!(agent.compactor.keep_recent_turns, 3);
+            assert_eq!(agent.memory_enabled, memory_enabled);
+            assert!(agent.peers.is_none());
+            assert!(!agent.initialization_prompt.is_empty());
+            agent.agents.shutdown().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn ended_headless_turn_releases_live_child_question() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

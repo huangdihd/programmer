@@ -30,6 +30,7 @@ struct State {
     configuration: ProgrammerConfig,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
     workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    elicitation: std::sync::atomic::AtomicBool,
 }
 
 impl State {
@@ -69,7 +70,9 @@ async fn serve(
         configuration,
         sessions: Mutex::new(HashMap::new()),
         workers: Mutex::new(Vec::new()),
+        elicitation: std::sync::atomic::AtomicBool::new(false),
     });
+    let initialize_state = state.clone();
     let new_state = state.clone();
     let load_state = state.clone();
     let mode_state = state.clone();
@@ -80,7 +83,15 @@ async fn serve(
     let result = Agent
         .v1()
         .on_receive_request(
-            async |request: InitializeRequest, responder, _connection| {
+            async move |request: InitializeRequest, responder, _connection| {
+                initialize_state.elicitation.store(
+                    request
+                        .client_capabilities
+                        .elicitation
+                        .as_ref()
+                        .is_some_and(|capabilities| capabilities.form.is_some()),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 responder.respond(
                     InitializeResponse::new(
                         request
@@ -129,16 +140,32 @@ async fn serve(
                                 let _ = runtime.shutdown().await;
                                 return;
                             }
-                            state.sessions.lock().unwrap().insert(
-                                id.clone(),
-                                Arc::new(Session {
-                                    runtime: tokio::sync::Mutex::new(runtime),
-                                    cwd: request.cwd,
-                                    active: Mutex::new(None),
-                                    idle: tokio::sync::Notify::new(),
-                                }),
-                            );
+                            let configuration = runtime.discovery_configuration();
+                            let session = Arc::new(Session {
+                                runtime: tokio::sync::Mutex::new(runtime),
+                                cwd: request.cwd,
+                                active: Mutex::new(None),
+                                idle: tokio::sync::Notify::new(),
+                            });
+                            state
+                                .sessions
+                                .lock()
+                                .unwrap()
+                                .insert(id.clone(), session.clone());
                             let _ = responder.respond(response);
+                            let discovery = tokio::spawn(async move {
+                                let providers =
+                                    crate::providers::ProviderManager::new(&configuration).await;
+                                let mut runtime = session.runtime.lock().await;
+                                runtime.apply_discovery(providers);
+                                let _ = connection.send_notification(SessionNotification::new(
+                                    id,
+                                    SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                                        runtime.config_options(),
+                                    )),
+                                ));
+                            });
+                            state.workers.lock().unwrap().push(discovery);
                         }
                         Err(error) => {
                             let _ = responder.respond_with_error(
@@ -217,16 +244,32 @@ async fn serve(
                     let response = LoadSessionResponse::new()
                         .modes(runtime.modes())
                         .config_options(runtime.config_options());
-                    state.sessions.lock().unwrap().insert(
-                        request.session_id,
-                        Arc::new(Session {
-                            runtime: tokio::sync::Mutex::new(runtime),
-                            cwd: request.cwd,
-                            active: Mutex::new(None),
-                            idle: tokio::sync::Notify::new(),
-                        }),
-                    );
+                    let configuration = runtime.discovery_configuration();
+                    let session = Arc::new(Session {
+                        runtime: tokio::sync::Mutex::new(runtime),
+                        cwd: request.cwd,
+                        active: Mutex::new(None),
+                        idle: tokio::sync::Notify::new(),
+                    });
+                    state
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .insert(request.session_id.clone(), session.clone());
                     let _ = responder.respond(response);
+                    let discovery = tokio::spawn(async move {
+                        let providers =
+                            crate::providers::ProviderManager::new(&configuration).await;
+                        let mut runtime = session.runtime.lock().await;
+                        runtime.apply_discovery(providers);
+                        let _ = connection.send_notification(SessionNotification::new(
+                            request.session_id,
+                            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                                runtime.config_options(),
+                            )),
+                        ));
+                    });
+                    state.workers.lock().unwrap().push(discovery);
                 });
                 load_state.workers.lock().unwrap().push(worker);
                 Ok(())
@@ -323,6 +366,9 @@ async fn serve(
                     *active = Some(cancel.clone());
                 }
                 let timeout = prompt_state.args.agent.timeout;
+                let elicitation = prompt_state
+                    .elicitation
+                    .load(std::sync::atomic::Ordering::Relaxed);
                 let worker = tokio::spawn(async move {
                     let mut runtime = session.runtime.lock().await;
                     let result = expand_prompt(&runtime, request.prompt).and_then(|prompt| {
@@ -343,6 +389,8 @@ async fn serve(
                         runtime.conversation.clone(),
                         session.cwd.clone(),
                     )
+                    .with_compactor(runtime.compactor.clone())
+                    .with_elicitation(elicitation)
                     .with_skill_prompt(runtime.skill_prompt.clone())
                     .with_plan(runtime.mode() == crate::classifier::WorkMode::Plan)
                     .with_todos(runtime.todos.clone());
@@ -354,6 +402,18 @@ async fn serve(
                                     if connection.send_notification(notification).is_err() {
                                         bridge_cancel.cancel();
                                     }
+                                }
+                                SurfaceMessage::Elicitation { request, response } => {
+                                    let connection = connection.clone();
+                                    let cancel = bridge_cancel.clone();
+                                    tokio::spawn(async move {
+                                        if let Some(Ok(answer)) = cancel
+                                            .wait_or(connection.send_request(request).block_task())
+                                            .await
+                                        {
+                                            let _ = response.send(answer);
+                                        }
+                                    });
                                 }
                                 SurfaceMessage::Permission { request, response } => {
                                     let connection = connection.clone();
@@ -478,9 +538,15 @@ async fn serve(
             cancel.cancel();
         }
     }
-    let workers = std::mem::take(&mut *state.workers.lock().unwrap());
-    for worker in workers {
-        let _ = worker.await;
+    // Session creation can register discovery work while shutdown joins it.
+    loop {
+        let workers = std::mem::take(&mut *state.workers.lock().unwrap());
+        if workers.is_empty() {
+            break;
+        }
+        for worker in workers {
+            let _ = worker.await;
+        }
     }
     let sessions: Vec<_> = state.sessions.lock().unwrap().values().cloned().collect();
     let mut cleanup_error = None;
