@@ -128,6 +128,7 @@ pub(crate) fn is_foldable(item: &MessageItem) -> bool {
             | MessageItem::PeerExchange { .. }
             | MessageItem::PeerDelegation { .. }
             | MessageItem::Usage(..)
+            | MessageItem::Meta { .. }
     )
 }
 

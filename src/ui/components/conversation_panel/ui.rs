@@ -783,8 +783,25 @@ fn build_item_paragraph(
             ),
             Vec::new(),
         ),
-        MessageItem::Meta { label, .. } => (
-            InfoMessage::new(format!("\u{25B8} {}", label)).into_paragraph(),
+        // The collapsed row names the note; expanding shows the exact text
+        // the model received.
+        MessageItem::Meta { label, text } => (
+            InfoMessage::new(if expanded {
+                // Pre-wrap so continuation rows keep the body's indent; the
+                // notice indents only explicit lines. 3 = notice gutter,
+                // 2 = body indent under the label.
+                let room = usize::from(content_width.saturating_sub(5)).max(1);
+                let body = text
+                    .lines()
+                    .flat_map(|line| crate::ui::text::wrap_to_width(line, room))
+                    .map(|line| format!("  {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("\u{25BE} {label}\n{body}")
+            } else {
+                format!("\u{25B8} {label}")
+            })
+            .into_paragraph(),
             Vec::new(),
         ),
         MessageItem::Warning(message) => (
@@ -2349,6 +2366,36 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn runtime_note_expands_to_the_text_the_model_received() {
+        use crate::response::message_item::MessageItem;
+        let mut panel = ConversationPanel::new();
+        panel
+            .conversation
+            .lock()
+            .unwrap()
+            .items
+            .push(MessageItem::Meta {
+                label: "Runtime interruption".into(),
+                text: "[Runtime note] The user interrupted your previous turn.".into(),
+            });
+        let area = Rect::new(0, 0, 80, 10);
+        let text = render_text(&mut panel, area);
+        assert!(text.contains("\u{25B8} Runtime interruption"), "{text}");
+        assert!(!text.contains("interrupted your previous turn"), "{text}");
+        let row = text
+            .lines()
+            .position(|line| line.contains("Runtime interruption"))
+            .unwrap() as u16;
+        panel.handle_click(10, row).unwrap();
+        let text = render_text(&mut panel, area);
+        assert!(text.contains("\u{25BE} Runtime interruption"), "{text}");
+        assert!(text.contains("interrupted your previous turn"), "{text}");
+        panel.handle_click(10, row).unwrap();
+        let text = render_text(&mut panel, area);
+        assert!(!text.contains("interrupted your previous turn"), "{text}");
     }
 
     #[test]
