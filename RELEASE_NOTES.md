@@ -1,3 +1,53 @@
+### programmer v0.2.30
+
+- Serve editor clients over the Agent Client Protocol. `programmer acp` speaks
+  ACP JSON-RPC on stdin/stdout and runs each session on the full headless
+  runtime, with memory, compaction, sub-agents and peers. Editors can create,
+  load (TUI sessions included) and close sessions, pick the work mode and
+  model, and see streamed text, thoughts, tool calls with file diffs, and the
+  agent's plan. Approvals become permission requests, `ask_user` becomes an
+  elicitation, skills become commands, and the client's MCP servers join the
+  session. Runtime notices go to a `_programmer/status` notification instead
+  of the conversation.
+- Redesign the terminal UI. The title bar and emoji are gone, the palette is
+  quieter with one accent color, recalled memories show inline as one row
+  each, and `Ctrl+O` expands every detail at once. Management panels share
+  one modal frame, and a new `/model` picker works with keyboard and mouse.
+  The MCP panel shows each server's live state.
+- Split the sidebar into `Now` and `Turns`. `Now` holds todos, background
+  tasks, sub-agents, diagnostics and anything that needs attention; `Turns`
+  shows one turn's recalled memories, approvals, system events, memory writes
+  and usage, with a `‹ Turn n / m ›` switcher (arrows, or Left/Right while the
+  sidebar has focus). Expanding a transcript row no longer switches the
+  sidebar.
+- Let runtime notes in the transcript (such as `Runtime interruption`)
+  expand to the exact text the model received.
+- Show `Cancelled` once a cancelled turn or `/compact` has actually stopped,
+  instead of a "waiting for the active operation" line that stayed behind.
+- `Ctrl+Z` with a queued message interrupts the active turn and sends the
+  queued message right away.
+- Keep the UI responsive in large sessions: sessions save on a background
+  thread, and session lists, the session graph, Dream history, request
+  building, classifier and memory context, and history walks no longer block
+  the UI thread or hold the conversation lock. Dependencies build optimized in
+  dev builds, which makes inline image decoding about eight times faster.
+- Give pasted images a file path the agent can use. Each pasted image is saved
+  under the session's image folder and announced to the model with its path,
+  so it can reopen, copy or convert it; deleting a session deletes its images.
+- Let automatic Dream merge and retire duplicate memories the way a preview
+  does, and run a pass when a scope's memories grow by
+  `dream_min_memory_growth` (default 20). The Dream history panel says what
+  each run did, and tests can no longer write to the real memory directory.
+- Let headless runs answer peer questions like the TUI, and tell both sides of
+  a peer question whether the other is online.
+- Fix the image viewer leaving a Kitty image on screen, clicks on thinking
+  headers while a response streams, tool groups that absorbed an already-open
+  call, and hover feedback on sidebar buttons and wrapped entries.
+
+**Full changelog:** https://github.com/huangdihd/programmer/compare/v0.2.29...v0.2.30
+
+---
+
 ### programmer v0.2.29
 
 - Give sub-agents their own workspace, tool allow-list and filesystem scope.
