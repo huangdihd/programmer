@@ -344,8 +344,12 @@ async fn handle_app_event(app: &mut App<'_>, app_event: AppEvent) {
             app.agent_loop.phase = ActivePhase::None;
         }
         AppEvent::TurnFinished(op_id, result) => {
+            let cancelled = std::mem::take(&mut app.agent_loop.cancel.cancel_notice_pending);
             if !app.agent_loop.cancel.finish(op_id) {
                 return;
+            }
+            if cancelled {
+                announce_cancelled(app);
             }
             if std::mem::take(&mut app.agent_loop.cancel.interruption_note_pending) {
                 let ending = if app.agent_loop.pending_request.is_some() {
@@ -404,8 +408,8 @@ async fn handle_app_event(app: &mut App<'_>, app_event: AppEvent) {
                     app.ui.conversation_panel.scroll_to_bottom();
                 }
                 Err(crate::runner::RunnerError::Cancelled) => {
-                    // The Cancelling phase already showed the message; stay
-                    // silent here to avoid a duplicate.
+                    // `Cancelled` was already announced above; stay silent
+                    // here to avoid a duplicate.
                 }
                 Err(
                     e @ (crate::runner::RunnerError::EmptyResponse
@@ -510,8 +514,12 @@ async fn handle_app_event(app: &mut App<'_>, app_event: AppEvent) {
             session::mark_dirty(app);
         }
         AppEvent::CompactFinished(op_id, cutoff, result, cancel_token) => {
+            let cancelled = std::mem::take(&mut app.agent_loop.cancel.cancel_notice_pending);
             if !app.agent_loop.cancel.finish(op_id) {
                 return;
+            }
+            if cancelled {
+                announce_cancelled(app);
             }
             handle_compact_finished(app, cutoff, result, cancel_token);
         }
@@ -1131,6 +1139,17 @@ fn discard_reviews_for_agent(app: &mut App<'_>, generation: u64, agent_id: u64) 
 // Per-variant AppEvent handlers
 // ---------------------------------------------------------------------------
 
+/// Shown once a cancelled operation has actually stopped.
+fn announce_cancelled(app: &mut App<'_>) {
+    app.agent_loop
+        .session
+        .conversation
+        .lock()
+        .unwrap()
+        .add_info_string("Cancelled".to_string());
+    app.ui.conversation_panel.scroll_to_bottom();
+}
+
 /// Cancel: stop the in-flight runner turn. Transitions the UI to Cancelling
 /// and does NOT go idle or start a queued request — the matching
 /// `TurnFinished` event will handle that once the runner actually stops.
@@ -1215,15 +1234,7 @@ async fn handle_cancel(app: &mut App<'_>) {
         .lock()
         .unwrap()
         .flush_usage();
-    app.agent_loop
-        .session
-        .conversation
-        .lock()
-        .unwrap()
-        .add_info_string(
-            "Cancellation requested; waiting for the active operation to finish.".to_string(),
-        );
-    app.ui.conversation_panel.scroll_to_bottom();
+    app.agent_loop.cancel.cancel_notice_pending = true;
     // Release any blocking UI prompts so the runner's review() / ask_user
     // futures unblock and can reach the next cancel check-point.
     if let Some(operation_id) = app.agent_loop.cancel.active_id {
@@ -3147,6 +3158,21 @@ mod tests {
             }));
         handle_cancel(&mut app).await;
         handle_cancel(&mut app).await;
+        let infos = |app: &crate::App<'_>| {
+            app.ui
+                .conversation_panel
+                .items_snapshot()
+                .iter()
+                .filter_map(|item| match item {
+                    MessageItem::Info(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            infos(&app).is_empty(),
+            "the status bar shows Cancelling; nothing is written until the turn stops"
+        );
         crate::runner::ensure_tool_output_pairing(
             &app.agent_loop.session.conversation,
             &crate::tool_outcome::CallInterruption::NotStartedCancelled,
@@ -3159,11 +3185,20 @@ mod tests {
             app.agent_loop.cancel.next_id, 7,
             "metadata must not start a request"
         );
+        assert_eq!(
+            infos(&app),
+            ["Cancelled"],
+            "announced once, after it stopped"
+        );
         let items = app.ui.conversation_panel.items_snapshot();
+        let cancelled = items
+            .iter()
+            .position(|item| matches!(item, MessageItem::Info(text) if text == "Cancelled"))
+            .unwrap();
         let notes: Vec<_> = items.iter().enumerate().filter(|(_, item)| matches!(item, MessageItem::Meta { text, .. } if text.starts_with("[Runtime note, not written by the user]"))).collect();
         assert_eq!(notes.len(), 1);
         let output = items.iter().position(|item| matches!(item, MessageItem::ToolOutput { output, .. } if output.call_id == "interrupted-call")).unwrap();
-        assert!(output < notes[0].0);
+        assert!(output < cancelled && cancelled < notes[0].0);
         assert!(
             matches!(notes[0].1, MessageItem::Meta { text, .. } if text.ends_with("Wait for the user's next instruction."))
         );
