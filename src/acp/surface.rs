@@ -169,7 +169,13 @@ impl AcpSurface {
             .collect();
         let plan = acp::Plan::new(entries);
         let mut state = self.state.lock().unwrap();
-        if state.last_plan.as_ref() == Some(&plan) {
+        // An empty plan only matters to clear one the client already shows;
+        // sending it first renders an empty task list after every tool call.
+        let unchanged = match &state.last_plan {
+            Some(last) => last == &plan,
+            None => plan.entries.is_empty(),
+        };
+        if unchanged {
             return;
         }
         state.last_plan = Some(plan.clone());
@@ -823,6 +829,12 @@ mod tests {
 
         let (surface, mut receiver) = setup();
         let todos = Arc::new(Mutex::new(TodoList::default()));
+        let surface = surface.with_todos(todos.clone());
+        surface.publish_plan();
+        assert!(
+            receiver.try_recv().is_err(),
+            "an empty plan must not be sent before any plan exists"
+        );
         for (title, status) in [
             ("pending", TodoStatus::Pending),
             ("active", TodoStatus::InProgress),
@@ -833,7 +845,6 @@ mod tests {
             list.add(title.into(), Some("details".into()));
             list.todos.last_mut().unwrap().status = status;
         }
-        let surface = surface.with_todos(todos.clone());
         surface.publish_plan();
         surface.publish_plan();
         let acp::SessionUpdate::Plan(plan) = next_update(&mut receiver) else {
