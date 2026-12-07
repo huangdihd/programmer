@@ -1105,7 +1105,7 @@ mod tests {
         assert!(
             serde_json::to_string(&input)
                 .unwrap()
-                .contains(&format!("- Working directory: {}", workspace.0.display()))
+                .contains(expected.trim_matches('"'))
         );
         assert_eq!(restored.mode(), WorkMode::Plan);
         assert_eq!(restored.model(), format!("{provider}/alternate"));
