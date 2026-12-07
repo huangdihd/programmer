@@ -57,18 +57,38 @@ pub(crate) async fn handle_key_events(
         return Ok(());
     }
 
+    if let Some(panel) = app.ui.model_panel.as_mut() {
+        panel.refresh(&app.provider_manager);
+        let action = panel.handle_key(key_event);
+        apply_model_action(app, action).await;
+        return Ok(());
+    }
+
     // ---- Ctrl+Z while a command tool is running: keep its process alive as
     // a background task. Do this before modal routing so the foreground turn
     // can finish and the promoted task can appear in the sidebar immediately.
-    if is_promote_shortcut(key_event)
-        && app
+    //
+    // ---- Ctrl+Z with a queued message: interrupt the active turn so the
+    // queued message is sent right away. The cancelled turn's completion
+    // dispatches `pending_request` through the normal queue path, exactly as
+    // after Esc. A running command is promoted first so it is not killed.
+    if is_promote_shortcut(key_event) {
+        let promoted = app
             .agent_loop
             .session
             .tasks
             .promote_running_command()
-            .is_some()
-    {
-        return Ok(());
+            .is_some();
+        if app.agent_loop.pending_request.is_some()
+            && app.agent_loop.cancel.active_id.is_some()
+            && app.agent_loop.peer_consent.is_none()
+        {
+            app.events.send(AppEvent::Cancel);
+            return Ok(());
+        }
+        if promoted {
+            return Ok(());
+        }
     }
 
     // ---- interactive terminal panel (fully modal; grabs input) ----
@@ -213,6 +233,12 @@ pub(crate) async fn handle_key_events(
         } else {
             app.ui.sidebar = Some(crate::ui::components::sidebar::Sidebar::new());
         }
+        return Ok(());
+    }
+
+    // ---- Ctrl+O: toggle all conversation details ----
+    if key_event.code == KeyCode::Char('o') && key_event.modifiers == KeyModifiers::CONTROL {
+        app.ui.conversation_panel.toggle_expand_all();
         return Ok(());
     }
 
@@ -524,6 +550,7 @@ fn independent_overlay_owns_escape(app: &App<'_>) -> bool {
         || app.ui.rewind_panel.is_some()
         || app.ui.todo_panel.is_some()
         || app.ui.provider_panel.is_some()
+        || app.ui.model_panel.is_some()
         || app.ui.skills_panel.is_some()
         || app.ui.mcp_panel.is_some()
         || app.ui.diagnostics_panel.is_some()
@@ -957,11 +984,12 @@ fn paste_clipboard_image(app: &mut App<'_>) {
                 continue;
             }
         };
-        if !app
-            .ui
-            .input_panel
-            .add_image(attachment, image.width, image.height)
-        {
+        if !app.ui.input_panel.add_image_from_source(
+            attachment,
+            image.width,
+            image.height,
+            image.source_path,
+        ) {
             app.agent_loop
                 .session
                 .conversation
@@ -1120,6 +1148,10 @@ pub(crate) fn handle_paste(app: &mut App<'_>, data: String) {
         return;
     }
     let data = data.replace("\r\n", "\n").replace('\r', "\n");
+    if let Some(panel) = app.ui.model_panel.as_mut() {
+        panel.handle_paste(&data);
+        return;
+    }
     if app.ui.agent_panel.is_some()
         || app.ui.rewind_panel.is_some()
         || app.ui.activity_page.is_some()
@@ -1301,6 +1333,22 @@ fn propose_plan_changes(app: &mut App<'_>) {
     session::save_session(app);
 }
 
+/// Apply picker actions identically for keyboard and pointer activation.
+pub(crate) async fn apply_model_action(
+    app: &mut App<'_>,
+    action: crate::ui::components::model_panel::ModelAction,
+) {
+    use crate::ui::components::model_panel::ModelAction;
+    match action {
+        ModelAction::Close => app.ui.model_panel = None,
+        ModelAction::Select(model) => {
+            app.ui.model_panel = None;
+            commands::execute_command(app, &format!("/model {model}")).await;
+        }
+        ModelAction::None => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1475,6 +1523,75 @@ mod tests {
             .unwrap();
         assert!(saved.tasks.iter().all(|task| task.status != "running"));
         app.close_session().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ctrl_o_toggles_conversation_details_without_editing_input() {
+        let mut app = crate::app::commands::tests::command_test_app().await;
+        super::handle_paste(&mut app, "keep this draft".into());
+        let original = app.ui.input_panel.get_content();
+        let shortcut = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+
+        assert!(!app.ui.conversation_panel.expand_all);
+        handle_key_events(&mut app, shortcut).await.unwrap();
+        assert!(app.ui.conversation_panel.expand_all);
+        assert_eq!(app.ui.input_panel.get_content(), original);
+
+        handle_key_events(&mut app, shortcut).await.unwrap();
+        assert!(!app.ui.conversation_panel.expand_all);
+        assert_eq!(app.ui.input_panel.get_content(), original);
+    }
+
+    #[tokio::test]
+    async fn plain_o_remains_input_text() {
+        let mut app = crate::app::commands::tests::command_test_app().await;
+
+        handle_key_events(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(app.ui.input_panel.get_content(), "o");
+        assert!(!app.ui.conversation_panel.expand_all);
+    }
+
+    #[tokio::test]
+    async fn ctrl_o_keeps_terminal_input_grab_routing() {
+        let mut app = crate::app::commands::tests::command_test_app().await;
+        let tasks = app.agent_loop.session.tasks.clone();
+        let task_id = tasks
+            .spawn_interactive("cat", None, Some("shortcut routing"), 24, 80)
+            .unwrap();
+        app.ui.terminal_pane = Some(crate::ui::components::terminal_panel::TerminalPane::new(
+            tasks.clone(),
+            task_id,
+            "shortcut routing".into(),
+        ));
+        let shortcut = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+
+        handle_key_events(&mut app, shortcut).await.unwrap();
+        let grabbed = app.ui.terminal_pane.as_ref().unwrap().grabbed;
+        let expanded = app.ui.conversation_panel.expand_all;
+        handle_key_events(&mut app, shortcut).await.unwrap();
+        let released = !app.ui.terminal_pane.as_ref().unwrap().grabbed;
+        tasks.kill(task_id).unwrap();
+
+        assert!(grabbed);
+        assert!(released);
+        assert!(!expanded);
+        assert!(!app.ui.conversation_panel.expand_all);
+    }
+
+    #[test]
+    fn textarea_ctrl_o_originally_leaves_the_draft_unchanged() {
+        let mut textarea = ratatui_textarea::TextArea::default();
+        textarea.insert_str("draft");
+        textarea.input(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+
+        assert_eq!(textarea.lines(), &["draft"]);
+        assert_eq!(textarea.cursor(), (0, 5));
     }
 
     #[test]

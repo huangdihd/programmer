@@ -219,8 +219,8 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         completion: CompletionKind::Model,
         help: &[HelpEntry {
             order: 0,
-            usage: "/model <provider/model>",
-            description: "Switch to a different model",
+            usage: "/model [provider/model]",
+            description: "Open the searchable model picker, or switch directly",
         }],
     },
     CommandSpec {
@@ -1579,7 +1579,7 @@ fn matching_diagnostics<'a>(reference: &str, diagnostics: &'a [Diagnostic]) -> V
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ImageKind {
+pub(crate) enum ImageKind {
     Png,
     Jpeg,
     Webp,
@@ -1587,6 +1587,15 @@ enum ImageKind {
 }
 
 impl ImageKind {
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+            Self::Gif => "gif",
+        }
+    }
+
     fn mime_type(self) -> &'static str {
         match self {
             Self::Png => "image/png",
@@ -1597,7 +1606,7 @@ impl ImageKind {
     }
 }
 
-fn detect_image(bytes: &[u8]) -> Option<ImageKind> {
+pub(crate) fn detect_image(bytes: &[u8]) -> Option<ImageKind> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some(ImageKind::Png)
     } else if bytes.starts_with(b"\xff\xd8\xff") {
@@ -1836,7 +1845,10 @@ mod tests {
     #[test]
     fn command_catalog_preserves_help_order_and_text() {
         let expected = vec![
-            ("/model <provider/model>", "Switch to a different model"),
+            (
+                "/model [provider/model]",
+                "Open the searchable model picker, or switch directly",
+            ),
             (
                 "/mode <manual|auto|plan|yolo>",
                 "Set work mode (or cycle with Ctrl+T)",

@@ -32,6 +32,7 @@ impl CancelState {
         self.turn_conversation_cutoff = conversation_cutoff;
         self.response_started = false;
         self.interruption_note_pending = false;
+        self.cancel_notice_pending = false;
         self.activity = None;
         self.active_user_request = None;
         operation_id
@@ -84,6 +85,7 @@ mod tests {
             stream_retrying: Arc::new(AtomicBool::new(false)),
             response_started: false,
             interruption_note_pending: false,
+            cancel_notice_pending: false,
             active_user_request: None,
         }
     }

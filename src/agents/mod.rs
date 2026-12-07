@@ -1091,9 +1091,19 @@ impl AgentManager {
     /// Unlike `cancel_all`, this is a session-exit barrier, not an Esc action.
     /// Concurrent/retried calls share joins; dropping a caller cannot detach them.
     pub(crate) async fn shutdown(&self) -> Result<(), String> {
+        self.cancel_and_join(true).await
+    }
+
+    /// Reap a failed ACP turn without closing admission for subsequent prompts.
+    /// The caller must prevent new parent tool batches until this barrier returns.
+    pub(crate) async fn cancel_and_reap(&self) -> Result<(), String> {
+        self.cancel_and_join(false).await
+    }
+
+    async fn cancel_and_join(&self, close_admission: bool) -> Result<(), String> {
         let completions = {
             let mut state = self.state.lock().unwrap();
-            state.closing = true;
+            state.closing |= close_admission;
             for entry in state.entries.values_mut() {
                 if !entry.status.is_terminal() {
                     entry.cancellation_reason.get_or_insert_with(|| {
@@ -2332,6 +2342,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_workspace_children_keep_relative_tools_and_tasks_isolated() {
+        let original = std::env::current_dir().unwrap();
+        let first = DefaultChildWorkspace::new();
+        let second = DefaultChildWorkspace::new();
+        let first_runtime = first.runtime(false);
+        let second_runtime = second.runtime(false);
+        let first_child = first_runtime.with_overrides(None, None).unwrap();
+        let second_child = second_runtime.with_overrides(None, None).unwrap();
+        let first_runner = first_child.build_runner(
+            405,
+            Arc::new(Mutex::new(Conversation::new_in(first.0.clone()))),
+            AgentManager::default(),
+            1,
+        );
+        let second_runner = second_child.build_runner(
+            406,
+            Arc::new(Mutex::new(Conversation::new_in(second.0.clone()))),
+            AgentManager::default(),
+            1,
+        );
+        let (first_result, second_result) = tokio::join!(
+            default_child_call(
+                &first_runner,
+                "write_file",
+                serde_json::json!({"path":"same.txt", "content":"first"})
+            ),
+            default_child_call(
+                &second_runner,
+                "write_file",
+                serde_json::json!({"path":"same.txt", "content":"second"})
+            ),
+        );
+        first_result.unwrap();
+        second_result.unwrap();
+        for (runner, runtime, workspace, expected) in [
+            (&first_runner, &first_runtime, &first.0, "first"),
+            (&second_runner, &second_runtime, &second.0, "second"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("same.txt")).unwrap(),
+                expected
+            );
+            assert_eq!(
+                default_child_call(runner, "read_file", serde_json::json!({"path":"same.txt"}))
+                    .await
+                    .unwrap(),
+                expected
+            );
+            default_child_call(
+                runner,
+                "task",
+                serde_json::json!({"action":"create", "command":PRINT_CWD}),
+            )
+            .await
+            .unwrap();
+            let id = runtime.tasks.snapshot_all()[0].id;
+            runtime.tasks.wait_until_finished(id).await.unwrap();
+            let output = default_child_call(
+                runner,
+                "task",
+                serde_json::json!({"action":"output", "id":id}),
+            )
+            .await
+            .unwrap();
+            assert!(output.contains(&printed_path(workspace)), "{output}");
+            runtime
+                .tasks
+                .shutdown(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
+        assert_eq!(std::env::current_dir().unwrap(), original);
+    }
+
+    #[tokio::test]
     async fn default_child_preserves_workspace_files_and_isolates_read_scope() {
         let workspace = DefaultChildWorkspace::new();
         let runtime = workspace.runtime(false);
@@ -2588,6 +2673,32 @@ mod tests {
                 .spawn_run("late".into(), None, |_| async {})
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn turn_error_reaping_waits_for_cleanup_without_closing_admission() {
+        let manager = AgentManager::default();
+        let child_manager = manager.clone();
+        let (cancelled, cancellation_seen) = tokio::sync::oneshot::channel();
+        let (release, cleanup_allowed) = tokio::sync::oneshot::channel();
+        let id = manager
+            .spawn_run("failed-turn-child".into(), None, move |start| async move {
+                start.cancel.wait().await;
+                cancelled.send(()).unwrap();
+                cleanup_allowed.await.unwrap();
+                child_manager.finish(start.id, Err(crate::runner::RunnerError::Cancelled));
+            })
+            .unwrap();
+        let mut cleanup = Box::pin(manager.cancel_and_reap());
+        assert!(futures::poll!(&mut cleanup).is_pending());
+        cancellation_seen.await.unwrap();
+        release.send(()).unwrap();
+        cleanup.await.unwrap();
+        assert_eq!(manager.snapshot(id).unwrap().status, AgentStatus::Cancelled);
+        manager
+            .spawn_run("next-turn-child".into(), None, |_| async {})
+            .unwrap();
+        manager.shutdown().await.unwrap();
     }
 
     #[tokio::test]

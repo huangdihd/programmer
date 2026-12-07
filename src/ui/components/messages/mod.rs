@@ -22,6 +22,7 @@ mod notice_message;
 pub mod peer_delegation;
 pub mod peer_exchange;
 pub mod pending_message;
+pub mod recall_message;
 pub mod tool_result;
 pub mod usage_message;
 pub mod user_message;

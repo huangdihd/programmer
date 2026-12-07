@@ -38,10 +38,13 @@ impl Widget for &InputPanel<'_> {
                 "$ ",
             )
         } else {
-            let title = self.next_turn_compaction.as_ref().map_or_else(
-                || " Input ".to_string(),
-                |details| format!(" Input — next turn uses compacted context · {details} "),
-            );
+            // Only a meaningful notice earns a title; the plain input needs none.
+            let title = self
+                .next_turn_compaction
+                .as_ref()
+                .map_or_else(String::new, |details| {
+                    format!(" Next turn uses compacted context · {details} ")
+                });
             (title, role::FOCUS, "❯ ")
         };
 
@@ -116,7 +119,10 @@ mod tests {
     fn bang_input_switches_to_shell_mode() {
         let mut panel = InputPanel::new();
         let normal = render_to_text(&panel);
-        assert!(normal.contains(" Input "), "normal title: {normal}");
+        assert!(
+            !normal.contains("Input"),
+            "plain input has no title: {normal}"
+        );
         assert!(normal.contains("❯"), "normal prompt: {normal}");
 
         panel.set_content("!cargo test");
@@ -127,7 +133,7 @@ mod tests {
         // Deleting the `!` flips straight back.
         panel.set_content("cargo test");
         let back = render_to_text(&panel);
-        assert!(back.contains(" Input "), "back to normal: {back}");
+        assert!(!back.contains("Shell"), "back to normal: {back}");
     }
 
     #[test]
@@ -138,8 +144,7 @@ mod tests {
         let rendered = render_to_text(&panel);
 
         assert!(
-            rendered
-                .contains("Input — next turn uses compacted context · 3 turns, 120000→4000 tokens"),
+            rendered.contains("Next turn uses compacted context · 3 turns, 120000→4000 tokens"),
             "compaction title: {rendered}"
         );
     }

@@ -80,18 +80,36 @@ fn plan_system_prompt(app: &App<'_>) -> Option<&'static str> {
 // Message sending
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static MEASURE_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn report_send_stage(label: &str, started: std::time::Instant) {
+    if MEASURE_SEND.get() {
+        eprintln!("send_message/{label}: {:?}", started.elapsed());
+    }
+}
+
 /// Collect input, push to history, and start a user request.
 pub(crate) async fn send_message(app: &mut App<'_>) {
     if !app.require_running_session() {
         return;
     }
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     let typed = app.ui.input_panel.expanded_content();
     if typed.is_empty() {
         return;
     }
     let draft = app.ui.input_panel.draft_snapshot();
     let history_text = typed.clone();
-    let pasted_images = app.ui.input_panel.take_images();
+    let pasted_sources = app.ui.input_panel.take_image_sources();
+    let pasted_images = pasted_sources
+        .iter()
+        .map(|(_, image, _)| image.clone())
+        .collect::<Vec<_>>();
     // History keeps the compact `@path` form; the model receives a path-only
     // reference for regular files or a stored image for image paths. The
     // conversation filters stored images out of API requests while vision is
@@ -110,7 +128,13 @@ pub(crate) async fn send_message(app: &mut App<'_>) {
         .unwrap()
         .baseline
         .clone();
+    #[cfg(test)]
+    report_send_stage("input and diagnostics snapshot", started);
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     let expanded = crate::commands::expand_references(&typed, diagnostics.as_deref()).await;
+    #[cfg(test)]
+    report_send_stage("reference expansion", started);
     for notice in expanded.notices {
         app.agent_loop
             .session
@@ -129,9 +153,44 @@ pub(crate) async fn send_message(app: &mut App<'_>) {
         ));
         app.ui.conversation_panel.scroll_to_bottom();
     }
+    let directory = app
+        .agent_loop
+        .session
+        .mgr
+        .as_ref()
+        .filter(|_| !app.agent_loop.session.uuid.is_empty())
+        .map(|manager| manager.images_directory(&app.agent_loop.session.uuid));
+    let mut text = expanded.text;
+    for (placeholder, image, source) in pasted_sources {
+        if !images.iter().any(|kept| kept == &image) {
+            continue;
+        }
+        match crate::session_images::save(&image, source.as_deref(), directory.as_deref()) {
+            Ok(path) => {
+                let number = placeholder
+                    .strip_prefix("[Pasted image #")
+                    .and_then(|text| text.split_once(' '))
+                    .and_then(|(number, _)| number.parse::<usize>().ok())
+                    .expect("generated image placeholder");
+                let InputContent::InputText(annotation) =
+                    crate::session_images::annotation(number, &path)
+                else {
+                    unreachable!()
+                };
+                text = text.replace(&placeholder, &format!("{}{placeholder}", annotation.text));
+            }
+            Err(error) => app
+                .agent_loop
+                .session
+                .conversation
+                .lock()
+                .unwrap()
+                .add_warning_string(format!("could not save pasted image: {error}")),
+        }
+    }
     start_request_as_with_images(
         app,
-        expanded.text,
+        text,
         InputRole::User,
         images,
         Some((draft, history_text)),
@@ -412,8 +471,7 @@ pub(in crate::app) fn start_keep_retry(app: &mut App<'_>, mode: KeepRetryMode) {
         skill_prompt: app.agent_loop.skill_registry.catalog_prompt(),
         plan_prompt: plan_system_prompt(app),
         approval_label: format!(
-            "{} approved by {} mode",
-            app.agent_loop.session.work_mode.icon(),
+            "approved by {} mode",
             app.agent_loop.session.work_mode.label()
         ),
         operation_id,
@@ -490,6 +548,8 @@ async fn start_ready_request(
         .iter()
         .find(|(_, role, _)| matches!(role, InputRole::User))
         .map(|(text, _, _)| text.clone());
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     app.agent_loop.current_checkpoint_id = None;
     if let (Some(prompt), Some(store)) = (
         user_prompt,
@@ -520,6 +580,10 @@ async fn start_ready_request(
             }
         }
     }
+    #[cfg(test)]
+    report_send_stage("checkpoint", started);
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     for (text, role, images) in inputs {
         let content = ordered_message_content(text, images);
         app.agent_loop
@@ -543,8 +607,18 @@ async fn start_ready_request(
         .lock()
         .unwrap()
         .reset_accumulated_usage();
+    #[cfg(test)]
+    report_send_stage("append and title", started);
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     diagnostics::maybe_seed_diagnostics_baseline(app);
+    #[cfg(test)]
+    report_send_stage("diagnostics baseline", started);
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     session::save_session(app);
+    #[cfg(test)]
+    report_send_stage("save submission", started);
     // Fresh turn: start from an un-cancelled root token so a prior turn's Esc
     // doesn't carry over to this one. Bump the operation id synchronously
     // before spawning so the UI can tag all turn events and filter stale ones.
@@ -556,7 +630,12 @@ async fn start_ready_request(
             history_text,
         });
 
-    let Some(runner) = app.build_runner() else {
+    #[cfg(test)]
+    let started = std::time::Instant::now();
+    let runner = app.build_runner();
+    #[cfg(test)]
+    report_send_stage("runner assembly", started);
+    let Some(runner) = runner else {
         app.agent_loop.cancel.clear();
         app.agent_loop
             .session
@@ -592,8 +671,7 @@ async fn start_ready_request(
         skill_prompt: app.agent_loop.skill_registry.catalog_prompt(),
         plan_prompt: plan_system_prompt(app),
         approval_label: format!(
-            "{} approved by {} mode",
-            app.agent_loop.session.work_mode.icon(),
+            "approved by {} mode",
             app.agent_loop.session.work_mode.label()
         ),
         operation_id,
@@ -723,7 +801,15 @@ fn ordered_message_content(text: String, images: Vec<InputImageContent>) -> Vec<
     let mut text_start = 0;
 
     for placeholder in PASTED_IMAGE_PLACEHOLDER.find_iter(&text) {
-        push_input_text(&mut content, &text[text_start..placeholder.start()]);
+        let before = &text[text_start..placeholder.start()];
+        if let Some(start) = before.rfind("[Image #")
+            && crate::session_images::is_annotation(&before[start..])
+        {
+            push_input_text(&mut content, &before[..start]);
+            push_input_text(&mut content, &before[start..]);
+        } else {
+            push_input_text(&mut content, before);
+        }
         if let Some(image) = images.next() {
             content.push(InputContent::InputImage(image));
         }
@@ -793,7 +879,7 @@ pub(crate) fn run_bang_command(app: &mut App<'_>, input: &str) {
                 .lock()
                 .unwrap()
                 .add_info_string(format!(
-                    "🖥 !{command} — running in the interactive terminal; \
+                    "!{command} — running in the interactive terminal; \
              the agent will respond when it exits"
                 ));
             app.ui.conversation_panel.scroll_to_bottom();
@@ -1071,19 +1157,9 @@ pub(crate) fn start_compact(app: &mut App<'_>) {
 
     // The full current context plus the summarization instruction. No tools:
     // the model must answer with the summary text, not act.
-    let input_items = compact_input_items(
-        app.agent_loop
-            .session
-            .conversation
-            .lock()
-            .unwrap()
-            .input_param_for_prefix(
-                cutoff,
-                &target_model,
-                app.config.soul.as_deref(),
-                app.agent_loop.session.vision_enabled,
-            ),
-    );
+    let conversation = app.agent_loop.session.conversation.clone();
+    let soul = app.config.soul.clone();
+    let vision_enabled = app.agent_loop.session.vision_enabled;
 
     app.agent_loop.phase = ActivePhase::Compacting;
     let operation_id = app.agent_loop.cancel.begin(None);
@@ -1093,6 +1169,14 @@ pub(crate) fn start_compact(app: &mut App<'_>) {
     app.agent_loop
         .background_handles
         .push(tokio::spawn(async move {
+            let snapshot =
+                crate::conversation::Conversation::prefix_snapshot(&conversation, cutoff);
+            let input_items = compact_input_items(snapshot.input_param_for_prefix(
+                cutoff,
+                &target_model,
+                soul.as_deref(),
+                vision_enabled,
+            ));
             let request = build_compact_request(input_items, model_name, thinking_level);
             let result = stream_compact_response(&client, request, cancel_token.clone()).await;
             // Always send CompactFinished — even when cancelled — so
@@ -1146,25 +1230,25 @@ pub(crate) fn maybe_start_auto_compact(app: &mut App<'_>, input_tokens: u32) -> 
     if app.agent_loop.auto_compact.active_id.is_some() {
         return true;
     }
-    let snapshot = app
+    let item_count = app
         .agent_loop
         .session
         .conversation
         .lock()
         .unwrap()
         .items
-        .clone();
+        .len();
     // The paused runner has recorded every tool output. Only at that safe
     // point may the active turn join the stable prefix without splitting calls
     // from their outputs; background compaction still stops before the turn.
     let stable_end = if app.agent_loop.auto_compact.mandatory_resume.is_some() {
-        snapshot.len()
+        item_count
     } else {
         app.agent_loop
             .cancel
             .turn_conversation_cutoff
-            .unwrap_or(snapshot.len())
-            .min(snapshot.len())
+            .unwrap_or(item_count)
+            .min(item_count)
     };
     let keep_recent_turns = if app.agent_loop.auto_compact.mandatory_waiting {
         0
@@ -1199,19 +1283,9 @@ pub(crate) fn maybe_start_auto_compact(app: &mut App<'_>, input_tokens: u32) -> 
         return false;
     };
     let client = client.clone();
-    let input_items = compact_input_items(
-        app.agent_loop
-            .session
-            .conversation
-            .lock()
-            .unwrap()
-            .input_param_for_prefix(
-                cutoff,
-                &target_model,
-                app.config.soul.as_deref(),
-                app.agent_loop.session.vision_enabled,
-            ),
-    );
+    let conversation = app.agent_loop.session.conversation.clone();
+    let soul = app.config.soul.clone();
+    let vision_enabled = app.agent_loop.session.vision_enabled;
     app.agent_loop.auto_compact.next_id = app.agent_loop.auto_compact.next_id.wrapping_add(1);
     let job_id = app.agent_loop.auto_compact.next_id;
     let history_epoch = app.agent_loop.auto_compact.history_epoch;
@@ -1224,6 +1298,14 @@ pub(crate) fn maybe_start_auto_compact(app: &mut App<'_>, input_tokens: u32) -> 
     app.agent_loop
         .background_handles
         .push(tokio::spawn(async move {
+            let snapshot =
+                crate::conversation::Conversation::prefix_snapshot(&conversation, cutoff);
+            let input_items = compact_input_items(snapshot.input_param_for_prefix(
+                cutoff,
+                &target_model,
+                soul.as_deref(),
+                vision_enabled,
+            ));
             let request = build_compact_request(input_items, model_name, thinking_level);
             // Keep the same job active during recovery: queued input must not be
             // left idle between a transient provider failure and its retry.
@@ -1769,6 +1851,7 @@ pub(crate) mod tests {
         ResetWithInfo,
         ClearedConversation,
         ProviderPanel,
+        ModelPanel,
         SkillsPanel,
         McpPanel,
         DiagnosticsPanel,
@@ -1779,6 +1862,7 @@ pub(crate) mod tests {
 
     pub(crate) async fn command_test_app() -> crate::app::App<'static> {
         let mut config = crate::config::programmer_config::ProgrammerConfig::default();
+        config.memory.dream_enabled = false;
         config.providers.clear();
         let mut app = crate::app::App::new(
             config,
@@ -2381,9 +2465,230 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn model_picker_uses_command_switch_and_escape_does_not_cancel_turn() {
+        use crate::config::programmer_config::ProviderConfig;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = command_test_app().await;
+        app.config.providers.insert(
+            "test".into(),
+            ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: String::new(),
+                models: Some(vec!["old".into(), "new".into()]),
+                default_model: None,
+            },
+        );
+        app.provider_manager = crate::providers::ProviderManager::from_config(&app.config);
+        app.agent_loop.session.current_model = "test/old".into();
+        app.agent_loop.cancel.active_id = Some(OperationId(42));
+        let before = app.ui.conversation_panel.items_snapshot().len();
+        execute_command(&mut app, "/model").await;
+        assert!(app.ui.model_panel.is_some());
+        assert!(crate::app::events::has_blocking_surface(&app));
+        assert_eq!(app.ui.conversation_panel.items_snapshot().len(), before);
+        for code in [KeyCode::Char('n'), KeyCode::Enter] {
+            crate::app::events::handle_key_events(
+                &mut app,
+                KeyEvent::new(code, KeyModifiers::NONE),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(app.ui.model_panel.is_none());
+        assert_eq!(app.agent_loop.session.current_model, "test/new");
+        assert!(
+            format!("{:?}", app.ui.conversation_panel.items_snapshot().last())
+                .contains("switched to model: test/new")
+        );
+        let picker_message = format!("{:?}", app.ui.conversation_panel.items_snapshot().last());
+        let mut direct = command_test_app().await;
+        direct.config = app.config.clone();
+        direct.provider_manager = crate::providers::ProviderManager::from_config(&direct.config);
+        direct.agent_loop.session.current_model = "test/old".into();
+        execute_command(&mut direct, "/model test/new").await;
+        assert_eq!(
+            app.agent_loop.session.current_model,
+            direct.agent_loop.session.current_model
+        );
+        assert_eq!(
+            picker_message,
+            format!("{:?}", direct.ui.conversation_panel.items_snapshot().last())
+        );
+        execute_command(&mut app, "/m").await;
+        crate::app::events::handle_key_events(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        )
+        .await
+        .unwrap();
+        assert!(app.ui.model_panel.is_none());
+        assert_eq!(app.agent_loop.cancel.active_id, Some(OperationId(42)));
+        assert!(!app.agent_loop.cancel.active.is_cancelled());
+    }
+
+    async fn model_mouse_test_app() -> crate::app::App<'static> {
+        use crate::config::programmer_config::ProviderConfig;
+        let mut app = command_test_app().await;
+        app.config.providers.insert(
+            "test".into(),
+            ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: String::new(),
+                models: Some(vec!["old".into(), "new".into()]),
+                default_model: None,
+            },
+        );
+        app.provider_manager = crate::providers::ProviderManager::from_config(&app.config);
+        app.agent_loop.session.current_model = "test/old".into();
+        app.agent_loop.cancel.active_id = Some(OperationId(42));
+        app
+    }
+
+    fn render_model_mouse_panel(app: &mut crate::app::App<'_>) -> ratatui::buffer::Buffer {
+        let area = ratatui::layout::Rect::new(0, 0, 120, 30);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        app.ui
+            .model_panel
+            .as_mut()
+            .unwrap()
+            .render(area, &mut buffer);
+        buffer
+    }
+
+    fn model_mouse_text_position(buffer: &ratatui::buffer::Buffer, text: &str) -> (u16, u16) {
+        // Search upward so Esc resolves to the footer rather than the title hint.
+        for row in (buffer.area.y..buffer.area.bottom()).rev() {
+            let line: String = (buffer.area.x..buffer.area.right())
+                .map(|column| buffer[(column, row)].symbol())
+                .collect();
+            if let Some(index) = line.find(text) {
+                let column = unicode_width::UnicodeWidthStr::width(&line[..index]);
+                return (buffer.area.x + column as u16, row);
+            }
+        }
+        panic!("missing rendered model picker text: {text}");
+    }
+
+    async fn model_mouse_event(
+        app: &mut crate::app::App<'_>,
+        kind: crossterm::event::MouseEventKind,
+        position: (u16, u16),
+    ) {
+        use crossterm::event::{KeyModifiers, MouseEvent};
+        crate::app::events::handle_event(
+            app,
+            Event::Crossterm(crossterm::event::Event::Mouse(MouseEvent {
+                kind,
+                column: position.0,
+                row: position.1,
+                modifiers: KeyModifiers::NONE,
+            })),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_picker_mouse_matches_direct_command_without_cancelling_turn() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut app = model_mouse_test_app().await;
+        execute_command(&mut app, "/model").await;
+        let buffer = render_model_mouse_panel(&mut app);
+        let target = model_mouse_text_position(&buffer, "test/new");
+        model_mouse_event(&mut app, MouseEventKind::Down(MouseButton::Left), target).await;
+        assert_eq!(app.agent_loop.session.current_model, "test/old");
+        assert!(app.ui.model_panel.is_some());
+        model_mouse_event(&mut app, MouseEventKind::Up(MouseButton::Left), target).await;
+
+        let mut direct = model_mouse_test_app().await;
+        execute_command(&mut direct, "/model test/new").await;
+        assert!(app.ui.model_panel.is_none());
+        assert_eq!(app.agent_loop.session.current_model, "test/new");
+        assert_eq!(
+            app.agent_loop.session.current_model,
+            direct.agent_loop.session.current_model
+        );
+        assert_eq!(
+            format!("{:?}", app.ui.conversation_panel.items_snapshot().last()),
+            format!("{:?}", direct.ui.conversation_panel.items_snapshot().last())
+        );
+        assert_eq!(app.agent_loop.cancel.active_id, Some(OperationId(42)));
+        assert!(!app.agent_loop.cancel.active.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn model_picker_mouse_cancels_mismatched_release_and_footer_closes_only_picker() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut app = model_mouse_test_app().await;
+        execute_command(&mut app, "/model").await;
+        let buffer = render_model_mouse_panel(&mut app);
+        let target = model_mouse_text_position(&buffer, "test/new");
+        let footer = model_mouse_text_position(&buffer, "Esc");
+        let before = app.ui.conversation_panel.items_snapshot().len();
+        model_mouse_event(&mut app, MouseEventKind::Down(MouseButton::Left), target).await;
+        model_mouse_event(&mut app, MouseEventKind::Up(MouseButton::Left), footer).await;
+        assert!(app.ui.model_panel.is_some());
+        assert_eq!(app.agent_loop.session.current_model, "test/old");
+        // A cancelled press must not survive until a later release on its original row.
+        model_mouse_event(&mut app, MouseEventKind::Up(MouseButton::Left), target).await;
+        assert!(app.ui.model_panel.is_some());
+        assert_eq!(app.agent_loop.session.current_model, "test/old");
+
+        model_mouse_event(&mut app, MouseEventKind::Down(MouseButton::Left), footer).await;
+        assert!(app.ui.model_panel.is_some());
+        model_mouse_event(&mut app, MouseEventKind::Up(MouseButton::Left), footer).await;
+        assert!(app.ui.model_panel.is_none());
+        assert_eq!(app.agent_loop.session.current_model, "test/old");
+        assert_eq!(app.ui.conversation_panel.items_snapshot().len(), before);
+        assert_eq!(app.agent_loop.cancel.active_id, Some(OperationId(42)));
+        assert!(!app.agent_loop.cancel.active.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn model_picker_mouse_overlay_blocks_conversation_and_sidebar() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut app = model_mouse_test_app().await;
+        let area = ratatui::layout::Rect::new(0, 0, 120, 30);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(&mut app, area, &mut buffer);
+        let sidebar_area = app.ui.sidebar.as_ref().unwrap().area().unwrap();
+        let sidebar_page = app.ui.sidebar.as_ref().unwrap().page;
+        let sidebar_width = app.ui.sidebar_width;
+        let offset = app.ui.conversation_panel.scroll_view_state.offset();
+        execute_command(&mut app, "/model").await;
+        app.ui.input_panel.set_content("preserve draft");
+        render_model_mouse_panel(&mut app);
+
+        for position in [
+            (2, 5),
+            (sidebar_area.right() - 2, sidebar_area.y),
+            (area.right() - sidebar_width, 5),
+        ] {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Drag(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+                MouseEventKind::ScrollUp,
+                MouseEventKind::ScrollDown,
+            ] {
+                model_mouse_event(&mut app, kind, position).await;
+            }
+        }
+        assert!(app.ui.model_panel.is_some());
+        assert_eq!(app.agent_loop.session.current_model, "test/old");
+        assert_eq!(app.ui.sidebar.as_ref().unwrap().page, sidebar_page);
+        assert_eq!(app.ui.sidebar_width, sidebar_width);
+        assert!(!app.ui.sidebar_resizing);
+        assert!(app.ui.sidebar_click_target.is_none());
+        assert_eq!(app.ui.conversation_panel.scroll_view_state.offset(), offset);
+        assert!(app.ui.conversation_panel.selection.is_none());
+        assert_eq!(app.ui.input_panel.get_content(), "preserve draft");
+    }
+
+    #[tokio::test]
     async fn every_registered_command_has_an_observable_effect() {
         let cases = [
-            ("model", "/model", ExpectedCommandEffect::AppendedMessage),
+            ("model", "/model", ExpectedCommandEffect::ModelPanel),
             ("new", "/new", ExpectedCommandEffect::ResetWithInfo),
             (
                 "providers",
@@ -2482,6 +2787,7 @@ pub(crate) mod tests {
                     assert!(app.ui.conversation_panel.items_snapshot().is_empty())
                 }
                 ExpectedCommandEffect::ProviderPanel => assert!(app.ui.provider_panel.is_some()),
+                ExpectedCommandEffect::ModelPanel => assert!(app.ui.model_panel.is_some()),
                 ExpectedCommandEffect::SkillsPanel => assert!(app.ui.skills_panel.is_some()),
                 ExpectedCommandEffect::McpPanel => assert!(app.ui.mcp_panel.is_some()),
                 ExpectedCommandEffect::DiagnosticsPanel => {
@@ -2710,6 +3016,69 @@ pub(crate) mod tests {
         let mut requeued = None;
         queue_pending_request(&mut requeued, request.clone());
         assert_eq!(requeued, Some(request));
+    }
+
+    #[tokio::test]
+    async fn pasted_files_are_saved_only_on_send_and_failures_warn() {
+        let root =
+            std::env::temp_dir().join(format!("programmer-send-images-{}", uuid::Uuid::new_v4()));
+        let mut app = command_test_app().await;
+        app.agent_loop.session.checkpoint_store = None;
+        app.agent_loop.session.mgr = Some(crate::session::SessionManager::for_test(
+            root.join("sessions"),
+        ));
+        let bytes = b"\x89PNG\r\n\x1a\noriginal bytes";
+        let image = crate::commands::image_content_from_bytes(bytes).unwrap();
+        assert!(app.ui.input_panel.add_image(image.clone(), 1, 1));
+        assert!(app.ui.input_panel.add_image(image.clone(), 1, 1));
+        app.ui.input_panel.text_area.select_all();
+        app.ui
+            .input_panel
+            .text_area
+            .insert_str("[Pasted image #2 1x1]");
+        let directory = app
+            .agent_loop
+            .session
+            .mgr
+            .as_ref()
+            .unwrap()
+            .images_directory(&app.agent_loop.session.uuid);
+        assert!(!directory.exists());
+        send_message(&mut app).await;
+        crate::app::session::collect_save(&mut app, true);
+        assert_eq!(std::fs::read(directory.join("1.png")).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        let snapshot = app
+            .agent_loop
+            .session
+            .mgr
+            .as_ref()
+            .unwrap()
+            .load(&app.agent_loop.session.uuid)
+            .unwrap()
+            .unwrap();
+        let serialized = serde_json::to_string(&snapshot).unwrap();
+        assert!(serialized.contains("[Image #2: "));
+        assert!(serialized.contains("1.png]"));
+
+        // A file in place of the image directory fails independently of root privileges.
+        let failure_root = root.join("failure");
+        std::fs::create_dir_all(&failure_root).unwrap();
+        std::fs::write(failure_root.join("session-images"), b"blocked").unwrap();
+        let mut failed_app = command_test_app().await;
+        failed_app.agent_loop.session.checkpoint_store = None;
+        failed_app.agent_loop.session.mgr = Some(crate::session::SessionManager::for_test(
+            failure_root.join("sessions"),
+        ));
+        assert!(failed_app.ui.input_panel.add_image(image, 1, 1));
+        send_message(&mut failed_app).await;
+        let conversation = failed_app.agent_loop.session.conversation.lock().unwrap();
+        let serialized = format!("{:?}", conversation.items);
+        assert!(serialized.contains("could not save pasted image"));
+        assert!(serialized.contains("data:image/png;base64,"));
+        assert!(!serialized.contains("[Image #1:"));
+        drop(conversation);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

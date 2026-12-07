@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use super::{ClickTarget, Sidebar, SidebarSection};
+use super::{ClickTarget, Sidebar, SidebarPage, SidebarSection};
 use crate::agents::{AgentSnapshot, AgentStatus};
 use crate::diagnostics::{Diagnostic, Severity};
 use crate::mcp::{McpConnectionState, McpServerStatus};
@@ -28,10 +28,6 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
-use unicode_width::UnicodeWidthStr;
-
-/// Max visible content lines per expanded MCP section before truncation.
-const VISIBLE_PER_SECTION: usize = 6;
 
 /// Continuation-line indent in spaces.
 const CONT_INDENT: &str = "    ";
@@ -42,11 +38,12 @@ struct SidebarData<'a> {
     lsp_configured: bool,
     mcp_servers: &'a [McpServerStatus],
     provider_models: &'a [ProviderModelStatus],
-    active_provider: &'a str,
-    active_skills: &'a [String],
     todo_list: &'a TodoList,
     tasks: &'a [SidebarTaskSnapshot],
     agents: &'a [AgentSnapshot],
+    /// Background Dream (memory consolidation) is running. Non-blocking, so
+    /// it lives with background tasks rather than in the footer status.
+    dream: bool,
 }
 
 impl Sidebar {
@@ -61,17 +58,19 @@ impl Sidebar {
         lsp_configured: bool,
         mcp_servers: &[McpServerStatus],
         provider_models: &[ProviderModelStatus],
-        active_provider: &str,
+        _active_provider: &str,
         active_skills: &[String],
         todo_list: &TodoList,
         tasks: &[SidebarTaskSnapshot],
         agents: &[AgentSnapshot],
+        dream: bool,
     ) {
         self.hide();
+        // No fill: the sidebar is secondary and shares the transcript's
+        // background; the left rule alone separates it.
         let block = Block::default()
             .borders(Borders::LEFT)
-            .border_style(Style::default().fg(role::DIVIDER))
-            .style(Style::default().bg(palette::SURFACE));
+            .border_style(Style::default().fg(role::DIVIDER));
         let inner = block.inner(area);
         block.render(area, buf);
 
@@ -87,16 +86,24 @@ impl Sidebar {
             lsp_configured,
             mcp_servers,
             provider_models,
-            active_provider,
-            active_skills,
             todo_list,
             tasks,
             agents,
+            dream,
         };
-        let (all_lines, click_targets) = self.build_lines(inner.width, data);
+        // One column of left margin keeps text off the border.
+        let (all_lines, click_targets) = self.build_lines(inner.width.saturating_sub(1), data);
 
-        // Clamp scroll.
-        let visible_height = inner.height as usize;
+        // Fixed rows: the page tabs and the management links, plus the
+        // counts row on Now or the turn switcher on Turns. Content scrolls
+        // between them, starting `top` rows down.
+        let navigation_height = 3;
+        let top: u16 = if self.page == SidebarPage::Turns {
+            2
+        } else {
+            1
+        };
+        let visible_height = inner.height.saturating_sub(navigation_height) as usize;
         let total_lines = all_lines.len();
         let max_scroll = total_lines
             .saturating_sub(visible_height)
@@ -106,6 +113,14 @@ impl Sidebar {
 
         // Build the click map for visible lines (skipping scroll offset).
         self.click_map.clear();
+        self.click_map.push(ClickTarget::Tabs);
+        if top == 2 {
+            self.click_map.push(if self.turns.is_empty() {
+                ClickTarget::None
+            } else {
+                ClickTarget::TurnNav
+            });
+        }
         for target in click_targets
             .iter()
             .skip(offset as usize)
@@ -114,6 +129,27 @@ impl Sidebar {
             self.click_map.push(target.clone());
         }
 
+        // A wrapped entry spans several rows with the same target; hover and
+        // press paint all of them, not only the row under the pointer.
+        let item_rows = |row: Option<u16>| {
+            let row = usize::from(row?);
+            let target = self.click_map.get(row)?;
+            if matches!(target, ClickTarget::None) {
+                return None;
+            }
+            let mut first = row;
+            while first > usize::from(top) && self.click_map.get(first - 1) == Some(target) {
+                first -= 1;
+            }
+            let mut last = row;
+            while self.click_map.get(last + 1) == Some(target) {
+                last += 1;
+            }
+            Some(first as u16..=last as u16)
+        };
+        let hovered_item = item_rows(self.pointer_hover_row);
+        let pressed_item = item_rows(self.pointer_pressed_row);
+
         // Render visible slice.
         for (i, line) in all_lines
             .iter()
@@ -121,7 +157,7 @@ impl Sidebar {
             .take(visible_height)
             .enumerate()
         {
-            let y = inner.y + i as u16;
+            let y = inner.y + top + i as u16;
             if y < inner.y + inner.height {
                 let row_area = Rect {
                     x: inner.x,
@@ -129,14 +165,27 @@ impl Sidebar {
                     width: inner.width,
                     height: 1,
                 };
-                Paragraph::new(line.clone()).render(row_area, buf);
-                let row = i as u16;
+                Paragraph::new(line.clone()).render(
+                    Rect {
+                        x: inner.x.saturating_add(1),
+                        width: inner.width.saturating_sub(1),
+                        ..row_area
+                    },
+                    buf,
+                );
+                let row = i as u16 + top;
                 let interactive = self
                     .click_map
-                    .get(i)
+                    .get(usize::from(row))
                     .is_some_and(|target| !matches!(target, ClickTarget::None));
-                if interactive && self.pointer_hover_row == Some(row) {
-                    let pressed = self.pointer_pressed_row == Some(row);
+                if interactive
+                    && hovered_item
+                        .as_ref()
+                        .is_some_and(|rows| rows.contains(&row))
+                {
+                    let pressed = pressed_item
+                        .as_ref()
+                        .is_some_and(|rows| rows.contains(&row));
                     let style = if pressed {
                         Style::default()
                             .fg(role::SELECTION_TEXT)
@@ -156,7 +205,7 @@ impl Sidebar {
 
         // Scroll indicator at bottom-right if content overflows. The row is
         // intentionally inert because the indicator visually covers its item.
-        if total_lines > visible_height {
+        if total_lines > visible_height && visible_height > 0 {
             if let Some(target) = self.click_map.last_mut() {
                 *target = ClickTarget::None;
             }
@@ -171,12 +220,163 @@ impl Sidebar {
             Paragraph::new(indicator_line).render(
                 Rect {
                     x,
-                    y: inner.y + inner.height.saturating_sub(1),
+                    y: inner.y + top - 1 + visible_height as u16,
                     width: indicator_len,
                     height: 1,
                 },
                 buf,
             );
+        }
+        self.render_navigation_row(inner, buf, 0, true);
+        if top == 2 && inner.height > 1 {
+            self.render_turn_row(inner, buf, 1);
+        }
+        if inner.height > 1 {
+            self.click_map
+                .resize(inner.height as usize, ClickTarget::None);
+            self.click_map[inner.height as usize - 1] = ClickTarget::ManagementLinks;
+            self.render_navigation_row(inner, buf, inner.height - 1, false);
+            if self.page == SidebarPage::Now && inner.height > 2 {
+                let counts = format!(
+                    "Providers {} · Skills {} · MCP {}",
+                    provider_models.len(),
+                    active_skills.len(),
+                    mcp_servers.len()
+                );
+                Paragraph::new(counts)
+                    .style(Style::default().fg(palette::FAINT))
+                    .centered()
+                    .render(Rect::new(inner.x, inner.bottom() - 2, inner.width, 1), buf);
+            }
+        }
+    }
+
+    fn render_navigation_row(&self, inner: Rect, buffer: &mut Buffer, row: u16, tabs: bool) {
+        // Labels sit centered in equal segments; `Sidebar::target_at` maps
+        // clicks with the same segment boundaries.
+        let labels: &[&str] = if tabs {
+            &["Now", "Turns"]
+        } else {
+            &["providers", "skills", "MCP"]
+        };
+        for (index, label) in labels.iter().enumerate() {
+            let start = inner.width as usize * index / labels.len();
+            let end = inner.width as usize * (index + 1) / labels.len();
+            let selected = tabs
+                && matches!(
+                    (self.page, index),
+                    (SidebarPage::Now, 0) | (SidebarPage::Turns, 1)
+                );
+            let mut style = Style::default().fg(if selected {
+                palette::TEXT
+            } else if tabs {
+                palette::FAINT
+            } else {
+                palette::MUTED
+            });
+            if selected {
+                style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+            }
+            // Each label is its own button: hover paints only its segment.
+            let hovered = self.pointer_hover_row == Some(row)
+                && usize::from(self.pointer_hover_segment) == index;
+            let pressed = self.pointer_pressed_row == Some(row)
+                && usize::from(self.pointer_pressed_segment) == index;
+            let row_style = if hovered {
+                Style::default().bg(if pressed {
+                    role::INTERACTION_PRESSED_BG
+                } else {
+                    self.pointer_hover_background
+                })
+            } else {
+                Style::default()
+            };
+            Paragraph::new(Span::styled(*label, style))
+                .style(row_style)
+                .centered()
+                .render(
+                    Rect::new(
+                        inner.x + start as u16,
+                        inner.y + row,
+                        (end - start) as u16,
+                        1,
+                    ),
+                    buffer,
+                );
+        }
+    }
+
+    /// The Turns page's fixed `‹  Turn n / m  ›` row. The arrows are
+    /// buttons; the label returns to the latest turn when one is pinned.
+    fn render_turn_row(&self, inner: Rect, buffer: &mut Buffer, row: u16) {
+        let Some(shown) = self.shown_turn() else {
+            return;
+        };
+        let total = self.turns.len();
+        let shown = shown.min(total.saturating_sub(1));
+        let arrow = u16::try_from(super::TURN_ARROW_WIDTH).unwrap_or(4);
+        let can_go_back = shown > 0;
+        let can_go_forward = self.selected_turn.is_some();
+        let pinned = self.selected_turn.is_some();
+        let label = if pinned {
+            format!("Turn {} / {total}", shown + 1)
+        } else {
+            format!("Turn {} / {total} \u{b7} latest", shown + 1)
+        };
+        let segments = [
+            (
+                Rect::new(inner.x, inner.y + row, arrow.min(inner.width), 1),
+                "\u{2039}".to_owned(),
+                can_go_back,
+            ),
+            (
+                Rect::new(
+                    inner.x + arrow.min(inner.width),
+                    inner.y + row,
+                    inner.width.saturating_sub(arrow * 2),
+                    1,
+                ),
+                label,
+                pinned,
+            ),
+            (
+                Rect::new(
+                    inner.right().saturating_sub(arrow),
+                    inner.y + row,
+                    arrow.min(inner.width),
+                    1,
+                ),
+                "\u{203a}".to_owned(),
+                can_go_forward,
+            ),
+        ];
+        for (index, (area, text, enabled)) in segments.into_iter().enumerate() {
+            let color = match (index, enabled) {
+                (1, _) => palette::TEXT,
+                (_, true) => palette::MUTED,
+                (_, false) => palette::FAINT,
+            };
+            let mut style = Style::default().fg(color);
+            if index == 1 {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            let hovered = enabled
+                && self.pointer_hover_row == Some(row)
+                && usize::from(self.pointer_hover_segment) == index;
+            let pressed = hovered && self.pointer_pressed_row == Some(row);
+            let row_style = if hovered {
+                Style::default().bg(if pressed {
+                    role::INTERACTION_PRESSED_BG
+                } else {
+                    self.pointer_hover_background
+                })
+            } else {
+                Style::default()
+            };
+            Paragraph::new(Span::styled(text, style))
+                .style(row_style)
+                .centered()
+                .render(area, buffer);
         }
     }
 
@@ -186,30 +386,49 @@ impl Sidebar {
         width: u16,
         data: SidebarData<'_>,
     ) -> (Vec<Line<'static>>, Vec<ClickTarget>) {
+        if self.page == SidebarPage::Turns {
+            return self.build_details_lines(width);
+        }
         let mut lines: Vec<Line> = Vec::new();
         let mut targets: Vec<ClickTarget> = Vec::new();
 
-        let mut rendered_any = false;
+        lines.push(heading("Session", None));
+        targets.push(ClickTarget::None);
+        let title = if self.session_title.is_empty() {
+            "New session"
+        } else {
+            &self.session_title
+        };
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                truncate_to_width(title, usize::from(width.saturating_sub(2))),
+                Style::default()
+                    .fg(palette::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        targets.push(ClickTarget::None);
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                truncate_to_width(&self.model, usize::from(width.saturating_sub(2))),
+                Style::default().fg(palette::MUTED),
+            ),
+        ]));
+        targets.push(ClickTarget::Model);
         for section in self.sections.iter() {
-            // Skip sections with nothing to show (e.g. no todos, no tasks, no
-            // MCP servers, no diagnostics configured) so the sidebar only lists
-            // what's actually present.
+            // Empty operational sections stay out of the way.
             if !self.section_has_content(section.key, data) {
                 continue;
             }
 
-            // Separator before every visible section except the first.
-            if rendered_any {
-                lines.push(Line::from(Span::styled(
-                    "─".repeat(width as usize),
-                    Style::default().fg(role::DIVIDER),
-                )));
-                targets.push(ClickTarget::None);
-            }
-            rendered_any = true;
+            // A blank row separates sections; no rules, no colors.
+            lines.push(Line::default());
+            targets.push(ClickTarget::None);
 
             // Title line.
-            let title = self.section_title(section, data, width);
+            let title = self.section_title(section, data);
             let title_line = self.make_title_line(&title, section.key, section.collapsed);
             lines.push(title_line);
             targets.push(ClickTarget::Section(section.key));
@@ -225,25 +444,21 @@ impl Sidebar {
                             data.lsp_configured,
                         );
                     }
-                    SidebarSection::Mcp => {
-                        self.render_mcp(&mut lines, &mut targets, width, data.mcp_servers);
-                    }
-                    SidebarSection::Providers => {
-                        self.render_providers(
-                            &mut lines,
-                            &mut targets,
-                            data.provider_models,
-                            data.active_provider,
-                        );
-                    }
-                    SidebarSection::Skills => {
-                        self.render_skills(&mut lines, &mut targets, data.active_skills);
-                    }
                     SidebarSection::Todos => {
                         self.render_todos(&mut lines, &mut targets, width, data.todo_list);
                     }
                     SidebarSection::Tasks => {
-                        self.render_tasks(&mut lines, &mut targets, width, data.tasks);
+                        if data.dream {
+                            lines.push(Line::from(vec![
+                                Span::styled("  \u{25e6} ", Style::default().fg(palette::BLUE)),
+                                Span::styled("Dream", Style::default().fg(palette::TEXT)),
+                                Span::styled(" running", Style::default().fg(palette::MUTED)),
+                            ]));
+                            targets.push(ClickTarget::None);
+                        }
+                        if !(data.dream && data.tasks.is_empty()) {
+                            self.render_tasks(&mut lines, &mut targets, width, data.tasks);
+                        }
                     }
                     SidebarSection::Agents => {
                         self.render_agents(&mut lines, &mut targets, width, data.agents);
@@ -252,17 +467,176 @@ impl Sidebar {
             }
         }
 
-        if !rendered_any {
-            lines.push(Line::from(Span::styled(
-                "  nothing to show yet",
-                Style::default()
-                    .fg(palette::MUTED)
-                    .add_modifier(Modifier::ITALIC),
-            )));
-            targets.push(ClickTarget::None);
+        self.render_attention(&mut lines, &mut targets, width, data);
+        (lines, targets)
+    }
+
+    fn build_details_lines(&self, width: u16) -> (Vec<Line<'static>>, Vec<ClickTarget>) {
+        let mut out = DetailLines::new(width);
+        let Some(index) = self.shown_turn() else {
+            out.text(
+                "No turns yet. Each turn's recalled memories, approvals, system events and usage show up here.",
+                palette::MUTED,
+                2,
+            );
+            return out.finish();
+        };
+        let Some(turn) = self.turns.get(index) else {
+            out.text("Selected turn unavailable", palette::MUTED, 2);
+            out.link("\u{21a9} follow latest");
+            return out.finish();
+        };
+        let first_line = |text: &str| text.lines().next().unwrap_or("").to_owned();
+
+        out.text(&first_line(&turn.prompt), palette::TEXT, 0);
+        if turn.usage.is_none() {
+            out.text("in progress", palette::YELLOW, 0);
+        }
+        if self.selected_turn.is_some() {
+            out.link("\u{21a9} back to latest");
         }
 
-        (lines, targets)
+        let entries: Vec<_> = turn
+            .memories
+            .iter()
+            .flat_map(|memory| {
+                crate::ui::components::messages::recall_message::recall_entries(&memory.body)
+            })
+            .collect();
+        out.section(
+            &format!("Memories \u{b7} {}", entries.len()),
+            entries.is_empty(),
+        );
+        for entry in &entries {
+            if let Some(kind) = &entry.kind {
+                let mut spans = vec![
+                    Span::raw("  "),
+                    Span::styled(kind.clone(), Style::default().fg(palette::TEXT)),
+                ];
+                if let Some(age) = &entry.header {
+                    spans.push(Span::styled(
+                        format!(" \u{b7} {age}"),
+                        Style::default().fg(palette::FAINT),
+                    ));
+                }
+                out.push(Line::from(spans), ClickTarget::None);
+            }
+            out.text(&entry.content, palette::MUTED, 4);
+        }
+
+        out.section(
+            &format!("Approvals \u{b7} {}", turn.approvals.len()),
+            turn.approvals.is_empty(),
+        );
+        for approval in &turn.approvals {
+            let (glyph, color) = if approval.failed {
+                ("\u{2717}", palette::RED)
+            } else {
+                ("\u{2713}", palette::GREEN)
+            };
+            out.push(
+                Line::from(vec![
+                    Span::styled(format!("  {glyph} "), Style::default().fg(color)),
+                    Span::styled(
+                        approval.tool_name.clone(),
+                        Style::default().fg(palette::TEXT),
+                    ),
+                ]),
+                ClickTarget::None,
+            );
+            // One row of arguments is enough to tell calls apart; the full
+            // arguments are a click away on the transcript row.
+            let parameters = first_line(&approval.parameters);
+            if !parameters.is_empty() {
+                out.push(
+                    Line::from(Span::styled(
+                        format!(
+                            "    {}",
+                            truncate_to_width(&parameters, usize::from(width.saturating_sub(4)))
+                        ),
+                        Style::default().fg(palette::MUTED),
+                    )),
+                    ClickTarget::None,
+                );
+            }
+            // Sessions saved before v0.2.30 prefix the label with a mode emoji.
+            let label = approval
+                .label
+                .trim_start_matches(|c: char| !c.is_ascii())
+                .trim_start();
+            if !label.is_empty() {
+                out.text(label, palette::FAINT, 4);
+            }
+            if let Some(reason) = &approval.reason {
+                out.text(&first_line(reason), palette::RED_MUTED, 4);
+            }
+        }
+
+        out.section(
+            &format!("System events \u{b7} {}", turn.system_events.len()),
+            turn.system_events.is_empty(),
+        );
+        for event in &turn.system_events {
+            out.text(&event.label, palette::TEXT, 2);
+            let text = first_line(&event.text);
+            if !text.is_empty() {
+                out.text(&text, palette::MUTED, 4);
+            }
+        }
+
+        out.section(
+            &format!("Memory writes \u{b7} {}", turn.memory_writes.len()),
+            turn.memory_writes.is_empty(),
+        );
+        for write in &turn.memory_writes {
+            let (glyph, color) = match write.failed {
+                Some(true) => ("\u{2717}", palette::RED),
+                Some(false) => ("\u{2713}", palette::GREEN),
+                None => ("\u{25d0}", palette::YELLOW),
+            };
+            let mut title = write.action.clone();
+            if let Some(scope) = &write.scope {
+                title.push_str(&format!(" \u{b7} {scope}"));
+            }
+            out.push(
+                Line::from(vec![
+                    Span::styled(format!("  {glyph} "), Style::default().fg(color)),
+                    Span::styled(title, Style::default().fg(palette::TEXT)),
+                ]),
+                ClickTarget::None,
+            );
+            if let Some(content) = &write.content {
+                out.text(&first_line(content), palette::MUTED, 4);
+            }
+            if let Some(result) = &write.result {
+                out.text(&first_line(result), palette::FAINT, 4);
+            }
+        }
+
+        out.section("Usage", false);
+        if let Some(usage) = &turn.usage {
+            let mut rows = vec![
+                ("Input", grouped(usage.input)),
+                ("Cached", grouped(usage.cached)),
+                ("Output", grouped(usage.output)),
+                ("Total", grouped(usage.total)),
+            ];
+            if let Some(recall) = usage.recall {
+                rows.push(("Memories", recall.to_string()));
+            }
+            for (label, value) in rows {
+                out.push(
+                    Line::from(vec![
+                        Span::styled(format!("  {label:<9}"), Style::default().fg(palette::FAINT)),
+                        Span::styled(value, Style::default().fg(palette::TEXT)),
+                    ]),
+                    ClickTarget::None,
+                );
+            }
+        } else {
+            out.text("in progress", palette::YELLOW, 2);
+        }
+        out.finish()
     }
 
     /// Whether a section has anything worth showing. Empty sections are hidden
@@ -271,23 +645,15 @@ impl Sidebar {
         match key {
             // Show when diagnostics exist or a live LSP is configured.
             SidebarSection::Diagnostics => data.lsp_configured || !data.diagnostics.is_empty(),
-            SidebarSection::Mcp => !data.mcp_servers.is_empty(),
-            SidebarSection::Providers => !data.provider_models.is_empty(),
-            SidebarSection::Skills => !data.active_skills.is_empty(),
             SidebarSection::Todos => !data.todo_list.todos.is_empty(),
-            SidebarSection::Tasks => !data.tasks.is_empty(),
+            SidebarSection::Tasks => !data.tasks.is_empty() || data.dream,
             SidebarSection::Agents => !data.agents.is_empty(),
         }
     }
 
     // -- section title helpers --
 
-    fn section_title(
-        &self,
-        section: &super::SectionState,
-        data: SidebarData<'_>,
-        width: u16,
-    ) -> String {
+    fn section_title(&self, section: &super::SectionState, data: SidebarData<'_>) -> String {
         match section.key {
             SidebarSection::Agents => {
                 let running = data
@@ -338,76 +704,6 @@ impl Sidebar {
                     }
                 }
             }
-            SidebarSection::Mcp => {
-                let mut parts = Vec::new();
-                let ready = data
-                    .mcp_servers
-                    .iter()
-                    .filter(|server| matches!(server.state, McpConnectionState::Connected { .. }))
-                    .count();
-                let connecting = data
-                    .mcp_servers
-                    .iter()
-                    .filter(|server| matches!(server.state, McpConnectionState::Connecting))
-                    .count();
-                let failed = data
-                    .mcp_servers
-                    .iter()
-                    .filter(|server| matches!(server.state, McpConnectionState::Failed { .. }))
-                    .count();
-                for (amount, label) in [
-                    (ready, "ready"),
-                    (connecting, "connecting"),
-                    (failed, "failed"),
-                ] {
-                    if amount > 0 {
-                        parts.push(format!("{amount} {label}"));
-                    }
-                }
-                format!("MCP ({})", parts.join(", "))
-            }
-            SidebarSection::Providers => {
-                let ready = data
-                    .provider_models
-                    .iter()
-                    .filter(|provider| matches!(provider.state, ProviderModelState::Ready { .. }))
-                    .count();
-                let refreshing = data
-                    .provider_models
-                    .iter()
-                    .filter(|provider| provider.state == ProviderModelState::Refreshing)
-                    .count();
-                let failed = data
-                    .provider_models
-                    .iter()
-                    .filter(|provider| provider.state == ProviderModelState::Failed)
-                    .count();
-                let mut parts = Vec::new();
-                for (amount, label) in [
-                    (ready, "ready"),
-                    (refreshing, "refreshing"),
-                    (failed, "failed"),
-                ] {
-                    if amount > 0 {
-                        parts.push(format!("{amount} {label}"));
-                    }
-                }
-                let title = format!("Providers ({})", parts.join(", "));
-                if UnicodeWidthStr::width(title.as_str()) + 3 <= usize::from(width) {
-                    title
-                } else {
-                    let mut compact_parts = Vec::new();
-                    for (amount, label) in [(ready, "R"), (refreshing, "↻"), (failed, "F")] {
-                        if amount > 0 {
-                            compact_parts.push(format!("{amount}{label}"));
-                        }
-                    }
-                    format!("Providers ({})", compact_parts.join(" "))
-                }
-            }
-            SidebarSection::Skills => {
-                format!("Skills ({} active)", data.active_skills.len())
-            }
             SidebarSection::Todos => {
                 let pending = data
                     .todo_list
@@ -436,78 +732,62 @@ impl Sidebar {
         section: SidebarSection,
         collapsed: bool,
     ) -> Line<'static> {
-        let arrow = if collapsed { "▶" } else { "▼" };
-        let text = format!(" {arrow} {title}");
-
-        let color = match section {
-            SidebarSection::Diagnostics => role::SECTION_DIAGNOSTICS,
-            SidebarSection::Mcp => role::SECTION_MCP,
-            SidebarSection::Providers => role::SECTION_PROVIDERS,
-            SidebarSection::Skills => role::SECTION_SKILLS,
-            SidebarSection::Todos => role::SECTION_TODOS,
-            SidebarSection::Tasks => role::SECTION_TASKS,
-            SidebarSection::Agents => role::SECTION_AGENTS,
-        };
-
-        let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
-
-        Line::from(Span::styled(text, style))
+        let _ = section;
+        heading(title, Some(collapsed))
     }
 
     // -- per-section content renderers --
 
-    fn render_providers(
+    fn render_attention(
         &self,
         lines: &mut Vec<Line<'static>>,
         targets: &mut Vec<ClickTarget>,
-        providers: &[ProviderModelStatus],
-        active_provider: &str,
+        width: u16,
+        data: SidebarData<'_>,
     ) {
-        for provider in providers {
-            let (dot_color, label, label_color) = match provider.state {
-                ProviderModelState::Refreshing => {
-                    (palette::YELLOW, "refreshing…".to_string(), palette::YELLOW)
-                }
-                ProviderModelState::Ready { model_count } => (
-                    palette::GREEN,
-                    format!("{model_count} models"),
-                    palette::MUTED,
-                ),
-                ProviderModelState::Failed => {
-                    (palette::RED, "refresh failed".to_string(), palette::RED)
-                }
-            };
-            let active_marker = if provider.name == active_provider {
-                " [current]"
-            } else {
-                ""
-            };
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled("●", Style::default().fg(dot_color)),
-                Span::raw(" "),
-                Span::styled(provider.name.clone(), Style::default().fg(palette::TEXT)),
-                Span::styled(active_marker, Style::default().fg(palette::YELLOW)),
-                Span::styled(format!(" ({label})"), Style::default().fg(label_color)),
-            ]));
-            targets.push(ClickTarget::None);
+        let failed_providers = data
+            .provider_models
+            .iter()
+            .filter(|provider| provider.state == ProviderModelState::Failed)
+            .count();
+        let servers: Vec<_> = data
+            .mcp_servers
+            .iter()
+            .filter(|server| !matches!(server.state, McpConnectionState::Connected { .. }))
+            .collect();
+        if failed_providers == 0 && servers.is_empty() {
+            return;
         }
-    }
-
-    fn render_skills(
-        &self,
-        lines: &mut Vec<Line<'static>>,
-        targets: &mut Vec<ClickTarget>,
-        active_skills: &[String],
-    ) {
-        for name in active_skills {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled("●", Style::default().fg(role::SECTION_SKILLS)),
-                Span::raw(" "),
-                Span::styled(name.clone(), Style::default().fg(palette::TEXT)),
-            ]));
-            targets.push(ClickTarget::None);
+        lines.push(Line::default());
+        targets.push(ClickTarget::None);
+        lines.push(heading("Attention", None));
+        targets.push(ClickTarget::None);
+        if failed_providers > 0 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  ! {failed_providers} provider{} failed",
+                    if failed_providers == 1 { "" } else { "s" }
+                ),
+                Style::default().fg(palette::RED),
+            )));
+            targets.push(ClickTarget::Providers);
+        }
+        for (index, server) in servers.into_iter().enumerate() {
+            let (message, color) = match &server.state {
+                McpConnectionState::Connecting => (
+                    format!("  \u{25cc} {} connecting…", server.name),
+                    palette::YELLOW,
+                ),
+                McpConnectionState::Failed { error } => (
+                    format!("  ! {} failed — {error}", server.name),
+                    palette::RED,
+                ),
+                McpConnectionState::Connected { .. } => continue,
+            };
+            for chunk in wrap_to_width(&message, usize::from(width).max(1)) {
+                lines.push(Line::from(Span::styled(chunk, Style::default().fg(color))));
+                targets.push(ClickTarget::McpServer(index));
+            }
         }
     }
 
@@ -583,61 +863,6 @@ impl Sidebar {
                 ]));
                 targets.push(ClickTarget::None);
             }
-        }
-    }
-
-    fn render_mcp(
-        &self,
-        lines: &mut Vec<Line<'static>>,
-        targets: &mut Vec<ClickTarget>,
-        width: u16,
-        mcp_servers: &[McpServerStatus],
-    ) {
-        for server in mcp_servers.iter().take(VISIBLE_PER_SECTION) {
-            let (dot_color, label, label_color) = match &server.state {
-                McpConnectionState::Connecting => (
-                    palette::YELLOW,
-                    " (connecting...)".to_string(),
-                    palette::YELLOW,
-                ),
-                McpConnectionState::Connected { tool_count } => (
-                    palette::GREEN,
-                    format!(" ({tool_count} tools)"),
-                    palette::MUTED,
-                ),
-                McpConnectionState::Failed { .. } => {
-                    (palette::RED, " (failed)".to_string(), palette::RED)
-                }
-            };
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled("●", Style::default().fg(dot_color)),
-                Span::raw(" "),
-                Span::styled(server.name.clone(), Style::default().fg(palette::TEXT)),
-                Span::styled(label, Style::default().fg(label_color)),
-            ]));
-            targets.push(ClickTarget::None);
-
-            let McpConnectionState::Failed { error } = &server.state else {
-                continue;
-            };
-            let msg_max = (width.saturating_sub(4)) as usize;
-            for chunk in wrap_to_width(error, msg_max) {
-                lines.push(Line::from(vec![
-                    Span::raw("    "),
-                    Span::styled(chunk, Style::default().fg(palette::YELLOW)),
-                ]));
-                targets.push(ClickTarget::None);
-            }
-        }
-
-        if mcp_servers.len() > VISIBLE_PER_SECTION {
-            let remaining = mcp_servers.len() - VISIBLE_PER_SECTION;
-            lines.push(Line::from(Span::styled(
-                format!("    … {remaining} more"),
-                Style::default().fg(palette::MUTED),
-            )));
-            targets.push(ClickTarget::None);
         }
     }
 
@@ -916,6 +1141,100 @@ pub(crate) fn todo_status_order(s: &TodoStatus) -> u8 {
     }
 }
 
+/// A section heading: muted and bold, with a fold arrow when collapsible.
+fn heading(title: &str, collapsed: Option<bool>) -> Line<'static> {
+    let arrow = match collapsed {
+        Some(true) => "\u{25b8} ",
+        Some(false) => "\u{25be} ",
+        None => "",
+    };
+    Line::from(vec![
+        Span::styled(arrow, Style::default().fg(palette::FAINT)),
+        Span::styled(
+            title.to_owned(),
+            Style::default()
+                .fg(palette::MUTED)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
+/// `1452930` → `1,452,930`.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Line builder for the Details page: every piece of text wraps to the
+/// sidebar width at a fixed indent instead of being cut off.
+struct DetailLines {
+    width: u16,
+    lines: Vec<Line<'static>>,
+    targets: Vec<ClickTarget>,
+}
+
+impl DetailLines {
+    fn new(width: u16) -> Self {
+        Self {
+            width,
+            lines: Vec::new(),
+            targets: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, line: Line<'static>, target: ClickTarget) {
+        self.lines.push(line);
+        self.targets.push(target);
+    }
+
+    fn text(&mut self, text: &str, color: ratatui::style::Color, indent: u16) {
+        let pad = " ".repeat(usize::from(indent));
+        let room = usize::from(self.width.saturating_sub(indent)).max(1);
+        for line in text.lines() {
+            for chunk in wrap_to_width(line, room) {
+                self.push(
+                    Line::from(Span::styled(
+                        format!("{pad}{chunk}"),
+                        Style::default().fg(color),
+                    )),
+                    ClickTarget::None,
+                );
+            }
+        }
+    }
+
+    fn link(&mut self, label: &str) {
+        self.push(
+            Line::from(Span::styled(
+                label.to_owned(),
+                Style::default().fg(palette::BLUE),
+            )),
+            ClickTarget::Latest,
+        );
+    }
+
+    /// A blank row, the heading, and `none` when the section is empty, so an
+    /// empty section reads as "nothing happened" rather than "not shown".
+    fn section(&mut self, title: &str, empty: bool) {
+        self.push(Line::default(), ClickTarget::None);
+        self.push(heading(title, None), ClickTarget::None);
+        if empty {
+            self.text("none", palette::FAINT, 2);
+        }
+    }
+
+    fn finish(self) -> (Vec<Line<'static>>, Vec<ClickTarget>) {
+        (self.lines, self.targets)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -931,6 +1250,307 @@ mod tests {
             text.push('\n');
         }
         text
+    }
+
+    fn render_status(
+        sidebar: &mut Sidebar,
+        area: Rect,
+        providers: &[ProviderModelStatus],
+        servers: &[McpServerStatus],
+    ) -> Buffer {
+        let mut buffer = Buffer::empty(area);
+        sidebar.render(
+            area,
+            &mut buffer,
+            &[],
+            false,
+            servers,
+            providers,
+            "",
+            &["hidden-skill".into()],
+            &TodoList::default(),
+            &[],
+            &[],
+            false,
+        );
+        buffer
+    }
+
+    #[test]
+    fn status_shows_identity_counts_and_attention_without_inventory() {
+        let mut sidebar = Sidebar::new();
+        sidebar.session_title = "Session title".into();
+        sidebar.model = "test-model".into();
+        let providers = vec![
+            ProviderModelStatus {
+                name: "healthy-provider".into(),
+                state: ProviderModelState::Ready { model_count: 5 },
+            },
+            ProviderModelStatus {
+                name: "broken-provider".into(),
+                state: ProviderModelState::Failed,
+            },
+        ];
+        let servers = vec![
+            McpServerStatus {
+                name: "healthy-server".into(),
+                state: McpConnectionState::Connected { tool_count: 3 },
+            },
+            McpServerStatus::connecting("pending-server"),
+            McpServerStatus {
+                name: "broken-server".into(),
+                state: McpConnectionState::Failed {
+                    error: "invalid JSON".into(),
+                },
+            },
+        ];
+        let buffer = render_status(&mut sidebar, Rect::new(0, 0, 60, 20), &providers, &servers);
+        let text = buffer_text(&buffer);
+        for expected in [
+            "Session title",
+            "test-model",
+            "Providers 2 · Skills 1 · MCP 3",
+            "Attention",
+            "1 provider failed",
+            "pending-server connecting",
+            "broken-server failed",
+            "invalid JSON",
+            "providers",
+            "skills",
+            "MCP",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        for inventory in [
+            "healthy-provider",
+            "broken-provider",
+            "healthy-server",
+            "hidden-skill",
+        ] {
+            assert!(!text.contains(inventory), "inventory leaked: {text}");
+        }
+        assert!(
+            sidebar
+                .click_map
+                .iter()
+                .any(|target| matches!(target, ClickTarget::Model))
+        );
+        assert!(
+            sidebar
+                .click_map
+                .iter()
+                .any(|target| matches!(target, ClickTarget::Providers))
+        );
+        assert!(
+            sidebar
+                .click_map
+                .iter()
+                .any(|target| matches!(target, ClickTarget::McpServer(_)))
+        );
+    }
+
+    #[test]
+    fn tab_hover_paints_only_the_hovered_tab() {
+        let mut sidebar = Sidebar::new();
+        sidebar.set_pointer_rows(Some((0, 1)), None, palette::SURFACE_HOVER);
+        let buffer = render_status(&mut sidebar, Rect::new(0, 0, 40, 8), &[], &[]);
+        let hover = sidebar.pointer_hover_background;
+        // Status occupies the left half of the inner row, Details the right.
+        assert_ne!(buffer[(5, 0)].bg, hover);
+        assert_eq!(buffer[(30, 0)].bg, hover);
+    }
+
+    #[test]
+    fn wrapped_attention_entry_hovers_as_one_item() {
+        let mut sidebar = Sidebar::new();
+        let failed = |name: &str| McpServerStatus {
+            name: name.into(),
+            state: McpConnectionState::Failed {
+                error: "initialize failed: MCP call to 'initialize' timed out after 30s".into(),
+            },
+        };
+        let servers = [failed("first"), failed("second")];
+        render_status(&mut sidebar, Rect::new(0, 0, 32, 30), &[], &servers);
+        let rows = |index| {
+            sidebar
+                .click_map
+                .iter()
+                .enumerate()
+                .filter(|(_, target)| **target == ClickTarget::McpServer(index))
+                .map(|(row, _)| row as u16)
+                .collect::<Vec<_>>()
+        };
+        let (first, second) = (rows(0), rows(1));
+        assert!(first.len() > 1, "entry should wrap: {first:?}");
+        sidebar.set_pointer_rows(Some((first[0], 0)), None, palette::SURFACE_HOVER);
+        let buffer = render_status(&mut sidebar, Rect::new(0, 0, 32, 30), &[], &servers);
+        let hover = sidebar.pointer_hover_background;
+        for row in &first {
+            assert_eq!(
+                buffer[(5, *row)].bg,
+                hover,
+                "row {row} of the hovered entry"
+            );
+        }
+        for row in &second {
+            assert_ne!(buffer[(5, *row)].bg, hover, "row {row} of the next entry");
+        }
+    }
+
+    #[test]
+    fn navigation_stays_fixed_when_scrolled_and_hovered() {
+        let mut sidebar = Sidebar::new();
+        sidebar.pointer_hover_row = Some(0);
+        sidebar.scroll_offset = 100;
+        let servers: Vec<_> = (0..20)
+            .map(|index| McpServerStatus::connecting(format!("server-{index}")))
+            .collect();
+        let buffer = render_status(&mut sidebar, Rect::new(0, 0, 40, 8), &[], &servers);
+        assert!(matches!(sidebar.click_map.first(), Some(ClickTarget::Tabs)));
+        assert!(matches!(
+            sidebar.click_map.last(),
+            Some(ClickTarget::ManagementLinks)
+        ));
+        assert_eq!(sidebar.click_map.len(), 8);
+        assert!(buffer_text(&buffer).contains("Now"));
+        assert!(buffer_text(&buffer).contains("Turns"));
+        assert!(buffer_text(&buffer).contains("providers"));
+        assert_eq!(buffer[(1, 0)].bg, sidebar.pointer_hover_background);
+    }
+
+    #[test]
+    fn details_follow_latest_or_selected_turn_with_all_recorded_context() {
+        use super::super::turns::{
+            ApprovalSummary, MemoryWriteSummary, RecallSummary, SystemEventSummary, TurnSummary,
+            TurnUsage,
+        };
+        let mut sidebar = Sidebar::new();
+        let turn = TurnSummary {
+            start_index: 0,
+            end_index: 8,
+            prompt: "historical prompt".into(),
+            memories: vec![RecallSummary {
+                entry_index: 1,
+                body: "recalled context".into(),
+                count: 2,
+            }],
+            approvals: vec![ApprovalSummary {
+                entry_index: 2,
+                tool_name: "command".into(),
+                parameters: "original arguments".into(),
+                label: "approved".into(),
+                reason: Some("explicit permission".into()),
+                failed: true,
+            }],
+            system_events: vec![SystemEventSummary {
+                entry_index: 3,
+                label: "Compaction".into(),
+                text: "compacted history\nhidden system continuation".into(),
+            }],
+            memory_writes: vec![MemoryWriteSummary {
+                entry_index: 4,
+                action: "remember".into(),
+                content: Some("durable fact\nhidden memory continuation".into()),
+                scope: Some("project".into()),
+                result: None,
+                failed: None,
+            }],
+            usage: Some(TurnUsage {
+                input: 10,
+                cached: 4,
+                output: 5,
+                total: 15,
+                recall: Some(2),
+            }),
+        };
+        let mut latest = turn.clone();
+        latest.prompt = "latest prompt".into();
+        sidebar.turns = vec![turn, latest];
+        let (lines, targets) = sidebar.build_details_lines(120);
+        let text = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(lines.len(), targets.len());
+        assert!(!text.contains("back to latest"));
+        assert!(text.contains("latest prompt"));
+        assert!(!text.contains("historical prompt"));
+        sidebar.selected_turn = Some(0);
+        let (lines, targets) = sidebar.build_details_lines(120);
+        let text = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(lines.len(), targets.len());
+        for expected in [
+            "↩ back to latest",
+            "historical prompt",
+            "recalled context",
+            "original arguments",
+            "  ✗ command",
+            "    approved",
+            "    explicit permission",
+            "Compaction",
+            "compacted history",
+            "  ◐ remember · project",
+            "durable fact",
+            "  Input    10",
+            "  Cached   4",
+            "  Output   5",
+            "  Total    15",
+            "  Memories 2",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(!text.contains("latest prompt"));
+        for title in [
+            "Memories · 1",
+            "Approvals · 1",
+            "System events · 1",
+            "Memory writes · 1",
+            "Usage",
+        ] {
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.to_string() == title)
+                    .count(),
+                1
+            );
+        }
+        assert!(!text.contains("hidden system continuation"));
+        assert!(!text.contains("hidden memory continuation"));
+        sidebar.turns[0].usage = None;
+        sidebar.turns[0].memories.clear();
+        sidebar.turns[0].approvals.clear();
+        sidebar.turns[0].system_events.clear();
+        sidebar.turns[0].memory_writes.clear();
+        let (lines, _) = sidebar.build_details_lines(30);
+        assert_eq!(lines[0].to_string(), "historical prompt");
+        assert_eq!(lines[1].to_string(), "in progress");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.to_string() == "  none")
+                .count(),
+            4
+        );
+        assert_eq!(lines.last().unwrap().to_string(), "  in progress");
+    }
+
+    #[test]
+    fn details_handles_empty_and_invalid_selection() {
+        let mut sidebar = Sidebar::new();
+        sidebar.page = SidebarPage::Turns;
+        let (lines, targets) = sidebar.build_details_lines(30);
+        assert!(lines[0].to_string().starts_with("  No turns yet"));
+        assert_eq!(lines.len(), targets.len());
+        sidebar.selected_turn = Some(9);
+        let (lines, targets) = sidebar.build_details_lines(30);
+        assert_eq!(lines[0].to_string(), "  Selected turn unavailable");
+        assert!(matches!(targets.last(), Some(ClickTarget::Latest)));
     }
 
     #[test]
@@ -952,6 +1572,7 @@ mod tests {
                 &todos,
                 &[],
                 &[],
+                false,
             );
         };
 
@@ -972,46 +1593,6 @@ mod tests {
             assert_eq!(sidebar.area(), None);
             assert!(sidebar.click_map.is_empty());
         }
-    }
-
-    fn render_mcp_statuses(statuses: &[McpServerStatus]) -> String {
-        let mut sidebar = Sidebar::new();
-        let area = Rect::new(0, 0, 40, 20);
-        let mut buf = Buffer::empty(area);
-        sidebar.render(
-            area,
-            &mut buf,
-            &[],
-            false,
-            statuses,
-            &[],
-            "",
-            &[],
-            &crate::todos::TodoList::default(),
-            &[],
-            &[],
-        );
-        buffer_text(&buf)
-    }
-
-    fn render_provider_statuses(statuses: &[ProviderModelStatus], active: &str) -> String {
-        let mut sidebar = Sidebar::new();
-        let area = Rect::new(0, 0, 48, 20);
-        let mut buf = Buffer::empty(area);
-        sidebar.render(
-            area,
-            &mut buf,
-            &[],
-            false,
-            &[],
-            statuses,
-            active,
-            &[],
-            &crate::todos::TodoList::default(),
-            &[],
-            &[],
-        );
-        buffer_text(&buf)
     }
 
     #[test]
@@ -1037,6 +1618,7 @@ mod tests {
             &todos,
             &[],
             &[],
+            false,
         );
 
         let clickable_rows = sidebar
@@ -1048,155 +1630,35 @@ mod tests {
     }
 
     #[test]
-    fn mcp_connecting_server_is_visible() {
-        let text = render_mcp_statuses(&[McpServerStatus::connecting("codegraph")]);
+    fn running_dream_shows_with_background_tasks_only_while_active() {
+        let render = |dream: bool| {
+            let mut sidebar = Sidebar::new();
+            let area = Rect::new(0, 0, Sidebar::needed_width(), 10);
+            let mut buf = Buffer::empty(area);
+            sidebar.render(
+                area,
+                &mut buf,
+                &[],
+                false,
+                &[],
+                &[],
+                "",
+                &[],
+                &crate::todos::TodoList::default(),
+                &[],
+                &[],
+                dream,
+            );
+            buffer_text(&buf)
+        };
 
-        assert!(text.contains("MCP (1 connecting)"), "got:\n{text}");
-        assert!(text.contains("codegraph (connecting...)"), "got:\n{text}");
-    }
-
-    #[test]
-    fn mcp_connected_server_with_no_tools_is_visible() {
-        let text = render_mcp_statuses(&[McpServerStatus {
-            name: "empty-server".to_string(),
-            state: McpConnectionState::Connected { tool_count: 0 },
-        }]);
-
-        assert!(text.contains("MCP (1 ready)"), "got:\n{text}");
-        assert!(text.contains("empty-server (0 tools)"), "got:\n{text}");
-    }
-
-    #[test]
-    fn mcp_failed_server_shows_its_error() {
-        let text = render_mcp_statuses(&[McpServerStatus {
-            name: "broken".to_string(),
-            state: McpConnectionState::Failed {
-                error: "tools/list returned invalid JSON".to_string(),
-            },
-        }]);
-
-        assert!(text.contains("MCP (1 failed)"), "got:\n{text}");
-        assert!(text.contains("broken (failed)"), "got:\n{text}");
-        assert!(
-            text.contains("tools/list returned invalid JSON"),
-            "got:\n{text}"
-        );
-    }
-
-    #[test]
-    fn provider_model_states_are_visible_in_the_sidebar() {
-        let text = render_provider_statuses(
-            &[
-                ProviderModelStatus {
-                    name: "openai".to_string(),
-                    state: ProviderModelState::Ready { model_count: 12 },
-                },
-                ProviderModelStatus {
-                    name: "deepseek".to_string(),
-                    state: ProviderModelState::Refreshing,
-                },
-                ProviderModelStatus {
-                    name: "offline".to_string(),
-                    state: ProviderModelState::Failed,
-                },
-            ],
-            "deepseek",
-        );
-
-        assert!(
-            text.contains("Providers (1 ready, 1 refreshing, 1 failed)"),
-            "got:\n{text}"
-        );
-        assert!(text.contains("openai (12 models)"), "got:\n{text}");
-        assert!(
-            text.contains("deepseek [current] (refreshing…)"),
-            "got:\n{text}"
-        );
-        assert!(!text.contains("openai [current]"), "got:\n{text}");
-        assert!(text.contains("offline (refresh failed)"), "got:\n{text}");
-    }
-
-    #[test]
-    fn all_provider_model_states_are_visible_in_the_sidebar() {
-        let statuses: Vec<_> = (1..=10)
-            .map(|index| ProviderModelStatus {
-                name: format!("provider-{index}"),
-                state: ProviderModelState::Ready { model_count: index },
-            })
-            .collect();
-
-        let text = render_provider_statuses(&statuses, "provider-10");
-
-        assert!(
-            text.contains("provider-10 [current] (10 models)"),
-            "got:\n{text}"
-        );
-        assert!(!text.contains(" more"), "got:\n{text}");
-    }
-
-    #[test]
-    fn provider_title_keeps_closing_parenthesis_in_narrow_sidebar() {
-        let mut sidebar = Sidebar::new();
-        let area = Rect::new(0, 0, Sidebar::needed_width(), 10);
-        let mut buf = Buffer::empty(area);
-        let statuses = [
-            ProviderModelStatus {
-                name: "ready".to_string(),
-                state: ProviderModelState::Ready { model_count: 1 },
-            },
-            ProviderModelStatus {
-                name: "refreshing".to_string(),
-                state: ProviderModelState::Refreshing,
-            },
-            ProviderModelStatus {
-                name: "failed".to_string(),
-                state: ProviderModelState::Failed,
-            },
-        ];
-
-        sidebar.render(
-            area,
-            &mut buf,
-            &[],
-            false,
-            &[],
-            &statuses,
-            "ready",
-            &[],
-            &crate::todos::TodoList::default(),
-            &[],
-            &[],
-        );
-
-        let text = buffer_text(&buf);
-        assert!(text.contains("Providers (1R 1↻ 1F)"), "got:\n{text}");
-    }
-
-    #[test]
-    fn active_skills_render_in_the_sidebar() {
-        let mut sidebar = Sidebar::new();
-        let area = Rect::new(0, 0, Sidebar::needed_width(), 10);
-        let mut buf = Buffer::empty(area);
-        let skills = vec!["programmer-guide".to_string(), "release".to_string()];
-
-        sidebar.render(
-            area,
-            &mut buf,
-            &[],
-            false,
-            &[],
-            &[],
-            "",
-            &skills,
-            &crate::todos::TodoList::default(),
-            &[],
-            &[],
-        );
-
-        let text = buffer_text(&buf);
-        assert!(text.contains("Skills (2 active)"), "got:\n{text}");
-        assert!(text.contains("programmer-guide"), "got:\n{text}");
-        assert!(text.contains("release"), "got:\n{text}");
+        let active = render(true);
+        assert!(active.contains("Tasks"), "got:\n{active}");
+        assert!(active.contains("Dream"), "got:\n{active}");
+        assert!(!active.contains("No background tasks"), "got:\n{active}");
+        let idle = render(false);
+        assert!(!idle.contains("Dream"), "got:\n{idle}");
+        assert!(!idle.contains("Tasks"), "got:\n{idle}");
     }
 
     #[test]
@@ -1227,6 +1689,7 @@ mod tests {
             &crate::todos::TodoList::default(),
             &tasks,
             &[],
+            false,
         );
 
         let text = buffer_text(&buf);
@@ -1268,6 +1731,7 @@ mod tests {
             &crate::todos::TodoList::default(),
             &tasks,
             &[],
+            false,
         );
 
         let text = buffer_text(&buf);
@@ -1292,6 +1756,7 @@ mod tests {
             &crate::todos::TodoList::default(),
             &tasks,
             &[],
+            false,
         );
         assert!(!buffer_text(&buf2).contains("exit 101"));
     }
@@ -1360,6 +1825,7 @@ mod tests {
             &crate::todos::TodoList::default(),
             &[],
             &agents,
+            false,
         );
 
         let text = buffer_text(&buf);

@@ -20,6 +20,7 @@ use app::App;
 use std::io::{self, Write};
 use std::path::Path;
 
+mod acp;
 mod agents;
 mod app;
 mod cancel;
@@ -47,6 +48,7 @@ mod response;
 mod runner;
 mod security;
 mod session;
+mod session_images;
 mod skills;
 mod tasks;
 mod terminal;
@@ -102,7 +104,7 @@ fn resolve_session(resume: Option<Option<String>>) -> Option<SessionBootstrap> {
                 session.uuid
             }
         },
-        (Some(None), Some(mgr)) => match mgr.list_all() {
+        (Some(None), Some(mgr)) => match session::load_picker_sessions(mgr) {
             Ok(sessions) => {
                 let was_empty = sessions.is_empty();
                 match session::pick_session(&sessions, mgr) {
@@ -301,6 +303,7 @@ fn load_config() -> color_eyre::Result<(ProgrammerConfig, std::path::PathBuf)> {
 }
 
 fn main() -> color_eyre::Result<()> {
+    let _temporary_images_cleanup = session_images::TemporaryImagesCleanup;
     #[cfg(windows)]
     crate::tasks::harden_dll_search();
     crate::security::sandbox::run_worker_if_requested();
@@ -323,6 +326,9 @@ async fn async_main(mut args: cli::Args) -> color_eyre::Result<()> {
     if let Some(command) = args.command.take() {
         let result = match command {
             cli::Command::Run(run) => headless::run(run).await,
+            cli::Command::Acp(args) => acp::run(args)
+                .await
+                .map(|_| headless::HeadlessOutcome::Completed),
             cli::Command::Init(init) => headless::init(init).await,
             cli::Command::Diagnostics(diagnostics) => headless::diagnostics(diagnostics).await,
             cli::Command::Mcp(mcp) => run_mcp(mcp)

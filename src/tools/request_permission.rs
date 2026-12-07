@@ -340,6 +340,9 @@ async fn prompt_approval(
         QuestionOutcome::Dismissed => Ok(PermissionOutcome::Dismissed),
         QuestionOutcome::ApplicationClosed => Ok(PermissionOutcome::ApplicationClosed),
         QuestionOutcome::Cancelled => Err(super::ask_user::cancelled_question_output()),
+        QuestionOutcome::Unavailable => {
+            Err("Permission input is unavailable in this client; no permission was granted.".into())
+        }
     }
 }
 

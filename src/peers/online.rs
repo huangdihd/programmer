@@ -1,7 +1,8 @@
 // Copyright (C) 2026 huangdihd
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Presence means a user-opened TUI, never an offline inquiry worker.
+//! Presence means a running session: an open TUI or a headless run with a
+//! writable saved session. Transient runs and offline inquiry workers are absent.
 use fs2::FileExt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ fn root() -> Result<PathBuf, String> {
     Ok(super::store::root()?.with_file_name("peer-online"))
 }
 
-fn open(root: &Path, session: &str) -> Result<File, String> {
+pub(super) fn open(root: &Path, session: &str) -> Result<File, String> {
     super::store::validate_uuid(session)?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -66,7 +67,7 @@ impl Presence {
         Self::register_at(&root()?, session)
     }
 
-    fn register_at(root: &Path, session: &str) -> Result<Self, String> {
+    pub(crate) fn register_at(root: &Path, session: &str) -> Result<Self, String> {
         let file = open(root, session)?;
         file.try_lock_exclusive()
             .map_err(|e| format!("Cannot register online session: {e}"))?;
@@ -84,7 +85,7 @@ pub(crate) fn is_online(session: &str) -> Result<bool, String> {
     is_online_at(&root()?, session)
 }
 
-fn is_online_at(root: &Path, session: &str) -> Result<bool, String> {
+pub(crate) fn is_online_at(root: &Path, session: &str) -> Result<bool, String> {
     let file = open(root, session)?;
     match file.try_lock_exclusive() {
         Ok(()) => {
@@ -117,6 +118,67 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn list_and_search_include_live_presence() {
+        let root = TempRoot::new();
+        let manager = crate::session::SessionManager::for_test(root.0.join("sessions"));
+        let mut first = manager.create();
+        let mut second = manager.create();
+        for session in [&mut first, &mut second] {
+            crate::session::SessionManager::set_items(
+                session,
+                vec![crate::response::message_item::MessageItem::Compacted {
+                    summary: "presence test".into(),
+                }],
+            );
+            manager.save(session).unwrap();
+        }
+        let presence_root = root.0.join("presence");
+        let _presence = Presence::register_at(&presence_root, &first.uuid).unwrap();
+        let check = |session: &str| is_online_at(&presence_root, session);
+        let listed = super::super::list_sessions(&manager, check).unwrap();
+        let searched: serde_json::Value = serde_json::from_str(
+            &super::super::search::search_with_presence(&manager, "presence", None, 0, 10, check)
+                .unwrap(),
+        )
+        .unwrap();
+        for results in [&listed, searched["sessions"].as_array().unwrap()] {
+            assert_eq!(results.len(), 2);
+            for result in results {
+                assert_eq!(result["online"], result["session_id"] == first.uuid);
+            }
+        }
+        let searched: serde_json::Value = serde_json::from_str(
+            &super::super::search::search_with_presence(&manager, "presence", None, 0, 10, |_| {
+                Err("unavailable".into())
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        for result in searched["sessions"].as_array().unwrap() {
+            assert!(result["online"].is_null());
+            assert_eq!(result["online_error"], "unavailable");
+        }
+    }
+
+    #[test]
+    fn discovery_status_tracks_presence_and_reports_check_errors() {
+        let root = TempRoot::new();
+        let session = uuid::Uuid::new_v4().to_string();
+        let mut result = serde_json::json!({"session_id": session});
+        super::super::add_online_status(&mut result, is_online_at(&root.0, &session));
+        assert_eq!(result["online"], false);
+        let presence = Presence::register_at(&root.0, &session).unwrap();
+        super::super::add_online_status(&mut result, is_online_at(&root.0, &session));
+        assert_eq!(result["online"], true);
+        drop(presence);
+        super::super::add_online_status(&mut result, is_online_at(&root.0, &session));
+        assert_eq!(result["online"], false);
+        super::super::add_online_status(&mut result, is_online_at(&root.0, "invalid"));
+        assert!(result["online"].is_null());
+        assert!(result["online_error"].as_str().unwrap().contains("UUID"));
     }
 
     #[test]

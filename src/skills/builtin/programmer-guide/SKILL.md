@@ -69,9 +69,24 @@ Important TUI commands include:
 - `/init` and diagnostics tooling for project understanding and checks.
 - `/memory` for inspecting, consolidating, or managing long-term memory:
   `list`, `recall`, `remember`, `update`, `forget`, `dream`, and `on|off`.
-  `/memory dream` reports the background-consolidation queue, `dream preview`
-  writes a reviewable plan without blocking the UI (Esc cancels; inputs are
-  retained and memories are not applied), and `dream apply` commits that plan.
+  `/memory dream` reports background-consolidation status. Dream automatically
+  performs full consolidation: creates, updates, supersedes, and archives. Safe
+  retirement may rely on the existing manifest without new transcripts; explicit
+  user memories require a valid new replacement that supersedes them before
+  retirement. Inferred creates are discarded. Creates update an existing active
+  same-scope entry when its name OR description has a nonempty exact normalized
+  match (lowercase Unicode alphanumeric characters only, ignoring whitespace and
+  punctuation); entries retired in the same plan are excluded from deduplication.
+  Automatic passes trigger on either queued-session count (`dream_min_sessions`,
+  default 5) or per-scope memory growth (`dream_min_memory_growth`, default 20).
+  Growth is measured separately against each scope's last successful consolidation
+  baseline; the global baseline is shared across projects. Growth can trigger with
+  no pending sessions, but `dream_min_interval_hours` (default 24) still gates every
+  automatic pass. `dream preview` and `dream apply` are optional manual controls:
+  preview writes a reviewable plan without blocking the UI (Esc cancels; inputs
+  are retained and memories are not applied), and apply commits that plan without
+  another model call. Planning has a 16,384-token response budget and explicitly
+  reports incomplete provider responses rather than accepting a partial plan.
   `dream history [session]` opens run audits with conflict-checked whole-run
   rollback (`r` preview, `y` confirm). Enter opens details, Esc returns to the
   timeline then closes, and Tab/Shift+Tab switch focus. Mouse selects/scrolls;

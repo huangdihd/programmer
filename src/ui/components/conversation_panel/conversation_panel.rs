@@ -115,6 +115,10 @@ fn find_copy_button_bounds(buttons: &[CodeCopyButton], row: u16, x: u16) -> Opti
 
 /// Whether an item has collapsible detail the user can click to expand.
 pub(crate) fn is_foldable(item: &MessageItem) -> bool {
+    if let MessageItem::Input(input) = item {
+        return crate::ui::components::messages::recall_message::RecallMessage::from_input(input)
+            .is_some();
+    }
     matches!(
         item,
         MessageItem::Output(OutputItem::Reasoning(_))
@@ -124,6 +128,7 @@ pub(crate) fn is_foldable(item: &MessageItem) -> bool {
             | MessageItem::PeerExchange { .. }
             | MessageItem::PeerDelegation { .. }
             | MessageItem::Usage(..)
+            | MessageItem::Meta { .. }
     )
 }
 
@@ -443,6 +448,9 @@ pub(crate) struct RenderCache {
     /// mutation — e.g. the runner folding diagnostics into a tool output —
     /// does, and every entry must be dropped.
     pub seen_mutation_version: u64,
+    pub derived: std::sync::Arc<super::ui::HistoryDerived>,
+    pub estimates: super::ui::HistoryEstimates,
+    pub expanded_items: HashSet<usize>,
 }
 
 /// Vertical scroll state for the conversation's virtual canvas.
@@ -549,8 +557,13 @@ pub struct ConversationPanel {
     /// Indices into `items` that the user has expanded. Foldable items (reasoning,
     /// tool calls, tool results) render collapsed unless their index is here.
     pub(crate) expanded_items: HashSet<usize>,
+    /// View-only override; individual expansion choices remain intact.
+    pub(crate) expand_all: bool,
     /// Stable first-call ids of tool groups the user opened.
     pub(crate) expanded_tool_groups: HashSet<String>,
+    /// Shared across live/committed views: a stable group key inherits member
+    /// expansion only once, even after a manual collapse or a commit.
+    pub(crate) seen_tool_groups: HashSet<String>,
     /// The screen area the panel last rendered into, and the scroll offset used,
     /// so a mouse click can be mapped back to the item under the cursor.
     view_area: Rect,
@@ -560,11 +573,11 @@ pub struct ConversationPanel {
     jump_button: Option<Rect>,
     /// Per-item vertical extent in scroll-buffer coordinates: `(index, top, bottom)`.
     /// Recorded each render and consulted on click.
-    item_layout: Vec<(usize, u16, u16)>,
+    pub(crate) item_layout: Vec<(usize, u16, u16)>,
     /// Group header/member hit regions from the last render. Kept separate
     /// from `item_layout`, which remains one entry per cached paragraph for
     /// selection extraction.
-    tool_group_layout: Vec<ToolGroupLayout>,
+    pub(crate) tool_group_layout: Vec<ToolGroupLayout>,
     /// Live (streaming) group hit regions from the last render, checked before
     /// `live_item_layout` so a click on a member row toggles that member
     /// instead of the group paragraph's slot.
@@ -664,6 +677,12 @@ pub struct ConversationPanel {
 }
 
 impl ConversationPanel {
+    pub(crate) fn toggle_expand_all(&mut self) {
+        self.expand_all = !self.expand_all;
+        self.live_render_cache = None;
+        self.viewport_paragraph_cache = ViewportParagraphCache::default();
+    }
+
     pub fn new() -> Self {
         Self::from_shared(std::sync::Arc::new(std::sync::Mutex::new(
             crate::conversation::Conversation::new(),
@@ -684,7 +703,9 @@ impl ConversationPanel {
             last_scroll_at: None,
             last_scroll_activity_at: None,
             expanded_items: HashSet::new(),
+            expand_all: false,
             expanded_tool_groups: HashSet::new(),
+            seen_tool_groups: HashSet::new(),
             view_area: Rect::ZERO,
             view_offset: 0,
             jump_button: None,
@@ -1134,6 +1155,12 @@ impl ConversationPanel {
     }
 
     pub(crate) fn pointer_dragged(&mut self, column: u16, row: u16) {
+        // Terminals re-report a held press on the same cell (touchpad jitter,
+        // button-event tracking). That is not movement: keep the press alive
+        // so release still activates what was pressed.
+        if self.pointer_position == Some((column, row)) {
+            return;
+        }
         self.pointer_moved(column, row);
         self.pointer_pressed = None;
     }
@@ -1436,6 +1463,15 @@ impl ConversationPanel {
 
     /// Mouse dragged with the left button held: extend the selection.
     pub fn selection_drag(&mut self, column: u16, row: u16) {
+        // Same rule as `pointer_dragged`: a drag report on the pressed cell is
+        // not a selection. Otherwise a stationary click would finish as
+        // `Copied` instead of activating the target under the cursor. Once a
+        // drag has started, returning to the anchor must still move the head.
+        if self.selection.as_ref().is_some_and(|selection| {
+            !selection.dragging && selection.screen_anchor == (column, row)
+        }) {
+            return;
+        }
         self.pressed_link = None;
         self.pressed_image = None;
         if let Some(selection) = self.selection.as_mut() {
@@ -1685,12 +1721,8 @@ impl ConversationPanel {
         soul: Option<&str>,
         vision_enabled: bool,
     ) -> InputParam {
-        self.conversation.lock().unwrap().input_param_for_prefix(
-            cutoff,
-            current_model,
-            soul,
-            vision_enabled,
-        )
+        crate::conversation::Conversation::prefix_snapshot(&self.conversation, cutoff)
+            .input_param_for_prefix(cutoff, current_model, soul, vision_enabled)
     }
 
     /// A summary was installed in history, shifting subsequent display indices.
@@ -1699,6 +1731,7 @@ impl ConversationPanel {
         self.invalidate_image_previews();
         self.expanded_items.clear();
         self.expanded_tool_groups.clear();
+        self.seen_tool_groups.clear();
         self.invalidate_live_markdown();
         self.stick_to_bottom = true;
     }
@@ -1710,6 +1743,7 @@ impl ConversationPanel {
         self.pending_message = None;
         self.expanded_items.clear();
         self.expanded_tool_groups.clear();
+        self.seen_tool_groups.clear();
         self.live_expanded_items.clear();
         self.live_expanded_groups.clear();
         self.live_render_cache = None;
@@ -1724,6 +1758,7 @@ impl ConversationPanel {
         self.invalidate_image_previews();
         self.expanded_items.clear();
         self.expanded_tool_groups.clear();
+        self.seen_tool_groups.clear();
         self.invalidate_live_markdown();
         self.stick_to_bottom = true;
     }
@@ -1741,6 +1776,7 @@ impl ConversationPanel {
         self.invalidate_live_markdown();
         self.expanded_items.clear();
         self.expanded_tool_groups.clear();
+        self.seen_tool_groups.clear();
         self.selection = None;
         self.stick_to_bottom = true;
     }
@@ -1913,7 +1949,7 @@ impl ConversationPanel {
                 let Some(key) = live_response_message_key(item, index, generation) else {
                     continue;
                 };
-                let expanded = self.live_expanded_items.contains(&index);
+                let expanded = self.expand_all || self.live_expanded_items.contains(&index);
                 let job_key = (generation, revision, width, expanded);
                 if self.live_markdown_last_job.get(&key) == Some(&job_key) {
                     continue;
@@ -1972,17 +2008,18 @@ impl ConversationPanel {
     /// placeholder) until the result arrives.
     pub(crate) fn queue_committed_markdown_jobs(&mut self, items: &[MessageItem], width: u16) {
         // Keep the single worker focused on the response currently arriving.
-        // Historical reflows can wait until the turn boundary; otherwise a
-        // large resize backlog could delay the live reasoning snapshot.
-        // Historical reasoning still needs to reflow when a request is only
-        // connecting. In that state there are no live output items competing
-        // for the worker, and skipping these jobs makes an expand/collapse
-        // click leave the item stuck on the old front snapshot.
+        // While live output items exist, a resize backlog must wait for the
+        // turn boundary, or it could delay the live reasoning snapshot. An
+        // expand/collapse click is a different matter: it is one job, and
+        // skipping it leaves the clicked block stuck on its old front snapshot
+        // until the response finishes — the toggle registers, the screen does
+        // not, and the user keeps clicking. Items without a snapshot stay
+        // deferred; they are mid-reflow after a resize.
         let live_output_started = self
             .receiving_response
             .as_ref()
             .is_some_and(|response| !response.message_item_refs().is_empty());
-        if width == 0 || self.live_markdown_history_keys.is_empty() || live_output_started {
+        if width == 0 || self.live_markdown_history_keys.is_empty() {
             return;
         }
         let generation = self.live_markdown_generation;
@@ -2000,8 +2037,9 @@ impl ConversationPanel {
             if !matches!(item, OutputItem::Message(_) | OutputItem::Reasoning(_)) {
                 continue;
             }
-            let expanded = self.expanded_items.contains(&index);
-            if self.live_markdown_front.get(key).is_some_and(|snapshot| {
+            let expanded = self.expand_all || self.expanded_items.contains(&index);
+            let snapshot = self.live_markdown_front.get(key);
+            if snapshot.is_some_and(|snapshot| {
                 let required_revision = self
                     .live_markdown_history_revisions
                     .get(&index)
@@ -2012,6 +2050,10 @@ impl ConversationPanel {
                     && !snapshot.in_progress
                     && snapshot.revision >= required_revision
             }) {
+                continue;
+            }
+            let expansion_toggled = snapshot.is_some_and(|snapshot| snapshot.expanded != expanded);
+            if live_output_started && !expansion_toggled {
                 continue;
             }
             if self.live_markdown_history_last_job.get(&index) == Some(&(width, expanded)) {
@@ -2859,6 +2901,17 @@ mod tests {
     }
 
     #[test]
+    fn dragging_back_to_the_anchor_moves_the_head_back() {
+        let mut panel = ConversationPanel::new();
+        panel.view_area = Rect::new(0, 0, 40, 10);
+        panel.selection_begin(3, 4);
+        let anchor = panel.selection.as_ref().unwrap().anchor;
+        panel.selection_drag(8, 4);
+        panel.selection_drag(3, 4);
+        assert_eq!(panel.selection.as_ref().unwrap().head, anchor);
+    }
+
+    #[test]
     fn stationary_link_keeps_the_pressed_destination_during_streaming() {
         let mut panel = ConversationPanel::new();
         panel.view_area = Rect::new(0, 0, 40, 10);
@@ -2937,6 +2990,86 @@ mod tests {
             panel.live_markdown_history_last_job.get(&0),
             Some(&(80, false))
         );
+    }
+
+    /// A finished front snapshot as the live worker leaves it for a
+    /// committed history item after `commit_live`.
+    fn committed_snapshot(key: &str, width: u16, expanded: bool) -> LiveMarkdownSnapshot {
+        LiveMarkdownSnapshot {
+            key: key.into(),
+            request_id: 1,
+            generation: 1,
+            revision: 0,
+            width,
+            paragraph: Arc::new(Paragraph::new("")),
+            incremental: None,
+            height: 1,
+            copy_buttons: Arc::new(Vec::new()),
+            reasoning_text: None,
+            in_progress: false,
+            expanded,
+        }
+    }
+
+    /// A committed reasoning block at index 0 while a new response is already
+    /// streaming its own reasoning item.
+    fn streaming_panel_with_committed_reasoning() -> (ConversationPanel, Vec<MessageItem>) {
+        let mut panel = ConversationPanel::new();
+        panel
+            .live_markdown_history_keys
+            .insert(0, "generation:1:reasoning:done".into());
+        let mut partial = PartialResponse::new(CancellationToken::new());
+        partial
+            .items
+            .push(Some(OutputItem::Reasoning(ReasoningItem {
+                id: Some("live".into()),
+                summary: Vec::new(),
+                content: None,
+                encrypted_content: None,
+                status: None,
+            })));
+        panel.receiving_response = Some(partial);
+        let items = vec![MessageItem::Output(OutputItem::Reasoning(ReasoningItem {
+            id: Some("done".into()),
+            summary: Vec::new(),
+            content: None,
+            encrypted_content: None,
+            status: None,
+        }))];
+        (panel, items)
+    }
+
+    #[test]
+    fn streaming_still_reflows_a_committed_block_the_user_toggled() {
+        let (mut panel, items) = streaming_panel_with_committed_reasoning();
+        // The front snapshot still shows the block expanded; the click has
+        // already removed it from `expanded_items`.
+        panel.live_markdown_front.insert(
+            "generation:1:reasoning:done".into(),
+            committed_snapshot("generation:1:reasoning:done", 80, true),
+        );
+
+        panel.queue_committed_markdown_jobs(&items, 80);
+
+        assert_eq!(
+            panel.live_markdown_history_last_job.get(&0),
+            Some(&(80, false))
+        );
+    }
+
+    #[test]
+    fn streaming_defers_committed_reflows_the_user_did_not_ask_for() {
+        let (mut panel, items) = streaming_panel_with_committed_reasoning();
+        // A resize invalidated the snapshot; the expansion state is unchanged,
+        // so this is backlog rather than a click waiting for its result.
+        panel.live_markdown_front.insert(
+            "generation:1:reasoning:done".into(),
+            committed_snapshot("generation:1:reasoning:done", 60, false),
+        );
+
+        panel.queue_committed_markdown_jobs(&items, 80);
+
+        assert_eq!(panel.live_markdown_history_last_job.get(&0), None);
     }
 
     #[test]

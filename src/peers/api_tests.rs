@@ -1,6 +1,49 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[tokio::test]
+async fn offline_wait_withdraws_only_unclaimed_question_and_preserves_delivered_reply() {
+    let inbox = TestStore::new();
+    let replies = TestStore::new();
+    let question = question();
+    inbox.0.enqueue(&question).unwrap();
+    let guard = inbox.0.question_guard(&question.id).unwrap().unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(30),
+            wait_for_reply_with_stores(&question, &replies.0, &inbox.0, |_| Ok(false))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        inbox.0.pending(&question.to).unwrap(),
+        std::slice::from_ref(&question)
+    );
+    drop(guard);
+    assert!(
+        wait_for_reply_with_stores(&question, &replies.0, &inbox.0, |_| Ok(false))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(inbox.0.pending(&question.to).unwrap().is_empty());
+    assert!(!inbox.0.withdraw_question(&question).unwrap());
+    inbox.0.enqueue(&question).unwrap();
+    let mut answer = question.clone();
+    answer.kind = PeerKind::Exchange;
+    answer.answer = Some("answer".into());
+    answer.target_online = Some(false);
+    deliver_reply_with_stores(&replies.0, &inbox.0, &answer).unwrap();
+    let received = wait_for_reply_with_stores(&question, &replies.0, &inbox.0, |_| Ok(false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, answer);
+    let result: Value = serde_json::from_str(&reply_result(&received)).unwrap();
+    assert_eq!(result["target_online"], false);
+}
+
 struct TestStore(Store);
 
 impl TestStore {
@@ -211,7 +254,7 @@ async fn mock_answer(
         tokio::select! {
             result = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                answer_question(question, &[], &client, "mock-peer-model"),
+                answer_question(question, &[], &client, "mock-peer-model", false),
             ) => result.expect("peer answer did not finish within five seconds"),
             _ = server => unreachable!("mock server runs until the answer completes"),
         }
@@ -262,6 +305,7 @@ async fn answer_question_makes_one_tool_free_request_and_preserves_exchange_iden
     assert_one_tool_free_request(&requests, &question);
     let mut expected = question.clone();
     expected.kind = PeerKind::Exchange;
+    expected.target_online = Some(false);
     expected.answer = Some("Found the cause.\nAdd a regression test.".into());
     assert_eq!(result.unwrap(), expected);
 }

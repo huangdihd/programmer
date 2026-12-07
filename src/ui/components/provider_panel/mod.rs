@@ -23,16 +23,17 @@
 use crate::config::programmer_config::{ProgrammerConfig, ProviderConfig};
 use crate::providers::ProviderManager;
 use crate::ui::components::completion_popup::CompletionPopup;
+use crate::ui::components::modal::{LIST_MARKER, Modal, form_row, selected_style};
 use crate::ui::components::panel_search::{PanelSearch, SearchKey};
 use crate::ui::interaction::InteractionAnimation;
 use crate::ui::markdown_theme::palette;
 use crate::ui::theme::role;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Widget};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph, Widget};
 use std::cell::{Cell, RefCell};
 
 /// What the app should do after the panel handled a key.
@@ -121,6 +122,8 @@ enum MouseTarget {
     GlobalSave,
     GlobalCancel,
 }
+
+type ModalHint = (&'static str, &'static str, Option<MouseTarget>);
 
 #[derive(Debug, Clone, Copy)]
 struct HitRegion {
@@ -880,6 +883,145 @@ impl ProviderPanel {
     }
 
     /// Render the panel over the full app area.
+    fn modal(&self, config: &ProgrammerConfig, pm: &ProviderManager) -> (Modal, Vec<ModalHint>) {
+        let (title, hints) = match &self.mode {
+            Mode::List => (
+                "Providers".to_string(),
+                vec![
+                    ("↑↓", "navigate", None),
+                    ("Enter", "set default", None),
+                    ("a", "add", Some(MouseTarget::Add)),
+                    ("e", "edit", Some(MouseTarget::Edit)),
+                    ("m", "models", Some(MouseTarget::Models)),
+                    ("r", "refresh", Some(MouseTarget::Refresh)),
+                    ("g", "global settings", Some(MouseTarget::GlobalSettings)),
+                    ("/", "search", Some(MouseTarget::Search)),
+                    ("d", "delete", Some(MouseTarget::Delete)),
+                    ("q/Esc", "close", Some(MouseTarget::Close)),
+                ],
+            ),
+            Mode::ConfirmDelete(_) => (
+                "Providers".into(),
+                vec![
+                    ("y", "yes", Some(MouseTarget::ConfirmDelete(true))),
+                    ("n/Esc", "cancel", Some(MouseTarget::ConfirmDelete(false))),
+                ],
+            ),
+            Mode::Form(form) => {
+                let hints = if form.completion.is_some() {
+                    vec![
+                        ("Tab", "next", None),
+                        ("↑↓", "select", None),
+                        ("Enter", "accept", Some(MouseTarget::FormSave)),
+                        ("Esc", "close popup", Some(MouseTarget::FormCancel)),
+                    ]
+                } else if form.focus == 3 {
+                    vec![
+                        ("Tab", "complete model", None),
+                        ("↑↓", "next field", None),
+                        ("Enter", "save", Some(MouseTarget::FormSave)),
+                        ("Esc", "cancel", Some(MouseTarget::FormCancel)),
+                    ]
+                } else {
+                    vec![
+                        ("Tab/↑↓", "next field", None),
+                        ("Enter", "save", Some(MouseTarget::FormSave)),
+                        ("Esc", "cancel", Some(MouseTarget::FormCancel)),
+                    ]
+                };
+                (
+                    (if form.original.is_some() {
+                        "Edit provider"
+                    } else {
+                        "Add provider"
+                    })
+                    .into(),
+                    hints,
+                )
+            }
+            Mode::Models { provider, .. } => (
+                format!("Providers › {provider}"),
+                vec![
+                    ("type", "to filter", None),
+                    ("↑↓", "navigate", None),
+                    ("Enter", "choose role", Some(MouseTarget::Model(usize::MAX))),
+                    ("Esc", "back", Some(MouseTarget::FormCancel)),
+                ],
+            ),
+            Mode::RoleMenu {
+                provider,
+                model,
+                selected,
+            } => (
+                format!("Model role: {provider}/{model}"),
+                vec![
+                    ("↑↓", "navigate", None),
+                    (
+                        "Enter",
+                        "apply globally",
+                        Some(MouseTarget::Role(*selected)),
+                    ),
+                    ("Esc", "back", Some(MouseTarget::FormCancel)),
+                ],
+            ),
+            Mode::GlobalSettings(_) => (
+                "Global model-role settings".into(),
+                vec![
+                    ("Tab/arrows", "field", None),
+                    ("Enter", "save globally", Some(MouseTarget::GlobalSave)),
+                    ("Esc", "cancel", Some(MouseTarget::GlobalCancel)),
+                ],
+            ),
+        };
+        let mut modal =
+            Modal::new(title).hints(hints.iter().map(|(key, action, _)| (*key, *action)));
+        modal = match &self.mode {
+            Mode::List => modal
+                .subtitle(format!("{} configured", config.providers.len()))
+                .close_hint("q/Esc close"),
+            Mode::ConfirmDelete(name) => modal
+                .notice(Line::styled(
+                    format!("Delete provider '{name}'?"),
+                    Style::default().fg(palette::YELLOW),
+                ))
+                .close_hint("Esc cancel"),
+            Mode::Form(form) => {
+                if let Some(error) = &form.error {
+                    modal = modal.notice(Line::styled(
+                        error.clone(),
+                        Style::default().fg(palette::RED),
+                    ));
+                }
+                modal.close_hint(if form.completion.is_some() {
+                    "Esc close popup"
+                } else {
+                    "Esc cancel"
+                })
+            }
+            Mode::Models { filter, .. } => modal
+                .subtitle(if filter.is_empty() {
+                    String::new()
+                } else {
+                    format!("filter: \"{filter}\"")
+                })
+                .close_hint("Esc back"),
+            Mode::RoleMenu { .. } => modal.close_hint("Esc back"),
+            Mode::GlobalSettings(form) => {
+                if let Some(error) = &form.error {
+                    modal = modal.notice(Line::styled(
+                        error.clone(),
+                        Style::default().fg(palette::RED),
+                    ));
+                }
+                modal.close_hint("Esc cancel")
+            }
+        };
+        if matches!(self.mode, Mode::List | Mode::Models { .. }) && !pm.startup_errors.is_empty() {
+            modal = modal.notice(Line::styled(format!("! Model list refresh incomplete ({}) · providers remain usable · press r to retry", pm.startup_errors.len()), Style::default().fg(palette::YELLOW)));
+        }
+        (modal, hints)
+    }
+
     pub fn render(
         &self,
         config: &ProgrammerConfig,
@@ -887,270 +1029,139 @@ impl ProviderPanel {
         area: Rect,
         buf: &mut Buffer,
     ) {
-        Clear.render(area, buf);
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Min(3),
-                Constraint::Length(2),
-            ])
-            .split(area);
-
-        // -- Title --
-        let total = config.providers.len();
-        let names = self.filtered_names(config);
-        let mut title = vec![Line::from(vec![
-            Span::styled(
-                "🔌  Providers",
-                Style::default().fg(role::SECTION_PROVIDERS).bold(),
-            ),
-            Span::styled(
-                format!("  ({total} configured)"),
-                Style::default().fg(palette::MUTED).italic(),
-            ),
-        ])];
-        if !pm.startup_errors.is_empty() {
-            title.push(Line::from(Span::styled(
-                format!(
-                    "⚠ Model list refresh incomplete ({}) · providers remain usable · press r to retry",
-                    pm.startup_errors.len()
-                ),
-                Style::default().fg(palette::YELLOW),
-            )));
-        }
-        Paragraph::new(title).render(chunks[0], buf);
-
-        let mut list_block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(role::BORDER));
-        if let Some(title) = self.search.block_title(names.len(), total) {
-            list_block = list_block.title(title);
-        }
-
-        // -- Provider list --
-        let items: Vec<ListItem> = names
-            .iter()
-            .map(|name| {
-                let p = &config.providers[name];
-                let is_default = config.default_provider == *name;
-                let mut first = vec![Span::styled(
-                    name.clone(),
-                    Style::default().fg(palette::TEXT).bold(),
-                )];
-                if is_default {
-                    first.push(Span::styled(
-                        "  [default]",
-                        Style::default().fg(palette::GREEN),
-                    ));
-                }
-                let model_count = pm.models_for(name).len();
-                let second = Line::from(vec![
-                    Span::styled(
-                        format!("  {}", p.base_url),
-                        Style::default().fg(palette::MUTED),
-                    ),
-                    Span::styled(
-                        format!(
-                            " · default_model: {}",
-                            p.default_model.as_deref().unwrap_or("(first available)")
-                        ),
-                        Style::default().fg(palette::FAINT),
-                    ),
-                    Span::styled(
-                        format!(" · {model_count} models"),
-                        Style::default().fg(palette::FAINT),
-                    ),
-                ]);
-                ListItem::new(vec![Line::from(first), second])
-            })
-            .collect();
-        if names.is_empty() && self.search.is_filtering() {
-            Paragraph::new(vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  No providers match the search.",
-                    Style::default().fg(palette::MUTED),
-                )),
-            ])
-            .block(list_block)
-            .render(chunks[1], buf);
-        } else {
-            let list = List::new(items)
-                .block(list_block)
-                .highlight_style(
-                    Style::default()
-                        .fg(role::SELECTION_TEXT)
-                        .bg(role::SELECTION_BG)
-                        .add_modifier(Modifier::BOLD),
-                )
-                .highlight_symbol("❯ ");
-            let mut list_state = ListState::default();
-            if !names.is_empty() {
-                list_state.select(Some(self.selected.min(names.len() - 1)));
-            }
-            ratatui::widgets::StatefulWidget::render(list, chunks[1], buf, &mut list_state);
-        }
-
-        // -- Bottom bar: help, confirmation, add/edit form, or model list --
+        let (modal, hints) = self.modal(config, pm);
+        let layout = modal.render(area, buf);
+        let mut body = layout.body;
+        let mut hits = footer_hits(&modal, area, &hints);
+        self.scroll_area.set(None);
         match &self.mode {
-            Mode::List => {
-                let mut help = vec![
-                    Span::styled(" ↑↓", Style::default().fg(palette::BLUE).bold()),
-                    Span::styled(" navigate  ", Style::default().fg(palette::MUTED)),
-                    Span::styled("Enter", Style::default().fg(palette::BLUE).bold()),
-                    Span::styled(" set default  ", Style::default().fg(palette::MUTED)),
-                    Span::styled("a", Style::default().fg(palette::BLUE).bold()),
-                    Span::styled(" add  ", Style::default().fg(palette::MUTED)),
-                    Span::styled("e", Style::default().fg(palette::BLUE).bold()),
-                    Span::styled(" edit  ", Style::default().fg(palette::MUTED)),
-                    Span::styled("m", Style::default().fg(palette::BLUE).bold()),
-                    Span::styled(" models  ", Style::default().fg(palette::MUTED)),
-                    Span::styled("r", Style::default().fg(palette::BLUE).bold()),
-                    Span::styled(" refresh  ", Style::default().fg(palette::MUTED)),
-                    Span::styled("g", Style::default().fg(palette::BLUE).bold()),
-                    Span::styled(" global settings  ", Style::default().fg(palette::MUTED)),
-                ];
-                help.extend(PanelSearch::help_spans());
-                help.extend([
-                    Span::styled("d", Style::default().fg(palette::RED).bold()),
-                    Span::styled(" delete  ", Style::default().fg(palette::MUTED)),
-                    Span::styled("q/Esc", Style::default().fg(palette::BLUE).bold()),
-                    Span::styled(" close", Style::default().fg(palette::MUTED)),
-                ]);
-                Paragraph::new(Line::from(help)).render(chunks[2], buf);
-            }
-            Mode::ConfirmDelete(name) => {
-                let confirm = Line::from(vec![
-                    Span::styled(
-                        format!(" Delete provider '{name}'?  "),
-                        Style::default().fg(palette::YELLOW).bold(),
-                    ),
-                    Span::styled("y", Style::default().fg(palette::GREEN).bold()),
-                    Span::styled(" yes  ", Style::default().fg(palette::MUTED)),
-                    Span::styled("n", Style::default().fg(palette::RED).bold()),
-                    Span::styled(" cancel", Style::default().fg(palette::MUTED)),
-                ]);
-                Paragraph::new(confirm).render(chunks[2], buf);
-            }
-            Mode::Form(form) => {
-                let title = if form.original.is_some() {
-                    " Edit provider "
-                } else {
-                    " Add provider "
-                };
-                let mut lines: Vec<Line> = FORM_LABELS
+            Mode::List | Mode::ConfirmDelete(_) => {
+                let names = self.filtered_names(config);
+                if let Some(search) = self.search.block_title(names.len(), config.providers.len()) {
+                    Paragraph::new(search).render(
+                        Rect {
+                            height: body.height.min(1),
+                            ..body
+                        },
+                        buf,
+                    );
+                    body.y = body.y.saturating_add(1);
+                    body.height = body.height.saturating_sub(1);
+                }
+                // -- Provider list --
+                let items: Vec<ListItem> = names
                     .iter()
-                    .enumerate()
-                    .map(|(i, label)| {
-                        let focused = i == form.focus;
-                        let marker = if focused { "❯ " } else { "  " };
-                        let label_style = if focused {
-                            Style::default().fg(palette::BLUE).bold()
-                        } else {
-                            Style::default().fg(palette::MUTED)
-                        };
-                        let value = &form.fields[i];
-                        let cursor = if focused { "▏" } else { "" };
-                        Line::from(vec![
-                            Span::styled(format!("{marker}{label:>14}: "), label_style),
-                            Span::styled(value.clone(), Style::default().fg(palette::TEXT)),
-                            Span::styled(cursor, Style::default().fg(palette::BLUE)),
-                        ])
+                    .map(|name| {
+                        let p = &config.providers[name];
+                        let is_default = config.default_provider == *name;
+                        let mut first = vec![Span::styled(
+                            name.clone(),
+                            Style::default().fg(palette::TEXT).bold(),
+                        )];
+                        if is_default {
+                            first.push(Span::styled(
+                                "  default",
+                                Style::default().fg(palette::BLUE),
+                            ));
+                        }
+                        let model_count = pm.models_for(name).len();
+                        let second = Line::from(vec![
+                            Span::styled(
+                                format!("  {}", p.base_url),
+                                Style::default().fg(palette::MUTED),
+                            ),
+                            Span::styled(
+                                format!(
+                                    " · default_model: {}",
+                                    p.default_model.as_deref().unwrap_or("(first available)")
+                                ),
+                                Style::default().fg(palette::FAINT),
+                            ),
+                            Span::styled(
+                                format!(" · {model_count} models"),
+                                Style::default().fg(palette::FAINT),
+                            ),
+                        ]);
+                        ListItem::new(vec![Line::from(first), second])
                     })
                     .collect();
-                if let Some(err) = &form.error {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {err}"),
-                        Style::default().fg(palette::RED),
-                    )));
-                }
-                // Hint line: mention Tab completion if focused on default_model.
-                let hint = if form.focus == 3 {
-                    if form.completion.is_some() {
-                        Line::from(vec![
-                            Span::styled("  Tab", Style::default().fg(palette::BLUE).bold()),
-                            Span::styled(" next  ", Style::default().fg(palette::MUTED)),
-                            Span::styled("↑↓", Style::default().fg(palette::BLUE).bold()),
-                            Span::styled(" select  ", Style::default().fg(palette::MUTED)),
-                            Span::styled("Enter", Style::default().fg(palette::GREEN).bold()),
-                            Span::styled(" accept  ", Style::default().fg(palette::MUTED)),
-                            Span::styled("Esc", Style::default().fg(palette::BLUE).bold()),
-                            Span::styled(" close popup  ", Style::default().fg(palette::MUTED)),
-                        ])
-                    } else {
-                        Line::from(vec![
-                            Span::styled("  Tab", Style::default().fg(palette::BLUE).bold()),
-                            Span::styled(" complete model  ", Style::default().fg(palette::MUTED)),
-                            Span::styled("↑↓", Style::default().fg(palette::BLUE).bold()),
-                            Span::styled(" next field  ", Style::default().fg(palette::MUTED)),
-                            Span::styled("Enter", Style::default().fg(palette::BLUE).bold()),
-                            Span::styled(" save  ", Style::default().fg(palette::MUTED)),
-                            Span::styled("Esc", Style::default().fg(palette::BLUE).bold()),
-                            Span::styled(" cancel", Style::default().fg(palette::MUTED)),
-                        ])
-                    }
-                } else {
-                    Line::from(vec![
-                        Span::styled("  Tab/↑↓", Style::default().fg(palette::BLUE).bold()),
-                        Span::styled(" next field  ", Style::default().fg(palette::MUTED)),
-                        Span::styled("Enter", Style::default().fg(palette::BLUE).bold()),
-                        Span::styled(" save  ", Style::default().fg(palette::MUTED)),
-                        Span::styled("Esc", Style::default().fg(palette::BLUE).bold()),
-                        Span::styled(" cancel", Style::default().fg(palette::MUTED)),
+                if names.is_empty() && self.search.is_filtering() {
+                    Paragraph::new(vec![
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            "  No providers match the search.",
+                            Style::default().fg(palette::MUTED),
+                        )),
                     ])
-                };
-                lines.push(hint);
+                    .render(body, buf);
+                } else {
+                    let list = List::new(items)
+                        .highlight_style(selected_style())
+                        .highlight_symbol(LIST_MARKER);
+                    let mut list_state = ListState::default();
+                    if !names.is_empty() {
+                        list_state.select(Some(self.selected.min(names.len() - 1)));
+                    }
+                    ratatui::widgets::StatefulWidget::render(list, body, buf, &mut list_state);
+                    list_hits(
+                        &mut hits,
+                        body,
+                        2,
+                        list_state.offset(),
+                        names.len(),
+                        MouseTarget::Provider,
+                    );
+                }
 
-                let height = (lines.len() as u16 + 2).min(area.height);
-                let form_area = Rect {
-                    x: area.x,
-                    y: area.bottom().saturating_sub(height),
-                    width: area.width,
-                    height,
-                };
-                Clear.render(form_area, buf);
-                Paragraph::new(lines.as_slice())
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(role::FOCUS))
-                            .title_style(Style::default().fg(role::FOCUS).bold())
-                            .title(title),
-                    )
-                    .render(form_area, buf);
-
-                // ---- completion popup for default_model field ----
-                if let Some(comp) = &form.completion {
-                    let max_visible = 10u16;
-                    let count = (comp.candidates.len() as u16).min(max_visible);
-                    // The default_model field is line 3 (0-indexed) in the form.
-                    // Before it: 3 label lines + optional error line. Each line
-                    // takes 1 row. The popup floats above the form's top.
-                    let field_line = 3u16;
-                    // x offset: "  " (2) + "  default_model: " (18) = 20
-                    let value_x = form_area.x + 20;
-                    let longest = comp.candidates.iter().map(|c| c.len()).max().unwrap_or(0) as u16;
-                    let popup_width = (longest + 2).clamp(14, form_area.width);
-
-                    let popup_y = form_area.y.saturating_add(field_line).saturating_sub(count);
-                    let popup_area = Rect {
-                        x: value_x.min(form_area.right().saturating_sub(popup_width)),
-                        y: popup_y.min(form_area.bottom().saturating_sub(count)),
-                        width: popup_width,
-                        height: count.min(form_area.y + field_line),
-                    };
-
-                    let popup = CompletionPopup {
-                        candidates: &comp.candidates,
+                if matches!(self.mode, Mode::List) {
+                    self.scroll_area.set(Some(body));
+                } else {
+                    hits.retain(|hit| !matches!(hit.target, MouseTarget::Provider(_)));
+                }
+            }
+            Mode::Form(form) => {
+                let lines = FORM_LABELS
+                    .iter()
+                    .enumerate()
+                    .map(|(index, label)| {
+                        form_row(label, &form.fields[index], index == form.focus, 14)
+                    })
+                    .collect::<Vec<_>>();
+                Paragraph::new(lines).render(body, buf);
+                list_hits(
+                    &mut hits,
+                    body,
+                    1,
+                    0,
+                    FORM_LABELS.len(),
+                    MouseTarget::FormField,
+                );
+                if let Some(completion) = &form.completion {
+                    // Keep the popup inside the modal body; its hit boxes use exactly the rendered rectangle.
+                    let popup_area = Rect::new(
+                        body.x,
+                        body.y.saturating_add(4),
+                        body.width,
+                        body.height.saturating_sub(4).min(10),
+                    );
+                    CompletionPopup {
+                        candidates: &completion.candidates,
                         label: String::as_str,
-                        selected: comp.selected,
-                        scroll_offset: comp.scroll_offset,
+                        selected: completion.selected,
+                        scroll_offset: completion.scroll_offset,
                         hovered: None,
                         pressed: None,
                         hover_background: palette::SURFACE_HOVER,
-                    };
-                    popup.render(popup_area, buf);
+                    }
+                    .render(popup_area, buf);
+                    list_hits(
+                        &mut hits,
+                        popup_area,
+                        1,
+                        completion.scroll_offset,
+                        completion.candidates.len(),
+                        MouseTarget::Completion,
+                    );
                 }
             }
             Mode::Models {
@@ -1158,7 +1169,6 @@ impl ProviderPanel {
                 filter,
                 selected,
             } => {
-                let title = format!(" Models: {provider} ");
                 let model_names: Vec<&str> = pm.models_for(provider);
                 let f = filter.to_lowercase();
                 let filtered: Vec<&&str> = model_names
@@ -1222,68 +1232,30 @@ impl ProviderPanel {
                     })
                     .collect();
 
-                // The provider list is rendered first for list/confirmation
-                // modes. This mode replaces it, so clear both replacement
-                // regions before drawing or the provider highlight background
-                // leaks through model spans that only set a foreground color.
-                let list_area = chunks[1];
-                Clear.render(list_area, buf);
-                Clear.render(chunks[2], buf);
                 let list = List::new(items)
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(role::BORDER))
-                            .title_style(Style::default().fg(palette::BLUE).bold())
-                            .title(title),
-                    )
-                    .highlight_style(
-                        Style::default()
-                            .fg(role::SELECTION_TEXT)
-                            .bg(role::SELECTION_BG)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .highlight_symbol("› ");
-                let mut list_state = ListState::default();
+                    .highlight_style(selected_style())
+                    .highlight_symbol(LIST_MARKER);
+                let mut state = ListState::default();
                 if !filtered.is_empty() {
-                    list_state.select(Some(sel));
+                    state.select(Some(sel));
                 }
-                ratatui::widgets::StatefulWidget::render(list, list_area, buf, &mut list_state);
-
-                let hint = if f.is_empty() {
-                    Line::from(vec![
-                        Span::styled("type", Style::default().fg(palette::BLUE).bold()),
-                        Span::styled(" to filter  ", Style::default().fg(palette::MUTED)),
-                        Span::styled("↑↓", Style::default().fg(palette::BLUE).bold()),
-                        Span::styled(" navigate  ", Style::default().fg(palette::MUTED)),
-                        Span::styled("Enter", Style::default().fg(palette::GREEN).bold()),
-                        Span::styled(" choose role  ", Style::default().fg(palette::MUTED)),
-                        Span::styled("Esc", Style::default().fg(palette::BLUE).bold()),
-                        Span::styled(" back", Style::default().fg(palette::MUTED)),
-                    ])
-                } else {
-                    Line::from(vec![
-                        Span::styled(
-                            format!(" filter: \"{filter}\"  "),
-                            Style::default().fg(palette::BLUE),
-                        ),
-                        Span::styled("↑↓", Style::default().fg(palette::BLUE).bold()),
-                        Span::styled(" navigate  ", Style::default().fg(palette::MUTED)),
-                        Span::styled("Enter", Style::default().fg(palette::GREEN).bold()),
-                        Span::styled(" choose role  ", Style::default().fg(palette::MUTED)),
-                        Span::styled("Esc", Style::default().fg(palette::BLUE).bold()),
-                        Span::styled(" back", Style::default().fg(palette::MUTED)),
-                    ])
-                };
-                Paragraph::new(hint).render(chunks[2], buf);
+                ratatui::widgets::StatefulWidget::render(list, body, buf, &mut state);
+                list_hits(
+                    &mut hits,
+                    body,
+                    1,
+                    state.offset(),
+                    filtered.len(),
+                    MouseTarget::Model,
+                );
+                for hit in &mut hits {
+                    if hit.target == MouseTarget::Model(usize::MAX) {
+                        hit.target = MouseTarget::Model(sel);
+                    }
+                }
+                self.scroll_area.set(Some(body));
             }
-            Mode::RoleMenu {
-                provider,
-                model,
-                selected,
-            } => {
-                Clear.render(chunks[1], buf);
-                Clear.render(chunks[2], buf);
+            Mode::RoleMenu { selected, .. } => {
                 let choices = [
                     "Set as global chat model",
                     "Set as global classifier model",
@@ -1297,90 +1269,46 @@ impl ProviderPanel {
                     "Clear global title model",
                     "Clear global suggestion model",
                 ];
-                let items = choices.iter().enumerate().map(|(index, choice)| {
-                    let style = if index == *selected {
-                        Style::default()
-                            .fg(role::SELECTION_TEXT)
-                            .bg(role::SELECTION_BG)
-                            .bold()
-                    } else {
-                        Style::default().fg(palette::TEXT)
-                    };
-                    ListItem::new(Line::from(Span::styled(*choice, style)))
-                });
-                let list = List::new(items).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(role::BORDER))
-                        .title_style(Style::default().fg(palette::BLUE).bold())
-                        .title(format!(" Model role: {provider}/{model} ")),
-                );
+
+                let list = List::new(choices)
+                    .highlight_style(selected_style())
+                    .highlight_symbol(LIST_MARKER);
                 let mut state = ListState::default().with_selected(Some(*selected));
-                ratatui::widgets::StatefulWidget::render(list, chunks[1], buf, &mut state);
-                Paragraph::new("↑↓ navigate  Enter apply globally  Esc back")
-                    .render(chunks[2], buf);
+                ratatui::widgets::StatefulWidget::render(list, body, buf, &mut state);
+                list_hits(
+                    &mut hits,
+                    body,
+                    1,
+                    state.offset(),
+                    choices.len(),
+                    MouseTarget::Role,
+                );
+                self.scroll_area.set(Some(body));
             }
             Mode::GlobalSettings(form) => {
-                Clear.render(chunks[1], buf);
-                Clear.render(chunks[2], buf);
                 let labels = [
                     "classifier_top_logprobs",
                     "auto_compact_tokens (0=off)",
                     "compact_keep_recent_turns",
                 ];
-                let mut lines = labels
+                let lines = labels
                     .iter()
                     .enumerate()
                     .map(|(index, label)| {
-                        let style = if index == form.focus {
-                            Style::default().fg(palette::BLUE).bold()
-                        } else {
-                            Style::default().fg(palette::MUTED)
-                        };
-                        Line::from(vec![
-                            Span::styled(format!("{label:>30}: "), style),
-                            Span::styled(
-                                form.fields[index].clone(),
-                                Style::default().fg(palette::TEXT),
-                            ),
-                        ])
+                        form_row(label, &form.fields[index], index == form.focus, 30)
                     })
                     .collect::<Vec<_>>();
-                if let Some(error) = &form.error {
-                    lines.push(Line::from(Span::styled(
-                        error.clone(),
-                        Style::default().fg(palette::RED),
-                    )));
-                }
-                Paragraph::new(lines)
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(role::BORDER))
-                            .title_style(Style::default().fg(palette::BLUE).bold())
-                            .title(" Global model-role settings "),
-                    )
-                    .render(chunks[1], buf);
-                Paragraph::new("Tab/arrows field  Enter save globally  Esc cancel")
-                    .render(chunks[2], buf);
+                Paragraph::new(lines).render(body, buf);
+                list_hits(
+                    &mut hits,
+                    body,
+                    1,
+                    0,
+                    labels.len(),
+                    MouseTarget::GlobalField,
+                );
             }
         }
-
-        let hits = self.mouse_hit_regions(config, pm, area);
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Min(3),
-                Constraint::Length(2),
-            ])
-            .split(area);
-        self.scroll_area.set(match self.mode {
-            Mode::List | Mode::Models { .. } | Mode::RoleMenu { .. } => {
-                Some(Block::default().borders(Borders::ALL).inner(chunks[1]))
-            }
-            _ => None,
-        });
         paint_mouse_feedback(
             buf,
             &hits,
@@ -1390,281 +1318,48 @@ impl ProviderPanel {
         );
         *self.hit_regions.borrow_mut() = hits;
     }
-
-    fn mouse_hit_regions(
-        &self,
-        config: &ProgrammerConfig,
-        pm: &ProviderManager,
-        area: Rect,
-    ) -> Vec<HitRegion> {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Min(3),
-                Constraint::Length(2),
-            ])
-            .split(area);
-        let mut hits = Vec::new();
-        match &self.mode {
-            Mode::List => {
-                let names = self.filtered_names(config);
-                add_list_hits(
-                    &mut hits,
-                    chunks[1],
-                    2,
-                    self.selected,
-                    names.len(),
-                    MouseTarget::Provider,
-                );
-                add_footer_hits(
-                    &mut hits,
-                    chunks[2],
-                    " ↑↓ navigate  Enter set default  ",
-                    &[
-                        ("a", " add  ", MouseTarget::Add),
-                        ("e", " edit  ", MouseTarget::Edit),
-                        ("m", " models  ", MouseTarget::Models),
-                        ("r", " refresh  ", MouseTarget::Refresh),
-                        ("g", " global settings  ", MouseTarget::GlobalSettings),
-                    ],
-                );
-                add_footer_hits(
-                    &mut hits,
-                    chunks[2],
-                    " ↑↓ navigate  Enter set default  a add  e edit  m models  r refresh  g global settings  ",
-                    &[
-                        ("/", " search  ", MouseTarget::Search),
-                        ("d", " delete  ", MouseTarget::Delete),
-                        ("q/Esc", " close", MouseTarget::Close),
-                    ],
-                );
-            }
-            Mode::ConfirmDelete(name) => {
-                add_footer_hits(
-                    &mut hits,
-                    chunks[2],
-                    &format!(" Delete provider '{name}'?  "),
-                    &[
-                        ("y", " yes  ", MouseTarget::ConfirmDelete(true)),
-                        ("n", " cancel", MouseTarget::ConfirmDelete(false)),
-                    ],
-                );
-            }
-            Mode::Form(form) => {
-                let line_count = FORM_LABELS.len() + usize::from(form.error.is_some()) + 1;
-                let height = (line_count as u16 + 2).min(area.height);
-                let form_area = Rect::new(
-                    area.x,
-                    area.bottom().saturating_sub(height),
-                    area.width,
-                    height,
-                );
-                let inner = Block::default().borders(Borders::ALL).inner(form_area);
-                for index in 0..FORM_LABELS.len().min(usize::from(inner.height)) {
-                    hits.push(HitRegion {
-                        area: Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
-                        target: MouseTarget::FormField(index),
-                    });
-                }
-                let hint_area =
-                    Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
-                let prefix = if form.focus == 3 && form.completion.is_some() {
-                    "  Tab next  ↑↓ select  "
-                } else if form.focus == 3 {
-                    "  Tab complete model  ↑↓ next field  "
-                } else {
-                    "  Tab/↑↓ next field  "
-                };
-                add_footer_hits(
-                    &mut hits,
-                    hint_area,
-                    prefix,
-                    &[
-                        (
-                            "Enter",
-                            if form.completion.is_some() {
-                                " accept  "
-                            } else {
-                                " save  "
-                            },
-                            MouseTarget::FormSave,
-                        ),
-                        (
-                            "Esc",
-                            if form.completion.is_some() {
-                                " close popup  "
-                            } else {
-                                " cancel"
-                            },
-                            MouseTarget::FormCancel,
-                        ),
-                    ],
-                );
-                if let Some(completion) = &form.completion {
-                    let count = (completion.candidates.len() as u16).min(10);
-                    let field_line = 3u16;
-                    let value_x = form_area.x.saturating_add(20);
-                    let longest = completion
-                        .candidates
-                        .iter()
-                        .map(|candidate| candidate.len())
-                        .max()
-                        .unwrap_or(0) as u16;
-                    let popup_width = (longest + 2).clamp(14, form_area.width);
-                    let popup_y = form_area.y.saturating_add(field_line).saturating_sub(count);
-                    let popup_area = Rect {
-                        x: value_x.min(form_area.right().saturating_sub(popup_width)),
-                        y: popup_y.min(form_area.bottom().saturating_sub(count)),
-                        width: popup_width,
-                        height: count.min(form_area.y + field_line),
-                    };
-                    for (row, index) in (completion.scroll_offset..completion.candidates.len())
-                        .take(usize::from(popup_area.height))
-                        .enumerate()
-                    {
-                        hits.insert(
-                            row,
-                            HitRegion {
-                                area: Rect::new(
-                                    popup_area.x,
-                                    popup_area.y + row as u16,
-                                    popup_area.width,
-                                    1,
-                                ),
-                                target: MouseTarget::Completion(index),
-                            },
-                        );
-                    }
-                }
-            }
-            Mode::Models {
-                provider,
-                filter,
-                selected,
-            } => {
-                let needle = filter.to_lowercase();
-                let count = pm
-                    .models_for(provider)
-                    .iter()
-                    .filter(|model| model.to_lowercase().contains(&needle))
-                    .count();
-                add_list_hits(
-                    &mut hits,
-                    chunks[1],
-                    1,
-                    *selected,
-                    count,
-                    MouseTarget::Model,
-                );
-                let prefix = if filter.is_empty() {
-                    "type to filter  ↑↓ navigate  Enter choose role  "
-                } else {
-                    // The rendered prefix includes the dynamic filter text.
-                    // Its display width, not its byte length, positions Esc.
-                    ""
-                };
-                if filter.is_empty() {
-                    add_footer_hits(
-                        &mut hits,
-                        chunks[2],
-                        prefix,
-                        &[("Esc", " back", MouseTarget::Close)],
-                    );
-                } else {
-                    add_footer_hits(
-                        &mut hits,
-                        chunks[2],
-                        &format!(" filter: \"{filter}\"  ↑↓ navigate  Enter choose role  "),
-                        &[("Esc", " back", MouseTarget::Close)],
-                    );
-                }
-            }
-            Mode::RoleMenu { selected, .. } => {
-                add_list_hits(&mut hits, chunks[1], 1, *selected, 11, MouseTarget::Role);
-                add_footer_hits(
-                    &mut hits,
-                    chunks[2],
-                    "↑↓ navigate  Enter apply globally  ",
-                    &[("Esc", " back", MouseTarget::Close)],
-                );
-            }
-            Mode::GlobalSettings(form) => {
-                let inner = Block::default().borders(Borders::ALL).inner(chunks[1]);
-                for index in 0..form.fields.len().min(usize::from(inner.height)) {
-                    hits.push(HitRegion {
-                        area: Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
-                        target: MouseTarget::GlobalField(index),
-                    });
-                }
-                add_footer_hits(
-                    &mut hits,
-                    chunks[2],
-                    "Tab/arrows field  ",
-                    &[
-                        ("Enter", " save globally  ", MouseTarget::GlobalSave),
-                        ("Esc", " cancel", MouseTarget::GlobalCancel),
-                    ],
-                );
-            }
-        }
-        hits
-    }
 }
 
-fn add_list_hits(
+fn list_hits(
     hits: &mut Vec<HitRegion>,
     area: Rect,
     item_height: u16,
-    selected: usize,
-    len: usize,
+    offset: usize,
+    count: usize,
     target: impl Fn(usize) -> MouseTarget,
 ) {
-    if len == 0 {
-        return;
-    }
-    let inner = Block::default().borders(Borders::ALL).inner(area);
-    let visible = (usize::from(inner.height) / usize::from(item_height)).max(1);
-    let offset = selected
-        .min(len.saturating_sub(1))
-        .saturating_add(1)
-        .saturating_sub(visible);
-    for (row, index) in (offset..len).take(visible).enumerate() {
+    for (row, index) in (offset..count).enumerate() {
+        let top = row as u16 * item_height;
+        if top >= area.height {
+            break;
+        }
         hits.push(HitRegion {
             area: Rect::new(
-                inner.x,
-                inner.y + row as u16 * item_height,
-                inner.width,
-                item_height.min(
-                    inner
-                        .bottom()
-                        .saturating_sub(inner.y + row as u16 * item_height),
-                ),
+                area.x,
+                area.y + top,
+                area.width,
+                item_height.min(area.height - top),
             ),
             target: target(index),
         });
     }
 }
 
-fn add_footer_hits(
-    hits: &mut Vec<HitRegion>,
+fn footer_hits(
+    modal: &Modal,
     area: Rect,
-    prefix: &str,
-    entries: &[(&str, &str, MouseTarget)],
-) {
-    use unicode_width::UnicodeWidthStr;
-
-    let mut x = area.x.saturating_add(prefix.width() as u16);
-    for (key, suffix, target) in entries {
-        let width = key.width().saturating_add(suffix.width()) as u16;
-        if x < area.right() {
-            hits.push(HitRegion {
-                area: Rect::new(x, area.y, width.min(area.right() - x), 1),
-                target: *target,
-            });
-        }
-        x = x.saturating_add(width);
-    }
+    hints: &[(&str, &str, Option<MouseTarget>)],
+) -> Vec<HitRegion> {
+    modal
+        .hint_areas(area)
+        .into_iter()
+        .zip(hints)
+        .filter_map(|(area, (_, _, target))| {
+            target
+                .filter(|_| area.width > 0 && area.height > 0)
+                .map(|target| HitRegion { area, target })
+        })
+        .collect()
 }
 
 fn paint_mouse_feedback(
@@ -1739,6 +1434,126 @@ mod tests {
             column,
             row,
             modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn rendered_text(buffer: &Buffer) -> String {
+        buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn every_provider_page_uses_modal_chrome_and_matching_hits() {
+        let config = config_with(&["alpha"]);
+        let manager =
+            ProviderManager::stub(HashMap::from([("alpha".into(), vec!["model-one".into()])]));
+        let pages = [
+            (Mode::List, "Providers", "global settings"),
+            (
+                Mode::ConfirmDelete("alpha".into()),
+                "Providers",
+                "Delete provider 'alpha'?",
+            ),
+            (Mode::Form(Form::default()), "Add provider", "next field"),
+            (
+                Mode::Form(Form {
+                    original: Some("alpha".into()),
+                    error: Some("invalid provider".into()),
+                    ..Form::default()
+                }),
+                "Edit provider",
+                "invalid provider",
+            ),
+            (
+                Mode::Form(Form {
+                    focus: 3,
+                    completion: Some(ModelCompletion {
+                        candidates: vec!["model-one".into()],
+                        selected: 0,
+                        scroll_offset: 0,
+                    }),
+                    ..Form::default()
+                }),
+                "Add provider",
+                "close popup",
+            ),
+            (
+                Mode::Models {
+                    provider: "alpha".into(),
+                    filter: "one".into(),
+                    selected: 0,
+                },
+                "Providers › alpha",
+                "choose role",
+            ),
+            (
+                Mode::RoleMenu {
+                    provider: "alpha".into(),
+                    model: "model-one".into(),
+                    selected: 0,
+                },
+                "Model role: alpha/model-one",
+                "apply globally",
+            ),
+            (
+                Mode::GlobalSettings(GlobalForm {
+                    fields: ["5".into(), "0".into(), "4".into()],
+                    focus: 0,
+                    error: Some("invalid setting".into()),
+                }),
+                "Global model-role settings",
+                "invalid setting",
+            ),
+        ];
+        for (mode, title, detail) in pages {
+            let mut panel = ProviderPanel::new();
+            panel.mode = mode;
+            for area in [Rect::new(0, 0, 120, 32), Rect::new(3, 2, 65, 24)] {
+                let mut buffer = Buffer::empty(area);
+                panel.render(&config, &manager, area, &mut buffer);
+                let text = rendered_text(&buffer);
+                assert!(text.contains(title), "{title}: {text}");
+                assert!(text.contains(detail), "{detail}: {text}");
+                let (modal, hints) = panel.modal(&config, &manager);
+                let layout = modal.layout(area);
+                for (key, action, _) in hints {
+                    assert!(
+                        text.contains(&format!("{key} {action}")),
+                        "missing {key} {action}: {text}"
+                    );
+                }
+                for hit in panel.hit_regions.borrow().iter() {
+                    assert_eq!(hit.area.intersection(layout.frame), hit.area);
+                }
+                if matches!(panel.mode, Mode::Form(_) | Mode::GlobalSettings(_)) {
+                    assert!(text.contains(LIST_MARKER));
+                    assert!(text.contains('▏'));
+                    assert!(!text.contains("default_model:"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn provider_footer_click_regions_follow_wrapped_hints() {
+        let panel = ProviderPanel::new();
+        let config = config_with(&["alpha"]);
+        let manager = pm_stub();
+        let area = Rect::new(2, 3, 55, 24);
+        let mut buffer = Buffer::empty(area);
+        panel.render(&config, &manager, area, &mut buffer);
+        let (modal, hints) = panel.modal(&config, &manager);
+        for (rectangle, (key, _, target)) in modal.hint_areas(area).into_iter().zip(hints) {
+            if let Some(target) = target {
+                let hit = panel
+                    .hit_regions
+                    .borrow()
+                    .iter()
+                    .find(|hit| hit.target == target)
+                    .copied()
+                    .unwrap();
+                assert_eq!(hit.area, rectangle);
+                assert_eq!(buffer[(rectangle.x, rectangle.y)].symbol(), &key[..1]);
+            }
         }
     }
 

@@ -110,11 +110,7 @@ struct Args {
 }
 
 pub fn available(conversation: &Arc<Mutex<Conversation>>) -> bool {
-    conversation
-        .lock()
-        .unwrap()
-        .items()
-        .any(|item| matches!(item, MessageItem::Compacted { .. }))
+    conversation.lock().unwrap().has_archived_history()
 }
 
 pub async fn run(
@@ -123,7 +119,7 @@ pub async fn run(
 ) -> Result<String, String> {
     let args: Args = serde_json::from_str(arguments)
         .map_err(|error| format!("error: invalid arguments: {error}"))?;
-    let conversation = conversation.lock().unwrap();
+    let conversation = archived_snapshot(conversation);
     let items = conversation.items().collect::<Vec<_>>();
     let boundary = items
         .iter()
@@ -135,6 +131,30 @@ pub async fn run(
         Action::List => list(archived, &args),
         Action::Search => search(archived, &args),
         Action::Read => read(archived, &args),
+    }
+}
+
+fn archived_snapshot(shared: &Mutex<Conversation>) -> Conversation {
+    loop {
+        let (version, length) = {
+            let conversation = shared.lock().unwrap();
+            (conversation.mutation_version, conversation.items.len())
+        };
+        let mut boundary = None;
+        for index in (0..length).rev() {
+            let conversation = shared.lock().unwrap();
+            if conversation.mutation_version != version {
+                break;
+            }
+            if matches!(conversation.items[index], MessageItem::Compacted { .. }) {
+                boundary = Some(index);
+                break;
+            }
+        }
+        let snapshot = Conversation::prefix_snapshot(shared, boundary.map_or(0, |index| index + 1));
+        if snapshot.mutation_version == version {
+            return snapshot;
+        }
     }
 }
 
@@ -397,6 +417,55 @@ mod tests {
         conversation.add_info_string("another archived entry");
         conversation.apply_compaction("summary without the detail".to_string());
         Arc::new(Mutex::new(conversation))
+    }
+
+    #[tokio::test]
+    async fn snapshot_queries_preserve_all_action_bytes() {
+        let shared = compacted_conversation();
+        for arguments in [
+            r#"{"action":"list"}"#,
+            r#"{"action":"search","query":"cerulean"}"#,
+            r#"{"action":"read","index":0}"#,
+        ] {
+            let expected = {
+                let conversation = shared.lock().unwrap();
+                let items = conversation.items().collect::<Vec<_>>();
+                let archived = &items[..items.len() - 1];
+                let arguments: Args = serde_json::from_str(arguments).unwrap();
+                match arguments.action {
+                    Action::List => list(archived, &arguments),
+                    Action::Search => search(archived, &arguments),
+                    Action::Read => read(archived, &arguments),
+                }
+            };
+            assert_eq!(run(arguments, &shared).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn benchmark_history_query_snapshot() {
+        let mut conversation = Conversation::new();
+        for _ in 0..2000 {
+            conversation.add_meta("history", "x".repeat(10 * 1024));
+        }
+        conversation.apply_compaction("summary".into());
+        let shared = Arc::new(Mutex::new(conversation));
+        let arguments = r#"{"action":"search","query":"absent"}"#;
+        let parsed: Args = serde_json::from_str(arguments).unwrap();
+        let start = std::time::Instant::now();
+        let expected = {
+            let conversation = shared.lock().unwrap();
+            let items = conversation.items().collect::<Vec<_>>();
+            search(&items[..items.len() - 1], &parsed)
+        };
+        eprintln!("20MB history old locked query {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        assert_eq!(run(arguments, &shared).await, expected);
+        eprintln!(
+            "20MB history snapshot + unlocked query {:?}",
+            start.elapsed()
+        );
     }
 
     #[tokio::test]

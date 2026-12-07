@@ -5,15 +5,14 @@
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 
+use crate::ui::components::modal::{LIST_MARKER, Modal, selected_style};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Widget};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
 
 use crate::ui::interaction::InteractionAnimation;
-use crate::ui::markdown_theme::palette;
 use crate::ui::theme::role;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,8 +180,8 @@ impl RewindPanel {
         if !area.contains((column, row).into()) {
             return None;
         }
-        let chunks = panel_chunks(area);
-        let content = Block::default().borders(Borders::ALL).inner(chunks[1]);
+        let chunks = self.panel_chunks(area);
+        let content = Block::default().title(" ").inner(chunks[1]);
         if content.contains((column, row).into()) {
             let visible = usize::from(content.height);
             if visible == 0 {
@@ -190,8 +189,11 @@ impl RewindPanel {
             }
             return match self.mode {
                 Mode::Checkpoints => {
-                    let offset = self.selected.saturating_add(1).saturating_sub(visible);
-                    let index = offset + usize::from(row - content.y);
+                    let offset = self
+                        .selected
+                        .saturating_add(1)
+                        .saturating_sub((visible / 2).max(1));
+                    let index = offset + usize::from(row - content.y) / 2;
                     (index < self.entries.len()).then_some(MouseTarget::Checkpoint(index))
                 }
                 Mode::Actions => {
@@ -204,33 +206,18 @@ impl RewindPanel {
                 }
             };
         }
-        if row != chunks[2].y {
-            return None;
-        }
-        match self.mode {
-            Mode::Checkpoints => hit_horizontal_target(
-                column,
-                chunks[2].x,
-                &[
-                    ("↑↓ navigate  Enter choose restore mode  ", None),
-                    ("Esc close", Some(MouseTarget::Close)),
-                ],
-            ),
-            Mode::Actions => hit_horizontal_target(
-                column,
-                chunks[2].x,
-                &[
-                    ("↑↓ navigate  Enter confirm  ", None),
-                    ("Esc back", Some(MouseTarget::Back)),
-                ],
-            ),
-        }
+        self.modal()
+            .hint_areas(area)
+            .into_iter()
+            .zip(self.hints())
+            .find(|(hit, _)| hit.contains((column, row).into()))
+            .and_then(|(_, (_, _, target))| target)
     }
 
     fn pointer_over_list(&self, column: u16, row: u16, area: Rect) -> bool {
         Block::default()
-            .borders(Borders::ALL)
-            .inner(panel_chunks(area)[1])
+            .title(" ")
+            .inner(self.panel_chunks(area)[1])
             .contains((column, row).into())
     }
 
@@ -334,17 +321,44 @@ impl RewindPanel {
         }
     }
 
+    fn hints(&self) -> Vec<(&'static str, &'static str, Option<MouseTarget>)> {
+        match self.mode {
+            Mode::Checkpoints => vec![
+                ("↑↓", "navigate", None),
+                ("Enter", "choose restore mode", None),
+                ("Esc", "close", Some(MouseTarget::Close)),
+            ],
+            Mode::Actions => vec![
+                ("↑↓", "navigate", None),
+                ("Enter", "confirm", None),
+                ("Esc", "back", Some(MouseTarget::Back)),
+            ],
+        }
+    }
+
+    fn modal(&self) -> Modal {
+        Modal::new("Rewind")
+            .subtitle("Built-in write_file/edit_file changes only")
+            .close_hint(if matches!(self.mode, Mode::Actions) {
+                "Esc back"
+            } else {
+                "Esc close"
+            })
+            .hints(
+                self.hints()
+                    .into_iter()
+                    .map(|(key, action, _)| (key, action)),
+            )
+    }
+
+    fn panel_chunks(&self, area: Rect) -> [Rect; 3] {
+        let layout = self.modal().layout(area);
+        [layout.header, layout.body, layout.footer]
+    }
+
     pub(crate) fn render(&self, area: Rect, buf: &mut Buffer) {
-        Clear.render(area, buf);
-        let chunks = panel_chunks(area);
-        Paragraph::new(Line::from(vec![
-            Span::styled("↶ Rewind", Style::default().fg(role::HEADING).bold()),
-            Span::styled(
-                "  Built-in write_file/edit_file changes only",
-                Style::default().fg(palette::MUTED),
-            ),
-        ]))
-        .render(chunks[0], buf);
+        let layout = self.modal().render(area, buf);
+        let chunks = [layout.header, layout.body, layout.footer];
 
         match self.mode {
             Mode::Checkpoints => {
@@ -355,10 +369,13 @@ impl RewindPanel {
                     } else {
                         prompt.to_string()
                     };
-                    let item = ListItem::new(format!(
-                        "#{:<4} {}  ({} files)",
-                        entry.id, prompt, entry.file_count
-                    ));
+                    let item = ListItem::new(vec![
+                        ratatui::text::Line::raw(format!("#{:<4} {}", entry.id, prompt)),
+                        ratatui::text::Line::styled(
+                            format!("  {} files", entry.file_count),
+                            Style::default().fg(crate::ui::markdown_theme::palette::MUTED),
+                        ),
+                    ]);
                     if let Some(style) = self.mouse_style(MouseTarget::Checkpoint(index)) {
                         item.style(style)
                     } else {
@@ -368,28 +385,15 @@ impl RewindPanel {
                 let list = List::new(items)
                     .block(
                         Block::default()
-                            .borders(Borders::ALL)
+                            .borders(Borders::NONE)
                             .border_style(Style::default().fg(role::BORDER))
                             .title(" Checkpoints "),
                     )
-                    .highlight_style(
-                        Style::default()
-                            .fg(role::SELECTION_TEXT)
-                            .bg(role::SELECTION_BG)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .highlight_symbol("❯ ");
+                    .highlight_style(selected_style())
+                    .highlight_symbol(LIST_MARKER);
                 let mut state = ListState::default()
                     .with_selected((!self.entries.is_empty()).then_some(self.selected));
                 ratatui::widgets::StatefulWidget::render(list, chunks[1], buf, &mut state);
-                Paragraph::new(Line::from(vec![
-                    Span::raw("↑↓ navigate  Enter choose restore mode  "),
-                    Span::styled(
-                        "Esc close",
-                        self.mouse_style(MouseTarget::Close).unwrap_or_default(),
-                    ),
-                ]))
-                .render(chunks[2], buf);
             }
             Mode::Actions => {
                 let choices: &[&str] = if self.entries[self.selected].recovery {
@@ -414,58 +418,17 @@ impl RewindPanel {
                 let list = List::new(items)
                     .block(
                         Block::default()
-                            .borders(Borders::ALL)
+                            .borders(Borders::NONE)
                             .border_style(Style::default().fg(role::BORDER))
                             .title(" Restore "),
                     )
-                    .highlight_style(
-                        Style::default()
-                            .fg(role::SELECTION_TEXT)
-                            .bg(role::SELECTION_BG)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .highlight_symbol("❯ ");
+                    .highlight_style(selected_style())
+                    .highlight_symbol(LIST_MARKER);
                 let mut state = ListState::default().with_selected(Some(self.action_selected));
                 ratatui::widgets::StatefulWidget::render(list, chunks[1], buf, &mut state);
-                Paragraph::new(Line::from(vec![
-                    Span::raw("↑↓ navigate  Enter confirm  "),
-                    Span::styled(
-                        "Esc back",
-                        self.mouse_style(MouseTarget::Back).unwrap_or_default(),
-                    ),
-                ]))
-                .render(chunks[2], buf);
             }
         }
     }
-}
-
-fn hit_horizontal_target(
-    column: u16,
-    start: u16,
-    spans: &[(&str, Option<MouseTarget>)],
-) -> Option<MouseTarget> {
-    let x = column.checked_sub(start)?;
-    let mut offset = 0_u16;
-    for (text, target) in spans {
-        let width = Line::from(*text).width().min(usize::from(u16::MAX)) as u16;
-        if x >= offset && x < offset.saturating_add(width) {
-            return *target;
-        }
-        offset = offset.saturating_add(width);
-    }
-    None
-}
-
-fn panel_chunks(area: Rect) -> std::rc::Rc<[Rect]> {
-    Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(3),
-            Constraint::Length(2),
-        ])
-        .split(area)
 }
 
 #[cfg(test)]
@@ -499,10 +462,44 @@ mod tests {
     }
 
     #[test]
+    fn renders_modal_title_selection_and_original_hints() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let mut panel = RewindPanel::new(&[checkpoint(false)]);
+        let area = Rect::new(0, 0, 140, 30);
+        let mut buffer = Buffer::empty(area);
+        panel.render(area, &mut buffer);
+        let text = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for expected in [
+            "Rewind",
+            "Built-in write_file/edit_file changes only",
+            "›",
+            "↑↓ navigate",
+            "Enter choose restore mode",
+            "Esc close",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        panel.mode = Mode::Actions;
+        panel.render(area, &mut buffer);
+        let text = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for expected in ["Restore", "›", "Enter confirm", "Esc back"] {
+            assert!(text.contains(expected));
+        }
+    }
+
+    #[test]
     fn mouse_requires_matching_release_and_scopes_wheel_to_list() {
-        let area = Rect::new(0, 0, 80, 10);
-        let chunks = panel_chunks(area);
-        let list = Block::default().borders(Borders::ALL).inner(chunks[1]);
+        let area = Rect::new(0, 0, 80, 14);
+        let chunks = RewindPanel::new(&[checkpoint(false)]).panel_chunks(area);
+        let list = Block::default().title(" ").inner(chunks[1]);
         let mut first = checkpoint(false);
         first.id = 1;
         let mut second = checkpoint(false);
@@ -526,7 +523,7 @@ mod tests {
         );
         assert_eq!(
             panel.handle_mouse(
-                mouse(MouseEventKind::Up(MouseButton::Left), list.x, list.y + 1),
+                mouse(MouseEventKind::Up(MouseButton::Left), list.x, list.y + 2),
                 area
             ),
             PanelAction::None
@@ -551,8 +548,8 @@ mod tests {
     fn mouse_restore_only_activates_on_matching_release() {
         let area = Rect::new(0, 0, 80, 10);
         let list = Block::default()
-            .borders(Borders::ALL)
-            .inner(panel_chunks(area)[1]);
+            .title(" ")
+            .inner(RewindPanel::new(&[checkpoint(false)]).panel_chunks(area)[1]);
         let mut panel = RewindPanel::new(&[checkpoint(false)]);
         assert_eq!(panel.handle_key(key(KeyCode::Enter)), PanelAction::None);
 

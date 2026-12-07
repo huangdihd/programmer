@@ -146,7 +146,7 @@ compatible local server such as Ollama, LM Studio, or vLLM.
 
 ## Cross-session collaboration
 
-In the TUI, the model can use `peer_session` to list saved sessions, ask another
+In the TUI and writable saved headless sessions, the model can use `peer_session` to list saved sessions, ask another
 session a question, search saved conversation content, or delegate work:
 
 - **`search`** finds case-insensitive literal `query` text in saved messages and
@@ -157,15 +157,37 @@ session a question, search saved conversation content, or delegate work:
   `next_offset` as `offset` to continue, even if the current page has no matches.
   Tool payloads, reasoning, and unsaved changes are excluded. This local read-only
   search makes no model request and does not wake or authorize another session.
+- **`list`** and **`search`** mark each session `online` when a user has it open
+  in the TUI or while a writable saved headless session is running (transient
+  runs and offline answer workers do not count). A failed
+  check gives `online: null` plus `online_error`. Presence is a snapshot.
 
 - **`ask`** uses the target's context for one tool-free model answer. Offline
   sessions can answer too. The exchange is retained in the target's context.
-  A user-opened target also queues a normal agent turn; a busy target answers
+  An online target also queues a normal agent turn; a busy target answers
   from its committed snapshot and waits before running that turn.
+  The result carries `target_online` and says which case applied: an online
+  target runs one tool-capable follow-up after its current turn and may ask
+  back; an offline answer comes from saved context only, with no follow-up.
+  Both sides are told this: the answering request sees both sessions'
+  presence, and the follow-up turn sees whether the asker is still online.
+  None of it grants authorization.
+  Headless runs answer while the main task is running, then run at most three
+  tool-capable follow-up rounds after normal completion and before `--check`.
+  Errors, cancellation, timeout and input-required suspension skip follow-ups;
+  unprocessed exchanges remain for reopening. `result.response` and text output
+  retain the main task response; `peer_follow_up_rounds` reports rounds started.
+  Follow-ups share `--timeout`. Shutdown drops presence and answers queued
+  questions concurrently offline without scheduling more turns, with a single
+  90-second budget for the final drain. Independent tasks answer online questions.
+  An asker that discovers the target went offline withdraws its still-unclaimed
+  question under a per-question lock, then uses the saved-session lock and offline
+  answer path. Questions already claimed by a receiver continue waiting for delivery.
 - **`delegate`** queues a task for an existing UUID, or creates a session in an
   existing `workspace` and returns a `cd … && programmer --resume …` command.
   Nothing opens automatically. The target user must choose **Yes/No**; Yes
-  while busy means accepted and queued, not completed.
+  while busy means accepted and queued, not completed. Headless leaves incoming
+  delegations and Status envelopes untouched for the next TUI opening.
 - **`cancel`** removes a delegation that has not started. Pass the target
   `session_id` and the delegation `id` returned by `delegate`. Cancellation
   dismisses an already-open consent prompt, but does not stop running work.
@@ -303,11 +325,12 @@ project_enabled = true
 max_global_results = 30
 max_project_results = 8
 # Background consolidation ("Dream"). Completed sessions are queued on exit and
-# consolidated by an in-process worker: after at least this many queued sessions
-# and this many hours since the last pass, a dedicated model proposes memory
-# operations and only high-confidence additions are applied automatically.
+# consolidated automatically by an in-process worker. Either queued sessions or
+# per-scope memory growth can trigger a pass; the interval gate still applies.
+# Full consolidation protects explicit memories and validates every operation.
 dream_enabled = true
 dream_min_sessions = 5
+dream_min_memory_growth = 20
 dream_min_interval_hours = 24
 dream_timeout_secs = 60
 
@@ -365,7 +388,8 @@ api_key = "sk-your-key-here"
 | `memory.global_enabled` / `project_enabled` | `true` | Include cross-project preferences and current-project memories when recalling. |
 | `memory.max_global_results` / `max_project_results` | `30` / `8` | Default per-scope memory candidate limits. |
 | `memory.dream_enabled` | `true` | Queue completed sessions for background consolidation and run the Dream worker. |
-| `memory.dream_min_sessions` | `5` | Queued sessions required before an automatic Dream pass runs. |
+| `memory.dream_min_sessions` | `5` | Queued-session threshold for an automatic Dream pass (alternative to memory growth). |
+| `memory.dream_min_memory_growth` | `20` | Per-scope memory growth threshold for automatic consolidation, even without queued sessions; the interval gate still applies. |
 | `memory.dream_min_interval_hours` | `24` | Minimum hours between automatic Dream passes. |
 | `memory.dream_timeout_secs` | `60` | Timeout for one Dream planning request. |
 | `vision_enabled` | `true` | Enable image input for new interactive and headless sessions. Resumed sessions restore their saved state. |
@@ -671,11 +695,17 @@ mode; manual overrides are explicitly labeled and only auto reports the detected
 appearance notifications; restart after changing your terminal's theme.
 Embedded task terminals retain their own ANSI colors.
 
+Management panels share a centered modal frame (full-area on small terminals).
+`/model` opens a picker: type to filter, use ↑/↓ to select, Enter to switch, and
+Esc to close. With the mouse, click a model to switch, or scroll the list. Providers whose model discovery failed are reported in a notice;
+models from other providers remain selectable. `/model provider/model` still
+switches directly.
+
 ### Slash commands
 
 | Command | Action |
 |---|---|
-| `/model <provider/model>` | Switch to a different model |
+| `/model [provider/model]` | Open the searchable model picker, or switch directly to a model |
 | `/mode <manual\|auto\|plan>` | Set work mode (or cycle with `Ctrl+T`) |
 | `/mode yolo` | Enter YOLO mode (requires `allow_yolo = true`) |
 | `/plan <approve\|cancel>` | Approve or cancel the current Plan-mode proposal |
@@ -803,21 +833,35 @@ memory entries (`programmer/memory/projects/<workspace-id>/pending/`, with
 consumed sessions moved to `processed/`; a very long session is truncated to its
 most recent 12,000 characters, and a transcript that looks like it contains a
 credential is refused outright). An in-process
-worker, started with the TUI and stopped with it, then consolidates that queue
-once both `dream_min_sessions` queued sessions and `dream_min_interval_hours`
-since the last pass have elapsed. There is no cron job, launchd agent, or Task
-Scheduler entry: persistence lives in the queue and in `.dream-state.json`, so
+worker, started with the TUI and stopped with it, automatically consolidates
+memory when either the queue reaches `dream_min_sessions` (default 5) or memory
+growth in either enabled scope reaches `dream_min_memory_growth` (default 20).
+Global and project growth are measured separately against their last successful
+consolidation baseline, not added together; the global baseline is shared across
+projects. Growth can trigger a pass even with no pending sessions. In either case,
+`dream_min_interval_hours` (default 24) still gates automatic passes. There is no
+cron job, launchd agent, or Task Scheduler entry: persistence lives in the queue and in `.dream-state.json`, so
 nothing needs installing and interrupted work simply resumes on the next launch
 (a one-shot `programmer run` only enqueues; the next interactive launch
 consolidates it).
 
 Each pass gives the model the pending transcripts plus the current memory
 manifest and asks for a JSON list of `create`, `update`, `supersede`, and
-`archive` operations. An unattended pass is deliberately conservative: it only
-adds or extends entries the model marked as directly stated or demonstrated in
-the session, and it never merges, supersedes, or archives anything on the
-model's judgement alone. Those changes are proposed as a preview you can read
-and apply:
+`archive` operations. Automatic passes perform full consolidation, including
+safe updates, merges through superseding, and archival—not just additions.
+Retirement can use evidence already in the memory manifest without a new
+transcript. Explicit user memories are protected from unsupported retirement:
+retiring one requires a valid new replacement that explicitly supersedes it;
+otherwise it can be updated rather than retired. Inferred creates are discarded
+rather than saved as facts. A create matching an active entry's normalized name
+or description in the same scope updates that entry instead of adding a duplicate.
+Normalization lowercases Unicode alphanumeric characters and ignores whitespace
+and punctuation; only nonempty exact matches count, not fuzzy similarity. Entries
+retired by the same plan are not deduplication targets.
+All operations remain subject to validation and auditable before/after snapshots.
+
+Manual preview and apply are optional controls, not a prerequisite for full
+consolidation:
 
 ```
 /memory dream            # status: pending sessions, preview, relative last-run time, last error
@@ -835,7 +879,9 @@ queue nor trigger consolidation — and a hand-written tool call naming it is
 refused. A pass that is
 cancelled, times out, or loses its provider keeps its pending sessions for the
 next attempt and records the reason in the status line. New planning failures
-include the available underlying error chain in the audit and error output;
+include the available underlying error chain in the audit and error output.
+Planning uses a 16,384-token response budget; an incomplete provider response is
+reported as an incomplete response, not silently accepted as a complete plan.
 HTTP connection failures, client timeouts, and response-body failures are labeled
 separately. Request URLs are omitted from HTTP errors to avoid exposing URL
 credentials. Earlier audits cannot recover causes that were not recorded.
@@ -1041,6 +1087,59 @@ directory, from the platform config directory's
 `.programmer/skills/<name>/SKILL.md` in the current project. Name collisions
 resolve in this order: project > Programmer global > shared > built-in. The
 active skill set is saved with the session.
+
+### ACP editor integration
+
+`programmer acp` runs Programmer as an [Agent Client Protocol](https://agentclientprotocol.com)
+agent, so editors such as Zed can drive it. The editor starts it as a
+subprocess; stdin/stdout carry only ACP JSON-RPC, and diagnostics go to stderr.
+
+```json
+// Zed settings.json
+{
+  "agent_servers": {
+    "Programmer": {
+      "type": "custom",
+      "command": "/absolute/path/to/programmer",
+      "args": ["acp"],
+      "env": {}
+    }
+  }
+}
+```
+
+Each ACP session runs the same runtime as `programmer run`: memory,
+compaction, sub-agents and teams, peer sessions, background tasks, skills and
+diagnostics. A session works in the `cwd` the editor sends, without changing
+the process directory, so one process can serve several projects. Sessions are
+saved in the ordinary format, so `programmer --resume <UUID>` opens them in the
+TUI, and `session/load` reopens TUI sessions in the editor.
+
+What the editor sees:
+
+- streamed replies and reasoning, and tool calls as they go from pending to
+  running to done, with full before/after diffs for file edits;
+- the todo list as an ACP plan;
+- approval prompts for calls the classifier flags (allow once or reject);
+- `ask_user` questions as an ACP elicitation form, or as permission options
+  when the editor has no form support;
+- work modes (manual, auto, plan, yolo) and a model picker, filled in once
+  model discovery finishes;
+- skills as slash commands;
+- MCP servers from both the config file and the editor (stdio and HTTP),
+  joining as soon as they connect, even mid-turn.
+
+Runtime status such as MCP failures, background task completion and
+compaction is reported in a `_programmer/status` notification
+(`sessionId`, `level`, `source`, `message`) declared in the `initialize`
+response's `_meta`, never in the reply text.
+
+Options shared with `run` (`--model`, `--work-mode`, `--thinking`, `--config`,
+tool filters, security overrides) apply to every session; `--timeout` applies
+per prompt, and `--cwd` is ignored in favour of each session's `cwd`. The
+editor's filesystem and terminal capabilities are not used: Programmer reads,
+writes and runs commands with its own tools. Restoring a session restores
+records of its sub-agents and background tasks but does not restart them.
 
 ### Headless mode
 
@@ -1383,6 +1482,18 @@ After sending, the message replaces the placeholder with the same compact
 true-color half-block preview used by `read_image`.
 Terminal emulators generally reserve `Cmd+V` for text paste, so image paste uses
 `Ctrl+V` on macOS as well.
+
+On send, retained clipboard images are saved without re-encoding under the
+configuration directory's `session-images/<session UUID>/<sequence>.<format>`.
+Copied image files and headless `--image` attachments use their original absolute
+paths instead. The model receives `[Image #N: <absolute path>]` immediately before
+each image, allowing file tools to reuse it; these annotations are saved in history
+but hidden from the TUI user-message view. Normal filesystem permissions still apply.
+A save failure produces a warning but does not prevent sending the image.
+Sessions without persistence use a process-specific temporary directory, cleaned
+up best-effort on normal exit. Deleting a session deletes its image directory;
+forks share the source paths rather than copying images, so deleting the source
+can leave a fork's paths unavailable (its embedded previews remain).
 
 | Flag / command | Action |
 |---|---|

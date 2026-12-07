@@ -1,6 +1,6 @@
 [package]
 name = "programmer"
-version = "0.2.29"
+version = "0.2.30"
 description = "A coding agent written in rust"
 authors = ["huangdihd <hd20100104@163.com>"]
 license = "GPL-3.0-or-later"
@@ -9,6 +9,7 @@ readme = "README.md"
 edition = "2024"
 
 [dependencies]
+agent-client-protocol = { version = "5.6.1", features = ["stdio"] }
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 futures = "0.3.32"
@@ -62,6 +63,10 @@ skarn-sandbox = "=1.0.1"
 # up builds considerably.
 [profile.dev.package."*"]
 debug = false
+# Dependencies only: image decoding, JSON and compression are 10x+ slower
+# unoptimized, and the dev build is what runs day to day. Our own crate
+# stays at opt-level 0 so incremental builds and debugging are unaffected.
+opt-level = 2
 
 # Read the optimization guideline for more details: https://ratatui.rs/recipes/apps/release-your-app/#optimizations
 [profile.release]

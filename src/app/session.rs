@@ -50,6 +50,75 @@ pub(crate) struct PersistenceState {
     pending_attempt: bool,
     reported_error: Option<String>,
     pub(crate) load_error: Option<String>,
+    revision: u64,
+    writer: Option<SaveWorker>,
+    #[cfg(test)]
+    waiting_for_writer: Option<std::sync::mpsc::Sender<()>>,
+}
+
+enum SaveOutcome {
+    Saved,
+    Empty,
+    Changed,
+}
+
+struct PendingSnapshot {
+    session: SessionSnapshot,
+    conversation: std::sync::Arc<std::sync::Mutex<crate::conversation::Conversation>>,
+    length: usize,
+    version: u64,
+}
+
+enum MaterializedSnapshot {
+    Ready(Box<SessionSnapshot>),
+    Empty,
+    Changed,
+}
+
+impl PendingSnapshot {
+    // Append-only changes leave the captured prefix intact. Any edit of that
+    // prefix invalidates the entire attempt, never yielding a mixed snapshot.
+    // Each lock covers only one item clone, not serialization or archive IO.
+    fn materialize(mut self) -> Result<MaterializedSnapshot, String> {
+        let mut items = Vec::with_capacity(self.length);
+        for index in 0..self.length {
+            let item = {
+                let conversation = self.conversation.lock().unwrap();
+                if conversation.mutation_version != self.version {
+                    return Ok(MaterializedSnapshot::Changed);
+                }
+                conversation.items[index].clone()
+            };
+            items.push(item);
+        }
+        remove_transient_items(&mut items);
+        let Some(text) = helpers::first_user_text(&items) else {
+            return Ok(MaterializedSnapshot::Empty);
+        };
+        self.session.first_message = crate::session::truncate_first_line(&text, 80);
+        self.session.session_memory = items.iter().rev().find_map(|item| match item {
+            MessageItem::Compacted { summary } => {
+                crate::memory::SessionMemory::from_summary(summary)
+            }
+            _ => None,
+        });
+        SessionManager::set_items(&mut self.session, items);
+        Ok(MaterializedSnapshot::Ready(Box::new(self.session)))
+    }
+}
+
+struct SaveWorker {
+    revision: u64,
+    receiver: std::sync::mpsc::Receiver<Result<SaveOutcome, String>>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl Drop for PersistenceState {
+    fn drop(&mut self) {
+        if let Some(worker) = self.writer.take() {
+            let _ = worker.handle.join();
+        }
+    }
 }
 
 impl PersistenceState {
@@ -59,6 +128,7 @@ impl PersistenceState {
 
     fn mark_dirty(&mut self, dirty: &mut bool) {
         *dirty = true;
+        self.revision = self.revision.wrapping_add(1);
         self.pending_attempt = true;
     }
 
@@ -94,8 +164,10 @@ pub(crate) fn mark_dirty(app: &mut App<'_>) {
 /// while a response is streaming or tools are running the app is never idle, so
 /// nothing is written until everything settles.
 pub(crate) fn flush_if_dirty(app: &mut App<'_>) {
+    collect_save(app, false);
     if app.agent_loop.session.dirty
         && app.agent_loop.session.persistence.ready()
+        && app.agent_loop.session.persistence.writer.is_none()
         && app.ui.conversation_panel.receiving_response.is_none()
         && app.agent_loop.phase == ActivePhase::None
     {
@@ -105,15 +177,93 @@ pub(crate) fn flush_if_dirty(app: &mut App<'_>) {
 
 /// Persist the current conversation to the session file.
 pub(crate) fn save_session(app: &mut App<'_>) {
-    if let Err(e) = persist_session(app)
-        && app.agent_loop.session.persistence.failed(&e)
-    {
+    mark_dirty(app);
+    if app.agent_loop.session.persistence.writer.is_some() {
+        return;
+    }
+    app.agent_loop.session.persistence.pending_attempt = false;
+    app.sync_todos_from_store();
+    let snapshot = match capture_pending_snapshot(app) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => return,
+        Err(error) => {
+            report_save_error(app, &error);
+            return;
+        }
+    };
+    let manager = app.agent_loop.session.mgr.as_ref().unwrap().clone();
+    let revision = app.agent_loop.session.persistence.revision;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let result = snapshot.materialize().and_then(|snapshot| match snapshot {
+            MaterializedSnapshot::Changed => Ok(SaveOutcome::Changed),
+            MaterializedSnapshot::Empty => Ok(SaveOutcome::Empty),
+            MaterializedSnapshot::Ready(snapshot) => {
+                let mut snapshot = finish_snapshot(&manager, *snapshot)?;
+                manager.save(&mut snapshot)?;
+                Ok(SaveOutcome::Saved)
+            }
+        });
+        let _ = sender.send(result);
+    });
+    app.agent_loop.session.persistence.writer = Some(SaveWorker {
+        revision,
+        receiver,
+        handle,
+    });
+}
+
+pub(super) fn collect_save(app: &mut App<'_>, wait: bool) {
+    let Some(worker) = app.agent_loop.session.persistence.writer.as_ref() else {
+        return;
+    };
+    let result = if wait {
+        #[cfg(test)]
+        if let Some(sender) = app.agent_loop.session.persistence.waiting_for_writer.take() {
+            sender.send(()).unwrap();
+        }
+        worker.receiver.recv().map_err(|_| ())
+    } else {
+        match worker.receiver.try_recv() {
+            Ok(result) => Ok(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(()),
+        }
+    }
+    .unwrap_or_else(|()| Err("session save worker stopped unexpectedly".into()));
+    let worker = app.agent_loop.session.persistence.writer.take().unwrap();
+    let _ = worker.handle.join();
+    let current = worker.revision == app.agent_loop.session.persistence.revision;
+    match result {
+        Ok(SaveOutcome::Saved) => {
+            app.agent_loop.session.did_save = true;
+            if current {
+                app.agent_loop
+                    .session
+                    .persistence
+                    .committed(&mut app.agent_loop.session.dirty);
+            }
+        }
+        Ok(SaveOutcome::Empty) => {}
+        Ok(SaveOutcome::Changed) => mark_dirty(app),
+        Err(error) => {
+            let pending = app.agent_loop.session.persistence.pending_attempt;
+            report_save_error(app, &error);
+            if !current {
+                app.agent_loop.session.persistence.pending_attempt = pending;
+            }
+        }
+    }
+}
+
+fn report_save_error(app: &mut App<'_>, error: &str) {
+    if app.agent_loop.session.persistence.failed(error) {
         app.agent_loop
             .session
             .conversation
             .lock()
             .unwrap()
-            .add_error_string(format!("session save: {e}"));
+            .add_error_string(format!("session save: {error}"));
         app.ui.conversation_panel.scroll_to_bottom();
     }
 }
@@ -131,6 +281,7 @@ pub(crate) fn save_session_checked(app: &mut App<'_>) -> Result<(), String> {
 }
 
 pub(crate) fn persist_session(app: &mut App<'_>) -> Result<bool, String> {
+    collect_save(app, true);
     // Explicit saves may attempt unchanged failed state. Consume the pending
     // attempt even for errors or empty snapshots, but acknowledge only writes.
     app.agent_loop.session.dirty = true;
@@ -168,62 +319,77 @@ fn commit_snapshot(
 
 /// Build owned persisted data without acknowledging any pending changes.
 fn build_snapshot(app: &App<'_>) -> Result<Option<SessionSnapshot>, String> {
+    capture_snapshot(app)?
+        .map(|snapshot| finish_snapshot(app.agent_loop.session.mgr.as_ref().unwrap(), snapshot))
+        .transpose()
+}
+
+// Only fields not owned by the live UI are inherited from the archive. Reading
+// and dropping its potentially huge message history belongs on the writer.
+fn finish_snapshot(
+    manager: &SessionManager,
+    mut snapshot: SessionSnapshot,
+) -> Result<SessionSnapshot, String> {
+    if let Some(previous) = manager
+        .load_metadata(&snapshot.uuid)
+        .map_err(|error| error.to_string())?
+    {
+        snapshot.created_at = previous.created_at;
+        snapshot.updated_at = previous.updated_at;
+        snapshot.working_dir = previous.working_dir;
+        snapshot.headless_pending = previous.headless_pending;
+        if !previous.first_message.is_empty() {
+            snapshot.first_message = previous.first_message;
+        }
+    }
+    Ok(snapshot)
+}
+
+fn capture_snapshot(app: &App<'_>) -> Result<Option<SessionSnapshot>, String> {
+    let Some(pending) = capture_pending_snapshot(app)? else {
+        return Ok(None);
+    };
+    match pending.materialize()? {
+        MaterializedSnapshot::Ready(snapshot) => Ok(Some(*snapshot)),
+        MaterializedSnapshot::Empty => Ok(None),
+        MaterializedSnapshot::Changed => Err("conversation changed while capturing session".into()),
+    }
+}
+
+fn capture_pending_snapshot(app: &App<'_>) -> Result<Option<PendingSnapshot>, String> {
     if let Some(error) = &app.agent_loop.session.persistence.load_error {
         return Err(format!(
             "session restore failed; saving is blocked: {error}"
         ));
     }
-    let mut items: Vec<MessageItem> = app
-        .agent_loop
-        .session
-        .conversation
-        .lock()
-        .unwrap()
-        .items
-        .clone();
-    remove_transient_items(&mut items);
-    // Don't persist a session with no user input — there's nothing worth
-    // resuming, and empty sessions only clutter the picker. `/init` sends a
-    // (developer-role) input message, which `first_user_text` picks up, so a
-    // session that ran `/init` still counts as having input.
-    if helpers::first_user_text(&items).is_none() {
+    let conversation = app.agent_loop.session.conversation.clone();
+    let (length, version, last_request_input_tokens) = {
+        let conversation = conversation.lock().unwrap();
+        (
+            conversation.items.len(),
+            conversation.mutation_version,
+            conversation.last_request_input_tokens,
+        )
+    };
+    if length == 0 {
         return Ok(None);
     }
     let Some(mgr) = &app.agent_loop.session.mgr else {
+        // Transient/test sessions still treat display-only history as empty.
+        // This fallback is never used by a configured session writer.
+        if helpers::first_user_text(&conversation.lock().unwrap().items).is_none() {
+            return Ok(None);
+        }
         return Err("session persistence unavailable".to_string());
     };
-    let mut session = mgr
-        .load(&app.agent_loop.session.uuid)
-        .map_err(|error| error.to_string())?
-        .unwrap_or_else(|| {
-            let mut s = mgr.create();
-            s.uuid = app.agent_loop.session.uuid.clone();
-            s
-        });
+    let mut session = mgr.create();
+    session.uuid = app.agent_loop.session.uuid.clone();
     session.title = app.agent_loop.session.title.clone();
-    // Capture first user message for the picker preview.
-    if session.first_message.is_empty()
-        && let Some(text) = helpers::first_user_text(&items)
-    {
-        session.first_message = crate::session::truncate_first_line(&text, 80);
-    }
-    session.session_memory = items.iter().rev().find_map(|item| match item {
-        MessageItem::Compacted { summary } => crate::memory::SessionMemory::from_summary(summary),
-        _ => None,
-    });
-    SessionManager::set_items(&mut session, items);
     session.history = app.ui.input_panel.history.clone();
     session.input_suggestion = app.ui.input_panel.suggestion().map(str::to_owned);
     session.work_mode = Some(app.agent_loop.session.work_mode);
     session.current_model = Some(app.agent_loop.session.current_model.clone());
-    session.last_request_input_tokens = app
-        .agent_loop
-        .session
-        .conversation
-        .lock()
-        .unwrap()
-        .usage_summary()
-        .last_request_input_tokens;
+    session.last_request_input_tokens = last_request_input_tokens;
     session.vision_enabled = app.agent_loop.session.vision_enabled;
     session.thinking_level = app.agent_loop.session.thinking_level;
     session.classifier_model_override = app.agent_loop.session.classifier_model_override.clone();
@@ -244,7 +410,12 @@ fn build_snapshot(app: &App<'_>) -> Result<Option<SessionSnapshot>, String> {
     session.tasks = app.agent_loop.session.tasks.persist_all();
     session.agents = app.agent_loop.session.agents.persist_all();
     session.file_snapshots = app.security.snapshot().persisted_snapshots();
-    Ok(Some(session))
+    Ok(Some(PendingSnapshot {
+        session,
+        conversation,
+        length,
+        version,
+    }))
 }
 
 fn remove_transient_items(items: &mut Vec<MessageItem>) {
@@ -286,6 +457,7 @@ pub(crate) fn persist_config(app: &mut App<'_>) {
 
 /// Delete the session file and start a fresh session with a new UUID.
 pub(crate) fn delete_session(app: &mut App<'_>) {
+    collect_save(app, true);
     app.ui.active_suggestion_operation_id = None;
     if let Some(cancel) = app.ui.input_suggestion_cancel.take() {
         cancel.cancel();
@@ -315,6 +487,404 @@ mod tests {
     use super::remove_transient_items;
     use crate::app::events::QUIT_CONFIRM_WARNING;
     use crate::response::message_item::MessageItem;
+
+    /// Run with PROGRAMMER_TEST_CONFIG_DIR pointing inside the repository.
+    #[tokio::test]
+    #[ignore]
+    async fn benchmark_large_session_save() {
+        use async_openai::types::responses::{
+            InputMessage, InputRole, MessageItem as ApiMessageItem,
+        };
+        let mut configuration = crate::config::programmer_config::ProgrammerConfig::default();
+        configuration.providers.clear();
+        configuration.memory.dream_enabled = false;
+        let mut app = crate::app::App::new(
+            configuration,
+            super::SessionSeed::Fresh {
+                uuid: "large-save-benchmark".into(),
+            },
+            None,
+            Vec::new(),
+            false,
+            "test".into(),
+        )
+        .await;
+        let directory = std::path::PathBuf::from("target/session-save-benchmark");
+        app.agent_loop.session.mgr = Some(crate::session::SessionManager::for_test(directory));
+        {
+            let mut conversation = app.agent_loop.session.conversation.lock().unwrap();
+            conversation.add_input_message(ApiMessageItem::Input(InputMessage {
+                content: vec![async_openai::types::responses::InputContent::InputText(
+                    "benchmark".into(),
+                )],
+                role: InputRole::User,
+                status: None,
+            }));
+            for index in 0..2874 {
+                conversation.add_output(async_openai::types::responses::OutputItem::FunctionCall(
+                    async_openai::types::responses::FunctionToolCall {
+                        arguments: "{}".into(),
+                        call_id: format!("benchmark-{index}"),
+                        namespace: None,
+                        name: "command".into(),
+                        id: None,
+                        status: None,
+                    },
+                ));
+                conversation.items.push(MessageItem::ToolOutput {
+                    output: async_openai::types::responses::FunctionCallOutputItemParam {
+                        call_id: format!("benchmark-{index}"),
+                        id: None,
+                        status: None,
+                        output: async_openai::types::responses::FunctionCallOutput::Text(
+                            "x".repeat(if index == 0 { 450_000 } else { 5500 }),
+                        ),
+                    },
+                    failed: false,
+                    approval_label: None,
+                });
+            }
+            for _ in 0..800 {
+                conversation.add_info_string("x".repeat(5000));
+            }
+        }
+        super::save_session_checked(&mut app).unwrap();
+        let started = std::time::Instant::now();
+        super::persist_session(&mut app).unwrap();
+        eprintln!("20MB synchronous save baseline UI: {:?}", started.elapsed());
+        super::mark_dirty(&mut app);
+        let started = std::time::Instant::now();
+        super::flush_if_dirty(&mut app);
+        eprintln!("20MB idle save UI: {:?}", started.elapsed());
+        super::collect_save(&mut app, true);
+        let started = std::time::Instant::now();
+        super::save_session(&mut app);
+        eprintln!(
+            "20MB send-path save UI (idle writer): {:?}",
+            started.elapsed()
+        );
+        super::collect_save(&mut app, true);
+        for count in [2000, 8000] {
+            let mut conversation = crate::conversation::Conversation::new();
+            conversation.add_input_message(ApiMessageItem::Input(InputMessage {
+                content: vec![async_openai::types::responses::InputContent::InputText(
+                    "benchmark".into(),
+                )],
+                role: InputRole::User,
+                status: None,
+            }));
+            for _ in 1..count {
+                conversation.add_info_string("x".repeat(2500));
+            }
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(conversation));
+            let original = std::mem::replace(&mut app.agent_loop.session.conversation, shared);
+            let started = std::time::Instant::now();
+            for _ in 0..100 {
+                std::hint::black_box(super::capture_pending_snapshot(&app).unwrap());
+            }
+            eprintln!(
+                "{count} items metadata capture average: {:?}",
+                started.elapsed() / 100
+            );
+            super::mark_dirty(&mut app);
+            let started = std::time::Instant::now();
+            super::flush_if_dirty(&mut app);
+            eprintln!(
+                "{count} items tick save submission: {:?}",
+                started.elapsed()
+            );
+            super::collect_save(&mut app, true);
+            app.agent_loop.session.conversation = original;
+        }
+        let started = std::time::Instant::now();
+        super::super::diagnostics::maybe_seed_diagnostics_baseline(&mut app);
+        eprintln!("diagnostics baseline submission: {:?}", started.elapsed());
+        if let Some(store) = &app.agent_loop.session.checkpoint_store {
+            let started = std::time::Instant::now();
+            store
+                .lock()
+                .unwrap()
+                .begin("benchmark checkpoint".into(), 3675, Vec::new())
+                .unwrap();
+            eprintln!("checkpoint begin: {:?}", started.elapsed());
+        }
+        let started = std::time::Instant::now();
+        let input = app
+            .agent_loop
+            .session
+            .conversation
+            .lock()
+            .unwrap()
+            .to_input_param("test/model", None, None, None);
+        eprintln!(
+            "request input construction (runner, not UI): {:?}",
+            started.elapsed()
+        );
+        let started = std::time::Instant::now();
+        std::hint::black_box(serde_json::to_vec(&input).unwrap());
+        eprintln!(
+            "request input serialization (runner, not UI): {:?}",
+            started.elapsed()
+        );
+        app.ui.input_panel.set_content("benchmark follow-up");
+        let started = std::time::Instant::now();
+        super::super::commands::MEASURE_SEND.set(true);
+        super::super::commands::send_message(&mut app).await;
+        super::super::commands::MEASURE_SEND.set(false);
+        eprintln!(
+            "20MB send_message UI (no provider): {:?}",
+            started.elapsed()
+        );
+        super::collect_save(&mut app, true);
+    }
+
+    #[test]
+    fn captured_prefix_ignores_appends_and_rejects_in_place_changes() {
+        let mut conversation = crate::conversation::Conversation::new();
+        conversation.add_info_string("original");
+        let length = conversation.items.len();
+        let version = conversation.mutation_version;
+        conversation.add_info_string("later");
+        assert_eq!(conversation.mutation_version, version);
+        assert!(
+            matches!(&conversation.items[..length], [MessageItem::Info(text)] if text == "original")
+        );
+        conversation.insert_info_string(0, "inserted");
+        assert_ne!(conversation.mutation_version, version);
+        let version = conversation.mutation_version;
+        conversation.truncate(0);
+        assert_ne!(conversation.mutation_version, version);
+    }
+
+    #[tokio::test]
+    async fn blocked_save_does_not_block_ticks_or_acknowledge_new_changes() {
+        let mut configuration = crate::config::programmer_config::ProgrammerConfig::default();
+        configuration.providers.clear();
+        configuration.memory.dream_enabled = false;
+        let mut app = crate::app::App::new(
+            configuration,
+            super::SessionSeed::Fresh {
+                uuid: "blocked-save".into(),
+            },
+            None,
+            Vec::new(),
+            false,
+            "test".into(),
+        )
+        .await;
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        super::mark_dirty(&mut app);
+        let revision = app.agent_loop.session.persistence.revision;
+        let handle = std::thread::spawn(move || {
+            blocked.recv().unwrap();
+            sender.send(Ok(super::SaveOutcome::Saved)).unwrap();
+        });
+        app.agent_loop.session.persistence.writer = Some(super::SaveWorker {
+            revision,
+            receiver,
+            handle,
+        });
+        for _ in 0..10 {
+            super::mark_dirty(&mut app);
+            super::flush_if_dirty(&mut app);
+        }
+        assert!(app.agent_loop.session.persistence.writer.is_some());
+        assert!(app.agent_loop.session.dirty);
+        let pending_revision = app.agent_loop.session.persistence.revision;
+        for _ in 0..10 {
+            super::flush_if_dirty(&mut app);
+        }
+        assert_eq!(
+            app.agent_loop.session.persistence.revision,
+            pending_revision
+        );
+        release.send(()).unwrap();
+        super::collect_save(&mut app, true);
+        assert!(app.agent_loop.session.dirty);
+        assert!(app.agent_loop.session.persistence.ready());
+        assert!(app.agent_loop.session.did_save);
+    }
+
+    async fn persistence_test_app() -> crate::app::App<'static> {
+        let mut app = super::super::commands::tests::command_test_app().await;
+        let directory = std::path::PathBuf::from("target/session-writer-tests")
+            .join(uuid::Uuid::new_v4().to_string());
+        app.agent_loop.session.mgr = Some(crate::session::SessionManager::for_test(directory));
+        app.agent_loop
+            .session
+            .conversation
+            .lock()
+            .unwrap()
+            .add_input_message(async_openai::types::responses::MessageItem::Input(
+                async_openai::types::responses::InputMessage {
+                    content: vec![async_openai::types::responses::InputContent::InputText(
+                        "original".into(),
+                    )],
+                    role: async_openai::types::responses::InputRole::User,
+                    status: None,
+                },
+            ));
+        app
+    }
+
+    fn install_blocked_writer(app: &mut crate::app::App<'_>) -> std::sync::mpsc::Sender<()> {
+        super::mark_dirty(app);
+        app.agent_loop.session.persistence.pending_attempt = false;
+        let pending = super::capture_pending_snapshot(app).unwrap().unwrap();
+        let manager = app.agent_loop.session.mgr.as_ref().unwrap().clone();
+        let revision = app.agent_loop.session.persistence.revision;
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            blocked.recv().unwrap();
+            let super::MaterializedSnapshot::Ready(snapshot) = pending.materialize().unwrap()
+            else {
+                panic!("captured prefix must remain valid");
+            };
+            let mut snapshot = super::finish_snapshot(&manager, *snapshot).unwrap();
+            manager.save(&mut snapshot).unwrap();
+            sender.send(Ok(super::SaveOutcome::Saved)).unwrap();
+        });
+        app.agent_loop.session.persistence.writer = Some(super::SaveWorker {
+            revision,
+            receiver,
+            handle,
+        });
+        release
+    }
+
+    fn saved_text(app: &crate::app::App<'_>) -> String {
+        let snapshot = app
+            .agent_loop
+            .session
+            .mgr
+            .as_ref()
+            .unwrap()
+            .load(&app.agent_loop.session.uuid)
+            .unwrap()
+            .unwrap();
+        format!("{:?}", crate::session::SessionManager::into_items(snapshot))
+    }
+
+    #[tokio::test]
+    async fn latest_wins_writes_only_original_and_latest_state() {
+        let mut app = persistence_test_app().await;
+        let release = install_blocked_writer(&mut app);
+        let writer_id = app
+            .agent_loop
+            .session
+            .persistence
+            .writer
+            .as_ref()
+            .unwrap()
+            .handle
+            .thread()
+            .id();
+        for index in 0..10 {
+            app.agent_loop.session.title = format!("revision {index}");
+            app.agent_loop
+                .session
+                .conversation
+                .lock()
+                .unwrap()
+                .add_info_string(format!("append {index}"));
+            super::save_session(&mut app);
+            assert_eq!(
+                app.agent_loop
+                    .session
+                    .persistence
+                    .writer
+                    .as_ref()
+                    .unwrap()
+                    .handle
+                    .thread()
+                    .id(),
+                writer_id
+            );
+        }
+        release.send(()).unwrap();
+        super::collect_save(&mut app, true);
+        assert!(!saved_text(&app).contains("append"));
+        assert!(app.agent_loop.session.dirty);
+        super::flush_if_dirty(&mut app);
+        super::collect_save(&mut app, true);
+        assert!(saved_text(&app).contains("append 9"));
+        let snapshot = app
+            .agent_loop
+            .session
+            .mgr
+            .as_ref()
+            .unwrap()
+            .load(&app.agent_loop.session.uuid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.title, "revision 9");
+        assert!(!app.agent_loop.session.dirty);
+        super::flush_if_dirty(&mut app);
+        assert!(app.agent_loop.session.persistence.writer.is_none());
+    }
+
+    #[tokio::test]
+    async fn final_save_drains_writer_before_writing_exit_state() {
+        let mut app = persistence_test_app().await;
+        let release = install_blocked_writer(&mut app);
+        app.agent_loop
+            .session
+            .conversation
+            .lock()
+            .unwrap()
+            .add_info_string("exit state");
+        super::mark_dirty(&mut app);
+        let (waiting, entered_wait) = std::sync::mpsc::channel();
+        app.agent_loop.session.persistence.waiting_for_writer = Some(waiting);
+        let releaser = std::thread::spawn(move || {
+            entered_wait.recv().unwrap();
+            release.send(()).unwrap();
+        });
+        assert!(super::persist_session(&mut app).unwrap());
+        releaser.join().unwrap();
+        assert!(app.agent_loop.session.persistence.writer.is_none());
+        assert!(!app.agent_loop.session.dirty);
+        assert!(saved_text(&app).contains("exit state"));
+    }
+
+    #[tokio::test]
+    async fn pending_snapshot_rejects_modified_history_without_writing_mixed_data() {
+        let app = persistence_test_app().await;
+        let pending = super::capture_pending_snapshot(&app).unwrap().unwrap();
+        app.agent_loop
+            .session
+            .conversation
+            .lock()
+            .unwrap()
+            .insert_info_string(0, "changed");
+        assert!(matches!(
+            pending.materialize().unwrap(),
+            super::MaterializedSnapshot::Changed
+        ));
+        assert!(
+            app.agent_loop
+                .session
+                .mgr
+                .as_ref()
+                .unwrap()
+                .load(&app.agent_loop.session.uuid)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn persistence_new_change_after_commit_can_be_saved_again() {
+        let mut persistence = super::PersistenceState::default();
+        let mut dirty = false;
+        persistence.mark_dirty(&mut dirty);
+        persistence.committed(&mut dirty);
+        persistence.mark_dirty(&mut dirty);
+        assert!(dirty);
+        assert!(persistence.ready());
+    }
 
     #[tokio::test]
     async fn hydration_restores_one_loaded_snapshot_without_reading_disk_again() {
@@ -602,6 +1172,7 @@ mod tests {
         std::fs::write(&directory, b"not a directory").unwrap();
         super::mark_dirty(&mut app);
         super::flush_if_dirty(&mut app);
+        super::collect_save(&mut app, true);
         assert!(app.agent_loop.session.dirty);
         assert!(app.agent_loop.session.persistence.reported_error.is_some());
         let item_count = app.ui.conversation_panel.items_snapshot().len();
@@ -620,6 +1191,7 @@ mod tests {
 
         super::mark_dirty(&mut app);
         super::flush_if_dirty(&mut app);
+        super::collect_save(&mut app, true);
         assert!(!app.agent_loop.session.dirty);
         assert!(app.agent_loop.session.persistence.reported_error.is_none());
         assert!(app.agent_loop.session.did_save);

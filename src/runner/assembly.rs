@@ -91,6 +91,10 @@ pub(crate) struct AgentSpec {
 
 impl AgentSpec {
     pub(crate) fn build(self) -> TurnRunner {
+        self.build_with_providers().0
+    }
+
+    pub(crate) fn build_with_providers(self) -> (TurnRunner, Vec<Arc<dyn ToolProvider>>) {
         let mut providers: Vec<Arc<dyn ToolProvider>> = vec![
             Arc::new(self.local.with_memory_model(self.memory_model.clone())),
             Arc::new(SkillToolProvider::new(self.skills)),
@@ -99,11 +103,11 @@ impl AgentSpec {
             providers.push(Arc::new(McpToolProvider::new(manager)));
         }
         providers.extend(self.extra_providers);
-        TurnRunner {
+        let runner = TurnRunner {
             client: self.client,
             model_name: self.model_name,
             model_str: self.model_str,
-            tools: Arc::new(ToolRegistry::new(providers)),
+            tools: Arc::new(ToolRegistry::new(providers.clone())),
             policy: self.policy.build(),
             soul: self.soul,
             coauthor: self.coauthor,
@@ -118,7 +122,8 @@ impl AgentSpec {
             step_tool_filter: Default::default(),
             team_inbox: None,
             metrics: Default::default(),
-        }
+        };
+        (runner, providers)
     }
 }
 

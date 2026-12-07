@@ -39,6 +39,7 @@ async fn run_labeled_call(
     label: String,
     cancel: CancellationToken,
     operation_id: OperationId,
+    surface: &dyn super::surface::AgentSurface,
 ) -> crate::tools::ToolOutput {
     let ctx = ToolCtx {
         questions: &questions,
@@ -47,15 +48,21 @@ async fn run_labeled_call(
     };
     // Commands own process-tree cleanup and partial-output collection. Dropping
     // their future here would bypass both and leave the shell running.
+    if !cancel.is_cancelled() {
+        surface.tool_started(&call);
+    }
     let result = if cancel.is_cancelled() {
         Err(crate::tool_outcome::interrupted_call(
             &call,
             &crate::tool_outcome::CallInterruption::NotStartedCancelled,
         ))
     } else if call.name == crate::tools::command::NAME {
-        registry.call(&call, &ctx).await
+        call_observed(&registry, &call, &ctx, surface).await
     } else {
-        match cancel.wait_or(registry.call(&call, &ctx)).await {
+        match cancel
+            .wait_or(call_observed(&registry, &call, &ctx, surface))
+            .await
+        {
             Some(result) => result,
             None => Err(crate::tool_outcome::interrupted_call(
                 &call,
@@ -72,7 +79,30 @@ async fn run_labeled_call(
     if out.approval_label.is_none() {
         out.approval_label = Some(label);
     }
+    surface.tool_finished(&out);
     out
+}
+
+async fn call_observed(
+    registry: &ToolRegistry,
+    call: &FunctionToolCall,
+    context: &ToolCtx<'_>,
+    surface: &dyn super::surface::AgentSurface,
+) -> Result<async_openai::types::responses::FunctionCallOutput, String> {
+    if !surface.observes_file_diffs() {
+        return registry.call(call, context).await;
+    }
+    crate::tools::FILE_DIFFS
+        .scope(std::sync::Mutex::new(Vec::new()), async {
+            let result = registry.call(call, context).await;
+            let diffs =
+                crate::tools::FILE_DIFFS.with(|diffs| std::mem::take(&mut *diffs.lock().unwrap()));
+            for diff in diffs {
+                surface.tool_diff(call, diff);
+            }
+            result
+        })
+        .await
 }
 
 /// Run `allowed` tool calls, prepending the already-decided `denied` outputs.
@@ -83,6 +113,7 @@ async fn run_labeled_call(
 /// ordering between a write and the reads around it is preserved, so a read
 /// never observes a half-applied write. Stops early if `cancel` fires, returning
 /// whatever ran so far (with the denials).
+#[cfg(test)]
 pub(crate) async fn run_tool_batch(
     allowed: Vec<FunctionToolCall>,
     denied: Vec<crate::tools::ToolOutput>,
@@ -92,6 +123,33 @@ pub(crate) async fn run_tool_batch(
     registry: Arc<ToolRegistry>,
     operation_id: OperationId,
 ) -> Vec<crate::tools::ToolOutput> {
+    run_tool_batch_observed(
+        allowed,
+        denied,
+        cancel,
+        approval_label,
+        questions,
+        registry,
+        operation_id,
+        &super::surface::HeadlessSurface,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_tool_batch_observed(
+    allowed: Vec<FunctionToolCall>,
+    denied: Vec<crate::tools::ToolOutput>,
+    cancel: CancellationToken,
+    approval_label: String,
+    questions: QuestionHandler,
+    registry: Arc<ToolRegistry>,
+    operation_id: OperationId,
+    surface: &dyn super::surface::AgentSurface,
+) -> Vec<crate::tools::ToolOutput> {
+    for output in &denied {
+        surface.tool_finished(output);
+    }
     let mut outputs = denied;
     let mut i = 0;
     while i < allowed.len() {
@@ -115,10 +173,11 @@ pub(crate) async fn run_tool_batch(
                         approval_label.clone(),
                         cancel.clone(),
                         operation_id,
+                        surface,
                     )
                 })
                 .collect();
-            let mut batch: Vec<crate::tools::ToolOutput> = futures::stream::iter(futs)
+            let mut batch: Vec<_> = futures::stream::iter(futs)
                 .buffered(crate::consts::MAX_CONCURRENT_READ_TOOLS)
                 .collect()
                 .await;
@@ -131,6 +190,7 @@ pub(crate) async fn run_tool_batch(
                 approval_label.clone(),
                 cancel.clone(),
                 operation_id,
+                surface,
             )
             .await;
             outputs.push(out);
@@ -167,6 +227,181 @@ mod tests {
         Arc::new(ToolRegistry::new(vec![Arc::new(
             crate::tools::provider::LocalToolProvider::default(),
         )]))
+    }
+
+    struct GatedReadProvider {
+        release_slow: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::provider::ToolProvider for GatedReadProvider {
+        fn tools(&self) -> Vec<async_openai::types::responses::Tool> {
+            vec![crate::tools::read_file::tool()]
+        }
+
+        fn is_read_only(&self, _name: &str) -> bool {
+            true
+        }
+
+        async fn call(
+            &self,
+            call: &FunctionToolCall,
+            _context: &ToolCtx<'_>,
+        ) -> Result<async_openai::types::responses::FunctionCallOutput, String> {
+            if call.arguments == "slow" {
+                self.release_slow.notified().await;
+            }
+            Ok(async_openai::types::responses::FunctionCallOutput::Text(
+                call.arguments.clone(),
+            ))
+        }
+    }
+
+    struct LifecycleSurface(tokio::sync::mpsc::UnboundedSender<String>);
+
+    #[async_trait::async_trait]
+    impl super::super::surface::AgentSurface for LifecycleSurface {
+        fn on_event(&self, _event: crate::runner::RunnerEvent<'_>) {}
+
+        fn observes_file_diffs(&self) -> bool {
+            true
+        }
+
+        fn tool_diff(&self, _call: &FunctionToolCall, diff: crate::tools::FileDiff) {
+            self.0
+                .send(
+                    serde_json::json!({
+                        "path": diff.path, "old": diff.old_text, "new": diff.new_text,
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+        }
+
+        fn tool_started(&self, call: &FunctionToolCall) {
+            self.0.send(format!("started:{}", call.arguments)).unwrap();
+        }
+
+        fn tool_finished(&self, output: &crate::tools::ToolOutput) {
+            self.0
+                .send(format!("finished:{}", text_of(output)))
+                .unwrap();
+        }
+
+        async fn review(
+            &self,
+            _call: &FunctionToolCall,
+            _reason: &str,
+            _position: (usize, usize),
+        ) -> super::super::surface::ReviewDecision {
+            panic!("batch must not request review");
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_read_reports_completion_before_slow_sibling_but_outputs_keep_call_order() {
+        let release_slow = Arc::new(tokio::sync::Notify::new());
+        let registry = Arc::new(ToolRegistry::new(vec![Arc::new(GatedReadProvider {
+            release_slow: release_slow.clone(),
+        })]));
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let surface = LifecycleSurface(sender);
+        let batch = run_tool_batch_observed(
+            vec![call("read_file", "slow"), call("read_file", "fast")],
+            vec![],
+            CancellationToken::new(),
+            "test-label".into(),
+            QuestionHandler::default(),
+            registry,
+            OperationId::UNTAGGED,
+            &surface,
+        );
+        let observe = async {
+            assert_eq!(receiver.recv().await.unwrap(), "started:slow");
+            assert_eq!(receiver.recv().await.unwrap(), "started:fast");
+            assert_eq!(receiver.recv().await.unwrap(), "finished:fast");
+            // Release only after the fast result is visible: buffering callbacks
+            // behind the earlier read would deadlock and fail the timeout.
+            release_slow.notify_one();
+            assert_eq!(receiver.recv().await.unwrap(), "finished:slow");
+        };
+        let (outputs, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(batch, observe)
+        })
+        .await
+        .expect("fast completion must not wait for its slow sibling");
+        assert_eq!(
+            outputs.iter().map(text_of).collect::<Vec<_>>(),
+            ["slow", "fast"]
+        );
+    }
+
+    #[tokio::test]
+    async fn local_write_and_edit_report_complete_file_diffs_before_completion() {
+        let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "engine_diff_{}_{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let original = "header\nold\nfooter\n";
+        let edited = "header\nnew\nfooter\n";
+        let allowed = vec![
+            call(
+                "write_file",
+                &serde_json::json!({"path":path, "content":original}).to_string(),
+            ),
+            call("read_file", &serde_json::json!({"path":path}).to_string()),
+            call(
+                "edit_file",
+                &serde_json::json!({"path":path, "old_string":"old", "new_string":"new"})
+                    .to_string(),
+            ),
+            call("read_file", &serde_json::json!({"path":path}).to_string()),
+            call(
+                "write_file",
+                &serde_json::json!({"path":path, "content":"replacement\n"}).to_string(),
+            ),
+        ];
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let surface = LifecycleSurface(sender);
+        let outputs = run_tool_batch_observed(
+            allowed,
+            vec![],
+            CancellationToken::new(),
+            "test-label".into(),
+            QuestionHandler::default(),
+            local_registry(),
+            OperationId::UNTAGGED,
+            &surface,
+        )
+        .await;
+        assert!(outputs.iter().all(|output| !output.failed), "{outputs:?}");
+        let events: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        let diffs: Vec<serde_json::Value> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| {
+                let diff = serde_json::from_str(event).ok()?;
+                assert!(
+                    events[index + 1].starts_with("finished:"),
+                    "diff must precede completion"
+                );
+                Some(diff)
+            })
+            .collect();
+        assert_eq!(
+            diffs,
+            vec![
+                serde_json::json!({"path":path, "old":null, "new":original}),
+                serde_json::json!({"path":path, "old":original, "new":edited}),
+                serde_json::json!({"path":path, "old":edited, "new":"replacement\n"}),
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement\n");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

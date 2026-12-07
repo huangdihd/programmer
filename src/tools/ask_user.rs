@@ -26,12 +26,15 @@ pub const NAME: &str = "ask_user";
 
 /// Sent only when the user dismisses a question, not when its owner stops.
 pub(crate) const QUESTION_DISMISSED: &str = "(question dismissed by user; no answer provided)";
+/// Internal frontend response when the client cannot collect the requested input.
+pub(crate) const QUESTION_UNAVAILABLE: &str = "(question input unavailable in this client)";
 
 pub(crate) enum QuestionOutcome {
     Answer(String),
     Dismissed,
     Cancelled,
     ApplicationClosed,
+    Unavailable,
 }
 
 impl QuestionOutcome {
@@ -40,6 +43,7 @@ impl QuestionOutcome {
             Self::Answer(answer) => Ok(answer),
             Self::Dismissed => Ok("The user dismissed the question without answering. Do not assume an answer; continue without it, or ask again differently only if it is essential.".to_string()),
             Self::Cancelled => Err(cancelled_question_output()),
+            Self::Unavailable => Err("User input is unavailable: this ACP client does not support form elicitation for free-text answers. Do not assume an answer.".to_string()),
             Self::ApplicationClosed => Err(
                 "The question was closed by the application before the user answered (not a user decision). Ask again if still needed."
                     .to_string(),
@@ -230,6 +234,7 @@ pub(crate) async fn prompt(
     // Operation cancellation wins over queued answers; late replies are ignored.
     match cancel.wait_or(answer_rx).await {
         Some(Ok(answer)) if answer == QUESTION_DISMISSED => QuestionOutcome::Dismissed,
+        Some(Ok(answer)) if answer == QUESTION_UNAVAILABLE => QuestionOutcome::Unavailable,
         Some(Ok(answer)) => QuestionOutcome::Answer(answer),
         Some(Err(_)) => QuestionOutcome::ApplicationClosed,
         None => QuestionOutcome::Cancelled,

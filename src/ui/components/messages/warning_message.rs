@@ -29,6 +29,6 @@ impl WarningMessage {
     }
 
     pub fn into_paragraph(self) -> Paragraph<'static> {
-        notice("⚠", palette::YELLOW, palette::MUTED, self.message)
+        notice("!", palette::YELLOW, palette::MUTED, self.message)
     }
 }

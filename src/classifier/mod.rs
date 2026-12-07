@@ -163,16 +163,6 @@ impl WorkMode {
         }
     }
 
-    /// Emoji icon for the footer.
-    pub fn icon(&self) -> &str {
-        match self {
-            WorkMode::Manual => "\u{1f6e1}",
-            WorkMode::Auto => "\u{1f916}",
-            WorkMode::Yolo => "\u{26a1}",
-            WorkMode::Plan => "\u{1f4cb}",
-        }
-    }
-
     /// Cycle to the next mode. Plan is always in the cycle; YOLO is included
     /// when `allow_yolo` is true.
     pub fn next(self, allow_yolo: bool) -> WorkMode {

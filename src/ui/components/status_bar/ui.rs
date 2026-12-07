@@ -70,16 +70,16 @@ impl Widget for &StatusBar {
             StatusState::Retrying => ("↻", "Retrying", WARN),
             StatusState::Thinking => ("●", "Thinking", ACCENT),
             StatusState::Outputting => ("▸", "Outputting", OUTPUT),
-            StatusState::CreatingToolCall => ("⚒", "Creating tool call", WARN),
-            StatusState::ToolRunning => ("⚡", "Running tools", WARN),
+            StatusState::CreatingToolCall => ("◐", "Creating tool call", WARN),
+            StatusState::ToolRunning => ("◐", "Running tools", WARN),
             StatusState::Classifying => ("◍", "Evaluating", ACCENT),
             StatusState::Associating => ("∿", "Associating", ACCENT),
             StatusState::Checking => ("◇", "Checking diagnostics", ACCENT),
             StatusState::Compacting => ("⧉", "Compacting context", ACCENT),
-            StatusState::Cancelling => ("✖", "Cancelling", WARN),
+            StatusState::Cancelling => ("■", "Cancelling", WARN),
             StatusState::WaitingAnswer => ("?", "Waiting for answer", ACCENT),
-            StatusState::WaitingApproval => ("🛡", "Waiting for approval", WARN),
-            StatusState::WaitingSubagents => ("⏳", "Waiting for subagents", ACCENT),
+            StatusState::WaitingApproval => ("?", "Waiting for approval", WARN),
+            StatusState::WaitingSubagents => ("◌", "Waiting for subagents", ACCENT),
         };
 
         let busy = self.status.is_busy();

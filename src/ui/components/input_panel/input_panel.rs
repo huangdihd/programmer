@@ -34,7 +34,7 @@ pub struct InputPanel<'a> {
     /// Expanded back into the text when the message is sent.
     pub pastes: Vec<(String, String)>,
     /// Clipboard images associated with placeholders still present in the draft.
-    images: Vec<(String, InputImageContent)>,
+    images: Vec<(String, InputImageContent, Option<std::path::PathBuf>)>,
     next_image_id: usize,
     /// Details shown in the title until the next model turn consumes a freshly
     /// compacted context.
@@ -47,7 +47,7 @@ pub struct InputPanel<'a> {
 pub(crate) struct InputDraft {
     content: String,
     pastes: Vec<(String, String)>,
-    images: Vec<(String, InputImageContent)>,
+    images: Vec<(String, InputImageContent, Option<std::path::PathBuf>)>,
     next_image_id: usize,
 }
 
@@ -189,10 +189,21 @@ impl InputPanel<'_> {
 
     /// Add a clipboard image at the cursor. Removing its placeholder before
     /// sending also removes the associated attachment.
+    #[cfg(test)]
     pub fn add_image(&mut self, image: InputImageContent, width: usize, height: usize) -> bool {
+        self.add_image_from_source(image, width, height, None)
+    }
+
+    pub(crate) fn add_image_from_source(
+        &mut self,
+        image: InputImageContent,
+        width: usize,
+        height: usize,
+        source_path: Option<std::path::PathBuf>,
+    ) -> bool {
         let content = self.get_content();
         self.images
-            .retain(|(placeholder, _)| content.contains(placeholder));
+            .retain(|(placeholder, _, _)| content.contains(placeholder));
         if self.images.len() >= crate::commands::MAX_IMAGES_PER_MESSAGE {
             return false;
         }
@@ -200,16 +211,26 @@ impl InputPanel<'_> {
         let placeholder = format!("[Pasted image #{} {width}x{height}]", self.next_image_id);
         self.next_image_id += 1;
         self.insert_str(&placeholder);
-        self.images.push((placeholder, image));
+        self.images.push((placeholder, image, source_path));
         true
     }
 
     /// Drain attachments whose placeholders are still present in the draft.
+    #[cfg(test)]
     pub fn take_images(&mut self) -> Vec<InputImageContent> {
+        self.take_image_sources()
+            .into_iter()
+            .map(|(_, image, _)| image)
+            .collect()
+    }
+
+    pub(crate) fn take_image_sources(
+        &mut self,
+    ) -> Vec<(String, InputImageContent, Option<std::path::PathBuf>)> {
         let content = self.get_content();
         std::mem::take(&mut self.images)
             .into_iter()
-            .filter_map(|(placeholder, image)| content.contains(&placeholder).then_some(image))
+            .filter(|(placeholder, _, _)| content.contains(placeholder))
             .collect()
     }
 
@@ -220,7 +241,7 @@ impl InputPanel<'_> {
             .chain(
                 self.images
                     .iter()
-                    .map(|(placeholder, _)| placeholder.as_str()),
+                    .map(|(placeholder, _, _)| placeholder.as_str()),
             )
     }
 
@@ -268,7 +289,7 @@ impl InputPanel<'_> {
         self.text_area.move_cursor(CursorMove::Jump(row, start));
         self.text_area.delete_str(len);
         self.pastes.retain(|(value, _)| value != &placeholder);
-        self.images.retain(|(value, _)| value != &placeholder);
+        self.images.retain(|(value, _, _)| value != &placeholder);
         self.history_index = -1;
         true
     }

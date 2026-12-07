@@ -459,30 +459,13 @@ impl ActivityPanel {
 
     pub(super) fn render_session_graph(&mut self, area: Rect, buffer: &mut Buffer) {
         self.graph.hits = HitRegions::default();
-        Clear.render(area, buffer);
         if area.is_empty() {
             return;
         }
-        let sections = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(u16::from(self.notice.is_some())),
-            Constraint::Min(0),
-            Constraint::Length(if area.height >= 8 { 2 } else { 1 }),
-        ])
-        .split(area);
-        Paragraph::new(format!(
-            " {} · {} · read-only",
-            self.title,
-            self.session_label(&self.center)
-        ))
-        .style(Style::default().fg(role::FOCUS))
-        .render(sections[0], buffer);
-        if let Some(notice) = &self.notice {
-            Paragraph::new(format!("Notice: {notice}"))
-                .style(Style::default().fg(role::TOOL_PENDING))
-                .render(sections[1], buffer);
-        }
-        let content = sections[2];
+        let layout = self.graph_modal().render(area, buffer);
+        // Keep graphical selection contrast independent of the modal chrome background.
+        Clear.render(layout.body, buffer);
+        let content = layout.body;
         if content.width < 80 && self.graph.focus == Focus::Details {
             self.render_graph_details(content, buffer);
         } else {
@@ -509,13 +492,36 @@ impl ActivityPanel {
                 self.render_graph_details(details, buffer);
             }
         }
-        let navigation = match self.graph.focus {
-            Focus::Peers => "Peers · ↑↓/jk select session · Enter events · Esc close",
-            Focus::Events => "Events · ↑↓/jk select event · Enter details · Esc peers",
-            Focus::Details => "Details · ↑↓/jk scroll · Esc events · m metadata",
+    }
+
+    fn graph_modal(&self) -> Modal {
+        let (navigation, descend, escape) = match self.graph.focus {
+            Focus::Peers => ("select session", "events", "close"),
+            Focus::Events => ("select event", "details", "peers"),
+            Focus::Details => ("scroll", "details", "events"),
         };
-        Paragraph::new(format!("{navigation}\nTab/⇧Tab focus · / search · f kind · Backspace reset · e re-center · R refresh · q close"))
-            .style(Style::default().fg(palette::MUTED)).render(sections[3], buffer);
+        let mut modal = Modal::new(self.title.clone())
+            .subtitle(format!("{} · read-only", self.session_label(&self.center)))
+            .close_hint(format!("Esc {escape}"))
+            .hints([
+                ("↑↓/jk", navigation),
+                ("Enter", descend),
+                ("Esc", escape),
+                ("Tab/⇧Tab", "focus"),
+                ("/", "search"),
+                ("f", "kind"),
+                ("Backspace", "reset"),
+                ("e", "re-center"),
+                ("R", "refresh"),
+                ("m", "metadata"),
+                ("q", "close"),
+            ]);
+        if let Some(notice) = &self.notice {
+            modal = modal.notice(
+                Line::from(format!("! {notice}")).style(Style::default().fg(role::TOOL_PENDING)),
+            );
+        }
+        modal
     }
 
     fn render_graph_peers(&mut self, area: Rect, buffer: &mut Buffer) {
@@ -897,6 +903,52 @@ mod tests {
     use crossterm::event::KeyModifiers;
 
     #[test]
+    fn narrow_modal_keeps_all_navigation_and_action_hints() {
+        let mut panel = panel(ActivityMode::SessionGraph);
+        let screen = render(&mut panel, 40, 24);
+        for hint in [
+            "↑↓/jk select session",
+            "Enter events",
+            "Esc close",
+            "Tab/⇧Tab focus",
+            "/ search",
+            "f kind",
+            "Backspace reset",
+            "e re-center",
+            "R refresh",
+            "m metadata",
+            "q close",
+        ] {
+            assert!(screen.contains(hint), "missing {hint}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn modal_body_owns_graph_hits_after_resize_and_notice() {
+        let mut panel = panel(ActivityMode::SessionGraph);
+        for area in [Rect::new(3, 2, 140, 36), Rect::new(3, 2, 60, 22)] {
+            for notice in [None, Some("Refresh failed".to_owned())] {
+                panel.notice = notice;
+                let mut buffer = Buffer::empty(area);
+                panel.render(area, &mut buffer);
+                let layout = panel.graph_modal().layout(area);
+                assert_eq!(panel.graph.hits.peers.x, layout.body.x);
+                assert_eq!(panel.graph.hits.peers.y, layout.body.y);
+                assert!(panel.graph.hits.events.bottom() <= layout.body.bottom());
+                assert_eq!(
+                    panel.graph_mouse_target(Position::new(layout.header.x, layout.header.y)),
+                    None
+                );
+                assert_eq!(
+                    panel.graph_mouse_target(Position::new(layout.footer.x, layout.footer.y)),
+                    None
+                );
+                assert_eq!(buffer[(layout.header.x, layout.header.y)].symbol(), "A");
+            }
+        }
+    }
+
+    #[test]
     fn every_list_item_has_vertical_padding_without_outer_padding() {
         for focus in [Focus::Peers, Focus::Events] {
             let mut panel = panel(ActivityMode::SessionGraph);
@@ -907,8 +959,9 @@ mod tests {
             let area = Rect::new(3, 2, 120, 32);
             let mut buffer = Buffer::empty(area);
             panel.render(area, &mut buffer);
-            assert_eq!(buffer[(area.x + 1, area.y)].symbol(), "A");
-            assert_eq!(buffer[(area.x, area.bottom() - 1)].symbol(), "T");
+            let layout = panel.graph_modal().layout(area);
+            assert_eq!(buffer[(layout.header.x, layout.header.y)].symbol(), "A");
+            assert_eq!(panel.graph.hits.peers.x, layout.body.x);
             for (rows, height) in [
                 (panel.graph.hits.peer_rows, 3),
                 (panel.graph.hits.event_rows, 4),
@@ -1000,7 +1053,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                buffer[(rows.right(), rows.y)].bg,
+                buffer[(rows.right(), rows.y + 1)].bg,
                 default_background,
                 "selection must not bleed into details"
             );
@@ -1102,15 +1155,15 @@ mod tests {
             expected[(2, 0)].set_fg(palette::BORDER);
             theme::apply(theme, expected.area, &mut expected);
             assert_eq!(
-                buffer[(0, 25)].fg,
+                buffer[(
+                    panel.graph_modal().layout(area).footer.x,
+                    panel.graph_modal().layout(area).footer.y
+                )]
+                    .fg,
                 expected[(1, 0)].fg,
                 "footer must be neutral in {theme:?}"
             );
-            let divider = buffer
-                .content
-                .iter()
-                .find(|cell| cell.symbol() == "─")
-                .unwrap();
+            let divider = &buffer[(panel.graph.hits.peers.right() - 1, panel.graph.hits.peers.y)];
             assert_eq!(
                 divider.fg,
                 expected[(2, 0)].fg,
@@ -1461,7 +1514,7 @@ mod tests {
     #[test]
     fn search_escape_clears_editing_without_leaving_events_and_footer_tracks_focus() {
         let mut panel = panel(ActivityMode::SessionGraph);
-        assert!(render(&mut panel, 140, 25).contains("Peers · ↑↓/jk select session"));
+        assert!(render(&mut panel, 140, 25).contains("↑↓/jk select session"));
         press(&mut panel, KeyCode::Char('/'));
         press(&mut panel, KeyCode::Char('z'));
         assert!(panel.visible_entries().is_empty());
@@ -1469,9 +1522,9 @@ mod tests {
         assert!(!panel.search.is_filtering());
         assert!(!panel.graph.search_editing);
         assert_eq!(panel.graph.focus, Focus::Events);
-        assert!(render(&mut panel, 140, 25).contains("Events · ↑↓/jk select event"));
+        assert!(render(&mut panel, 140, 25).contains("↑↓/jk select event"));
         press(&mut panel, KeyCode::Enter);
-        assert!(render(&mut panel, 140, 25).contains("Details · ↑↓/jk scroll"));
+        assert!(render(&mut panel, 140, 25).contains("↑↓/jk scroll"));
     }
 
     #[test]

@@ -70,6 +70,7 @@ pub struct Conversation {
     /// post-edit diagnostics into a tool output) now that the runner writes to
     /// the conversation without going through the panel.
     pub(crate) mutation_version: u64,
+    compacted_items: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -91,6 +92,12 @@ impl UsageSummary {
 impl Default for Conversation {
     fn default() -> Self {
         let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("unknown"));
+        Self::new_in(workspace)
+    }
+}
+
+impl Conversation {
+    pub fn new_in(workspace: PathBuf) -> Self {
         Self {
             system_environment_info: crate::tools::environment_info_for_workspace(&workspace),
             system_prompt_workspace: workspace.clone(),
@@ -102,11 +109,16 @@ impl Default for Conversation {
             recalled_memories: None,
             last_request_input_tokens: None,
             mutation_version: 0,
+            compacted_items: 0,
         }
     }
 }
 
 impl Conversation {
+    pub fn workspace(&self) -> &std::path::Path {
+        &self.actual_workspace
+    }
+
     /// Initialize a newly spawned conversation before its first request.
     pub fn initialize_workspace(&mut self, workspace: PathBuf) {
         self.actual_workspace = workspace;
@@ -149,21 +161,22 @@ impl Conversation {
     /// This is the one place `items` is mutated rather than appended;
     /// `mutation_version` is bumped so the renderer drops its cached layout.
     pub fn append_to_tool_output(&mut self, call_id: &str, extra: &str) -> bool {
-        for item in self.items.iter_mut() {
-            if let MessageItem::ToolOutput { output, .. } = item
-                && output.call_id == call_id
-            {
-                match &mut output.output {
-                    FunctionCallOutput::Text(text) => text.push_str(extra),
-                    FunctionCallOutput::Content(content) => {
-                        content.push(InputContent::InputText(InputTextContent {
-                            text: extra.trim_start().to_string(),
-                        }));
-                    }
+        let index = self.items.iter().position(|item| matches!(item, MessageItem::ToolOutput { output, .. } if output.call_id == call_id));
+        index.is_some_and(|index| self.append_to_tool_output_at(index, extra))
+    }
+
+    pub(crate) fn append_to_tool_output_at(&mut self, index: usize, extra: &str) -> bool {
+        if let Some(MessageItem::ToolOutput { output, .. }) = self.items.get_mut(index) {
+            match &mut output.output {
+                FunctionCallOutput::Text(text) => text.push_str(extra),
+                FunctionCallOutput::Content(content) => {
+                    content.push(InputContent::InputText(InputTextContent {
+                        text: extra.trim_start().to_string(),
+                    }));
                 }
-                self.mutation_version += 1;
-                return true;
             }
+            self.mutation_version += 1;
+            return true;
         }
         false
     }
@@ -482,6 +495,10 @@ impl Conversation {
         ids
     }
 
+    pub(crate) fn has_archived_history(&self) -> bool {
+        self.compacted_items != 0
+    }
+
     /// Whether there is API-visible history worth compacting: any input/output
     /// item after the last `/compact` boundary.
     pub fn has_compactable_history(&self) -> bool {
@@ -501,6 +518,7 @@ impl Conversation {
     pub fn apply_compaction(&mut self, summary: String) {
         self.refresh_system_workspace();
         self.items.push(MessageItem::Compacted { summary });
+        self.compacted_items += 1;
     }
 
     /// Return the insertion point for a compaction boundary that leaves the
@@ -616,6 +634,7 @@ impl Conversation {
             recalled_memories: None,
             last_request_input_tokens: None,
             mutation_version: 0,
+            compacted_items: 0,
         };
         prefix.to_input_param_with_soul(current_model, soul, None, None, None, vision_enabled)
     }
@@ -634,6 +653,7 @@ impl Conversation {
         }
         self.items
             .insert(cutoff, MessageItem::Compacted { summary });
+        self.compacted_items += 1;
         self.mutation_version = self.mutation_version.wrapping_add(1);
         true
     }
@@ -724,6 +744,7 @@ impl Conversation {
     /// Clear all conversation history and usage.
     pub fn clear(&mut self) {
         self.items.clear();
+        self.compacted_items = 0;
         self.delegated_task_index = None;
         self.accumulated_usage = (0, 0, 0);
         self.unavailable_usage = (0, 0);
@@ -734,12 +755,20 @@ impl Conversation {
 
     /// Replace the conversation with a previous session's items.
     pub fn restore_items(&mut self, items: Vec<MessageItem>) {
+        self.compacted_items = items
+            .iter()
+            .filter(|item| matches!(item, MessageItem::Compacted { .. }))
+            .count();
         self.items = items;
         self.delegated_task_index = None;
         self.mutation_version += 1;
     }
 
     pub fn truncate(&mut self, cutoff: usize) {
+        self.compacted_items -= self.items[cutoff.min(self.items.len())..]
+            .iter()
+            .filter(|item| matches!(item, MessageItem::Compacted { .. }))
+            .count();
         self.items.truncate(cutoff);
         self.delegated_task_index = self.delegated_task_index.filter(|index| *index < cutoff);
         self.accumulated_usage = (0, 0, 0);
@@ -786,6 +815,68 @@ impl Conversation {
             coauthor,
             vision_enabled,
         )
+    }
+
+    /// Copy a stable prefix using one-item lock scopes. Conversion and JSON work
+    /// must happen on the returned owned value, never under the shared UI lock.
+    pub(crate) fn request_snapshot(shared: &std::sync::Mutex<Self>) -> Self {
+        Self::snapshot_prefix_with_observer(shared, usize::MAX, |_| {})
+    }
+
+    pub(crate) fn prefix_snapshot(shared: &std::sync::Mutex<Self>, cutoff: usize) -> Self {
+        Self::snapshot_prefix_with_observer(shared, cutoff, |_| {})
+    }
+
+    #[cfg(test)]
+    fn snapshot_with_observer(
+        shared: &std::sync::Mutex<Self>,
+        copied_item: impl FnMut(usize),
+    ) -> Self {
+        Self::snapshot_prefix_with_observer(shared, usize::MAX, copied_item)
+    }
+
+    fn snapshot_prefix_with_observer(
+        shared: &std::sync::Mutex<Self>,
+        cutoff: usize,
+        mut copied_item: impl FnMut(usize),
+    ) -> Self {
+        loop {
+            let (mut snapshot, length, version) = {
+                let conversation = shared.lock().unwrap();
+                let snapshot = Self {
+                    system_prompt_workspace: conversation.system_prompt_workspace.clone(),
+                    actual_workspace: conversation.actual_workspace.clone(),
+                    system_environment_info: conversation.system_environment_info.clone(),
+                    items: Vec::new(),
+                    delegated_task_index: conversation.delegated_task_index,
+                    accumulated_usage: conversation.accumulated_usage,
+                    unavailable_usage: conversation.unavailable_usage,
+                    recalled_memories: conversation.recalled_memories,
+                    last_request_input_tokens: conversation.last_request_input_tokens,
+                    mutation_version: conversation.mutation_version,
+                    compacted_items: conversation.compacted_items,
+                };
+                (
+                    snapshot,
+                    conversation.items.len().min(cutoff),
+                    conversation.mutation_version,
+                )
+            };
+            snapshot.items.reserve(length);
+            for index in 0..length {
+                let conversation = shared.lock().unwrap();
+                if conversation.mutation_version != version {
+                    break;
+                }
+                snapshot.items.push(conversation.items[index].clone());
+                drop(conversation);
+                copied_item(index);
+            }
+            if snapshot.items.len() == length && shared.lock().unwrap().mutation_version == version
+            {
+                return snapshot;
+            }
+        }
     }
 
     /// Build API input with an optional replacement for Programmer's default
@@ -1048,6 +1139,71 @@ mod tests {
     use async_openai::types::responses::{
         AssistantRole, FunctionToolCall, OutputMessage, OutputMessageContent, OutputTextContent,
     };
+
+    #[test]
+    fn snapshot_recaptures_rewritten_or_truncated_prefix() {
+        for truncate in [false, true] {
+            let mut conversation = Conversation::new();
+            conversation.add_meta("old", "first");
+            conversation.add_meta("old", "second");
+            let shared = std::sync::Mutex::new(conversation);
+            let mut copies = 0;
+            let snapshot = Conversation::snapshot_with_observer(&shared, |_| {
+                copies += 1;
+                if copies == 1 {
+                    let mut conversation = shared.try_lock().expect("item copy released lock");
+                    if truncate {
+                        conversation.truncate(0);
+                    } else {
+                        conversation.clear();
+                    }
+                    conversation.add_input_message(ApiMessageItem::Input(InputMessage {
+                        role: InputRole::User,
+                        content: vec![InputContent::InputText("rewritten".into())],
+                        status: None,
+                    }));
+                }
+            });
+            assert_eq!(
+                copies, 2,
+                "abandoned prefix followed by one replacement item"
+            );
+            let current = shared.lock().unwrap();
+            assert_eq!(
+                serde_json::to_vec(&snapshot.to_input_param("test", None, None, None)).unwrap(),
+                serde_json::to_vec(&current.to_input_param("test", None, None, None)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_rechecks_version_after_the_last_item() {
+        let mut conversation = Conversation::new();
+        conversation.add_meta("old", "before");
+        let shared = std::sync::Mutex::new(conversation);
+        let mut copies = 0;
+        let snapshot = Conversation::snapshot_with_observer(&shared, |_| {
+            copies += 1;
+            if copies == 1 {
+                let mut conversation = shared.try_lock().unwrap();
+                conversation.items[0] = MessageItem::Compacted {
+                    summary: "replacement".into(),
+                };
+                conversation.mutation_version += 1;
+            }
+        });
+        assert_eq!(copies, 2);
+        assert_eq!(
+            serde_json::to_vec(&snapshot.to_input_param("test", None, None, None)).unwrap(),
+            serde_json::to_vec(
+                &shared
+                    .lock()
+                    .unwrap()
+                    .to_input_param("test", None, None, None)
+            )
+            .unwrap()
+        );
+    }
 
     fn system_text(input: InputParam) -> String {
         let InputParam::Items(items) = input else {
@@ -1675,6 +1831,88 @@ mod tests {
         assert!(rendered.contains("turn 3"));
         assert!(rendered.contains("active turn"));
         assert!(!rendered.contains("turn 1"));
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_compaction_prefix_locks() {
+        let mut conversation = Conversation::new();
+        for _ in 0..2000 {
+            conversation.add_input_message(ApiMessageItem::Input(InputMessage {
+                role: InputRole::User,
+                content: vec![InputContent::InputText("x".repeat(10 * 1024).into())],
+                status: None,
+            }));
+        }
+        let shared = std::sync::Mutex::new(conversation);
+        let start = std::time::Instant::now();
+        let expected =
+            shared
+                .lock()
+                .unwrap()
+                .input_param_for_prefix(2000, "test/model", None, false);
+        eprintln!(
+            "20MB compaction old lock + conversion {:?}",
+            start.elapsed()
+        );
+        let start = std::time::Instant::now();
+        let snapshot = Conversation::prefix_snapshot(&shared, 2000);
+        let actual = snapshot.input_param_for_prefix(2000, "test/model", None, false);
+        eprintln!(
+            "20MB compaction snapshot + unlocked conversion {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            serde_json::to_vec(&expected).unwrap(),
+            serde_json::to_vec(&actual).unwrap()
+        );
+        let mut maximum = std::time::Duration::ZERO;
+        for index in 0..2000 {
+            let start = std::time::Instant::now();
+            let item = { shared.lock().unwrap().items[index].clone() };
+            maximum = maximum.max(start.elapsed());
+            std::hint::black_box(item);
+        }
+        eprintln!("20MB maximum one-item lock+clone {:?}", maximum);
+    }
+
+    #[test]
+    fn prefix_snapshot_preserves_compaction_request_bytes() {
+        let mut conversation = Conversation::new();
+        conversation.add_meta("setup", "before");
+        conversation.apply_compaction("previous summary".into());
+        conversation.add_meta("tail", "retained");
+        let shared = std::sync::Mutex::new(conversation);
+        for cutoff in 0..=4 {
+            let expected = shared.lock().unwrap().input_param_for_prefix(
+                cutoff,
+                "test/model",
+                Some("soul"),
+                false,
+            );
+            let snapshot = Conversation::prefix_snapshot(&shared, cutoff);
+            let _guard = shared.try_lock().unwrap();
+            let actual = snapshot.input_param_for_prefix(cutoff, "test/model", Some("soul"), false);
+            assert_eq!(
+                serde_json::to_vec(&expected).unwrap(),
+                serde_json::to_vec(&actual).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn archive_availability_tracks_boundary_mutations() {
+        let mut conversation = Conversation::new();
+        assert!(!conversation.has_archived_history());
+        conversation.add_meta("a", "b");
+        conversation.apply_compaction("summary".into());
+        assert!(conversation.has_archived_history());
+        conversation.truncate(1);
+        assert!(!conversation.has_archived_history());
+        conversation.apply_compaction_at(0, "summary".into());
+        assert!(conversation.has_archived_history());
+        conversation.clear();
+        assert!(!conversation.has_archived_history());
     }
 
     #[test]

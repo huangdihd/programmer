@@ -159,6 +159,27 @@ pub struct ToolOutput {
     pub approval_label: Option<String>,
 }
 
+/// Complete contents observed by an authorized successful file mutation.
+pub(crate) struct FileDiff {
+    pub path: PathBuf,
+    pub old_text: Option<String>,
+    pub new_text: String,
+}
+
+tokio::task_local! {
+    pub(crate) static FILE_DIFFS: std::sync::Mutex<Vec<FileDiff>>;
+}
+
+pub(crate) fn record_file_diff(path: &Path, old_text: Option<&str>, new_text: &str) {
+    let _ = FILE_DIFFS.try_with(|diffs| {
+        diffs.lock().unwrap().push(FileDiff {
+            path: path.to_path_buf(),
+            old_text: old_text.map(str::to_owned),
+            new_text: new_text.to_owned(),
+        });
+    });
+}
+
 /// Executes a single tool call and wraps the result as a [`ToolOutput`] ready to
 /// be sent back to the model and rendered.
 ///

@@ -17,7 +17,7 @@ struct State {
     last_attempt: Option<usize>,
 }
 
-pub(super) struct Compactor {
+pub(crate) struct Compactor {
     pub auto_tokens: u32,
     pub mandatory_tokens: u32,
     pub keep_recent_turns: usize,
@@ -63,6 +63,28 @@ impl Compactor {
         cancel: &CancellationToken,
         jsonl: bool,
     ) -> Result<bool, RunnerError> {
+        self.run_with_events(input_tokens, conversation, cancel, |phase, error| {
+            if jsonl {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema_version": 1, "type": "compaction", "phase": phase,
+                        "input_tokens": input_tokens, "model": self.model, "error": error,
+                    })
+                );
+            }
+        })
+        .await
+    }
+
+    /// Frontends receive compaction status without writing to process stdout.
+    pub(crate) async fn run_with_events(
+        &self,
+        input_tokens: u32,
+        conversation: &Arc<Mutex<Conversation>>,
+        cancel: &CancellationToken,
+        event: impl Fn(&str, Option<&str>),
+    ) -> Result<bool, RunnerError> {
         self.run_with(
             input_tokens,
             conversation,
@@ -81,17 +103,7 @@ impl Compactor {
                     .await
                     .map(|result| result.summary)
             },
-            |phase, error| {
-                if jsonl {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "schema_version": 1, "type": "compaction", "phase": phase,
-                            "input_tokens": input_tokens, "model": self.model, "error": error,
-                        })
-                    );
-                }
-            },
+            event,
         )
         .await
     }
@@ -124,7 +136,7 @@ impl Compactor {
             }
         }
         let snapshot = {
-            let conv = conversation.lock().unwrap();
+            let conv = Conversation::request_snapshot(conversation);
             // Mandatory compaction includes completed work in the active turn,
             // exactly like the TUI's suspended mandatory boundary.
             conv.compaction_cutoff(if mandatory { 0 } else { self.keep_recent_turns })

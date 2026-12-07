@@ -6,6 +6,14 @@ use super::*;
 const MEMORY_LOCK_RETRY_DELAYS_MS: [u64; 6] = [1, 2, 4, 8, 16, 32];
 const MEMORY_STORE_BUSY: &str = "memory store is busy; retry after the current writer finishes";
 
+/// Raw records only: writer-lock and pending-journal projections are never cached.
+#[derive(Default)]
+pub(crate) struct DreamHistoryCache {
+    files: std::collections::BTreeMap<PathBuf, (std::time::SystemTime, u64, DreamHistory)>,
+    #[cfg(test)]
+    parses: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DreamRunStatus {
@@ -59,7 +67,97 @@ struct Journal {
     original_history: Option<DreamHistory>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct DreamActiveBaseline {
+    schema_version: u32,
+    active_count: usize,
+}
+
 impl MemoryManager {
+    /// The caller holds the exclusive Dream lock throughout scheduling.
+    pub(super) fn active_memory_growth_due(
+        &self,
+        memories: &[MemoryEntry],
+        threshold: usize,
+    ) -> Result<bool, String> {
+        let mut due = false;
+        for scope in [MemoryScope::Global, MemoryScope::Project] {
+            let path = self.directory(scope).join("dream-active-baseline.json");
+            self.validate_storage_path(&path)?;
+            let baseline = if path.exists() {
+                let baseline: DreamActiveBaseline = read_json(&path)?;
+                if baseline.schema_version != DREAM_SCHEMA_VERSION {
+                    return Err("unsupported Dream active baseline schema".into());
+                }
+                baseline.active_count
+            } else {
+                0
+            };
+            let active = memories
+                .iter()
+                .filter(|entry| entry.scope == scope && entry.status == MemoryStatus::Active)
+                .count();
+            due |= active.saturating_sub(baseline) >= threshold.max(1);
+        }
+        Ok(due)
+    }
+
+    fn save_active_dream_baselines(&self, journal: &Journal) -> Result<(), String> {
+        for (scope, file) in [
+            (MemoryScope::Global, &journal.global),
+            (MemoryScope::Project, &journal.project),
+        ] {
+            let path = self.directory(scope).join("dream-active-baseline.json");
+            self.validate_storage_path(&path)?;
+            let baseline = DreamActiveBaseline {
+                schema_version: DREAM_SCHEMA_VERSION,
+                active_count: file
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.status == MemoryStatus::Active)
+                    .count(),
+            };
+            atomic_write_json(&path, &baseline)?;
+        }
+        Ok(())
+    }
+
+    /// The caller must hold the exclusive Dream lock. Reads retain their
+    /// immediate interruption projection; only old abandoned runs are persisted.
+    pub(super) fn persist_stale_generating_runs(&self) -> Result<usize, String> {
+        self.ensure_no_dream_transaction()?;
+        let directory = self.dream_dir().join("history");
+        self.validate_storage_path(&directory)?;
+        let files = match std::fs::read_dir(directory) {
+            Ok(files) => files,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(format!("read Dream history: {error}")),
+        };
+        let mut persisted = 0;
+        let now = now_secs();
+        for file in files {
+            let path = file.map_err(|error| error.to_string())?.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let run_id = path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .ok_or("invalid history filename")?;
+            let mut history = self.read_history_detail(run_id)?;
+            if history.status != DreamRunStatus::Generating
+                || now.saturating_sub(history.created_at) < 3600
+            {
+                continue;
+            }
+            history.status = DreamRunStatus::Interrupted;
+            history.error = Some("Generation ended without a recorded result; no Dream writer holds the lock. The cause of interruption is unknown. No plan was recorded; source inputs were not consumed by this generation.".into());
+            self.save_history(&history)?;
+            persisted += 1;
+        }
+        Ok(persisted)
+    }
+
     fn journal_path(&self) -> PathBuf {
         self.global_path
             .parent()
@@ -225,6 +323,13 @@ impl MemoryManager {
     }
 
     pub(crate) fn dream_history_detail(&self, run_id: &str) -> Result<DreamHistory, String> {
+        self.project_history(|| self.read_history_detail(run_id))
+    }
+
+    fn project_history(
+        &self,
+        read: impl FnOnce() -> Result<DreamHistory, String>,
+    ) -> Result<DreamHistory, String> {
         // Acquire before reading: a writer may finish or start between a read
         // and a later probe. Keep the shared lock until the snapshot is loaded.
         let lock_path = self
@@ -249,7 +354,7 @@ impl MemoryManager {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("open Dream writer lock: {error}")),
         };
-        let mut history = self.read_history_detail(run_id)?;
+        let mut history = read()?;
         if history.status == DreamRunStatus::Generating && reader.is_some() {
             history.status = DreamRunStatus::Interrupted;
             history.error = Some("Generation ended without a recorded result; no Dream writer holds the lock. The cause of interruption is unknown. No plan was recorded; source inputs were not consumed by this generation.".into());
@@ -277,34 +382,71 @@ impl MemoryManager {
         Ok(history)
     }
 
+    #[cfg(test)]
     pub(crate) fn dream_history_list(&self) -> Result<Vec<DreamHistory>, String> {
+        self.dream_history_list_cached(&mut DreamHistoryCache::default())
+    }
+
+    pub(crate) fn dream_history_list_cached(
+        &self,
+        cache: &mut DreamHistoryCache,
+    ) -> Result<Vec<DreamHistory>, String> {
         let journal = self.pending_journal()?;
         let directory = self.dream_dir().join("history");
         self.validate_storage_path(&directory)?;
-        let files = match std::fs::read_dir(directory) {
-            Ok(files) => files,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return match journal {
-                    Some(journal) => Ok(vec![self.dream_history_detail(&journal.history.run_id)?]),
-                    None => Ok(Vec::new()),
-                };
-            }
+        let files = match std::fs::read_dir(&directory) {
+            Ok(files) => Some(files),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.to_string()),
         };
+        let mut seen = std::collections::BTreeSet::new();
         let mut history = Vec::new();
-        for file in files {
+        for file in files.into_iter().flatten() {
             let path = file.map_err(|error| error.to_string())?.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "json")
-            {
-                let id = path
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .ok_or("invalid history filename")?;
-                history.push(self.dream_history_detail(id)?);
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
             }
+            self.validate_storage_path(&path)?;
+            let id = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .ok_or("invalid history filename")?;
+            self.history_path(id)?;
+            seen.insert(path.clone());
+            if journal
+                .as_ref()
+                .is_some_and(|journal| journal.history.run_id == id)
+            {
+                cache.files.remove(&path);
+                history.push(self.dream_history_detail(id)?);
+                continue;
+            }
+            history.push(self.project_history(|| {
+                let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+                let modified = metadata.modified().map_err(|error| error.to_string())?;
+                let length = metadata.len();
+                if let Some((previous_modified, previous_length, record)) = cache.files.get(&path)
+                    && *previous_modified == modified
+                    && *previous_length == length
+                {
+                    return Ok(record.clone());
+                }
+                let record: DreamHistory = read_json(&path)?;
+                self.validate_history(&record)?;
+                if record.run_id != id {
+                    return Err("unsupported or mismatched Dream history".into());
+                }
+                #[cfg(test)]
+                {
+                    cache.parses += 1;
+                }
+                cache
+                    .files
+                    .insert(path.clone(), (modified, length, record.clone()));
+                Ok(record)
+            })?);
         }
+        cache.files.retain(|path, _| seen.contains(path));
         if let Some(journal) = journal
             && !history
                 .iter()
@@ -443,16 +585,106 @@ impl MemoryManager {
         let before = combined(&global, &project);
         let mut outcomes = Vec::new();
         let mut applied = 0;
+        // Validate retirement before mutation so operation order cannot bypass safeguards.
         for operation in &plan.operations {
-            if plan.policy == DreamPolicy::Automatic && !automatic_operation_allowed(operation) {
-                outcomes.push("skipped: automatic policy".into());
+            if !matches!(
+                operation.action,
+                DreamAction::Supersede | DreamAction::Archive
+            ) {
                 continue;
             }
-            if apply_operation(operation, scope, &mut global, &mut project)? {
+            let id = required_text(&operation.id, "id")?;
+            if !plan.manifest_ids.contains(&id) {
+                return Err(format!("Dream retirement target outside manifest: {id}"));
+            }
+        }
+        for requested in &plan.operations {
+            if !operation_allowed(requested) {
+                outcomes.push("skipped: inferred create".into());
+                continue;
+            }
+            let mut operation = requested.clone();
+            if matches!(
+                operation.action,
+                DreamAction::Supersede | DreamAction::Archive
+            ) && let Some(entry) = before
+                .iter()
+                .find(|entry| Some(&entry.id) == operation.id.as_ref())
+                && entry.confidence == MemoryConfidence::Explicit
+                && !plan.operations.iter().any(|replacement| {
+                    matches!(replacement.action, DreamAction::Create)
+                        && operation_allowed(replacement)
+                        && replacement.supersedes.as_deref() == Some(entry.id.as_str())
+                        && replacement.scope == Some(entry.scope)
+                        && scope.is_none_or(|filter| filter == entry.scope)
+                })
+            {
+                outcomes.push("skipped: explicit memory requires replacement".into());
+                continue;
+            }
+            if matches!(operation.action, DreamAction::Create) {
+                // Validate the create contract before conversion to a partial update.
+                required_text(&operation.content, "content")?;
+                required_text(&operation.name, "name")?;
+                required_text(&operation.description, "description")?;
+                operation.kind.ok_or("Dream create requires kind")?;
+                operation.scope.ok_or("Dream create requires scope")?;
+                let duplicate = global.entries.iter().chain(&project.entries).find(|entry| {
+                    entry.status == MemoryStatus::Active
+                        && Some(entry.scope) == operation.scope
+                        && !plan.operations.iter().any(|retirement| {
+                            matches!(
+                                retirement.action,
+                                DreamAction::Supersede | DreamAction::Archive
+                            ) && retirement.id.as_deref() == Some(entry.id.as_str())
+                        })
+                        && [
+                            (&operation.name, &entry.name),
+                            (&operation.description, &entry.description),
+                        ]
+                        .iter()
+                        .any(|(requested, existing)| {
+                            requested.as_ref().is_some_and(|value| {
+                                let normalized = normalized_identity(value);
+                                !normalized.is_empty()
+                                    && normalized == normalized_identity(existing)
+                            })
+                        })
+                });
+                if let Some(entry) = duplicate {
+                    operation.action = DreamAction::Update;
+                    operation.id = Some(entry.id.clone());
+                }
+            }
+            if apply_operation(&operation, scope, &mut global, &mut project)? {
                 applied += 1;
                 outcomes.push("applied".into());
             } else {
                 outcomes.push("no-op: scope, duplicate, or missing target".into());
+            }
+        }
+        // A replacement must actually exist after filtering and deduplication.
+        // Fail before journaling rather than retiring explicit knowledge alone.
+        for entry in &before {
+            if entry.confidence != MemoryConfidence::Explicit
+                || entry.status != MemoryStatus::Active
+            {
+                continue;
+            }
+            let entries = || global.entries.iter().chain(&project.entries);
+            let retired =
+                entries().any(|after| after.id == entry.id && after.status != MemoryStatus::Active);
+            if retired
+                && !entries().any(|after| {
+                    after.status == MemoryStatus::Active
+                        && after.supersedes.as_deref() == Some(entry.id.as_str())
+                        && !before.iter().any(|old| old.id == after.id)
+                })
+            {
+                return Err(format!(
+                    "explicit memory replacement was not created: {}",
+                    entry.id
+                ));
             }
         }
         let sources = match previous {
@@ -517,6 +749,8 @@ impl MemoryManager {
                 .iter()
                 .filter(|outcome| outcome.as_str() == "applied")
                 .count();
+            // Use the journal target so crash recovery reproduces the same baseline.
+            self.save_active_dream_baselines(journal)?;
             finish_applied_plan(self, plan, &mut state, applied)?;
         }
         std::fs::remove_file(self.journal_path()).map_err(|error| error.to_string())?;
@@ -720,6 +954,138 @@ pub(super) fn sync_directory(path: &Path) -> Result<(), String> {
 mod tests {
     use super::super::tests::{create_operation, manager, plan};
     use super::*;
+
+    #[test]
+    fn old_generating_runs_are_persisted_without_consuming_sources() {
+        let manager = manager();
+        manager
+            .enqueue_dream("session", "Keep source input")
+            .unwrap();
+        let _lock = manager.acquire_dream_lock().unwrap().unwrap();
+        let pending = manager.load_pending().unwrap();
+        let old_id = manager.record_generation_start(&pending).unwrap();
+        let recent_id = manager.record_generation_start(&pending).unwrap();
+        let mut old = manager.read_history_detail(&old_id).unwrap();
+        old.created_at = now_secs().saturating_sub(3601);
+        manager.save_history(&old).unwrap();
+        assert_eq!(manager.persist_stale_generating_runs().unwrap(), 1);
+        assert_eq!(
+            manager.read_history_detail(&old_id).unwrap().status,
+            DreamRunStatus::Interrupted
+        );
+        assert_eq!(
+            manager.read_history_detail(&recent_id).unwrap().status,
+            DreamRunStatus::Generating
+        );
+        assert_eq!(manager.persist_stale_generating_runs().unwrap(), 0);
+        assert_eq!(manager.pending_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn history_cache_tracks_files_and_reuses_parses() {
+        let manager = manager();
+        let mut cache = DreamHistoryCache::default();
+        let first = plan(vec![]);
+        manager.record_preview(&first, &[]).unwrap();
+        assert_eq!(
+            manager.dream_history_list_cached(&mut cache).unwrap().len(),
+            1
+        );
+        manager.dream_history_list_cached(&mut cache).unwrap();
+        assert_eq!(cache.parses, 1);
+        let mut record = manager.dream_history_detail(&first.run_id).unwrap();
+        record.error = Some("changed length".into());
+        manager.save_history(&record).unwrap();
+        assert_eq!(
+            manager.dream_history_list_cached(&mut cache).unwrap()[0]
+                .error
+                .as_deref(),
+            Some("changed length")
+        );
+        assert_eq!(cache.parses, 2);
+        let second = plan(vec![]);
+        manager.record_preview(&second, &[]).unwrap();
+        assert_eq!(
+            manager.dream_history_list_cached(&mut cache).unwrap().len(),
+            2
+        );
+        assert_eq!(cache.parses, 3);
+        std::fs::remove_file(manager.history_path(&first.run_id).unwrap()).unwrap();
+        let records = manager.dream_history_list_cached(&mut cache).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].run_id, second.run_id);
+        assert_eq!(cache.files.len(), 1);
+        assert_eq!(cache.parses, 3);
+    }
+
+    #[test]
+    fn history_cache_rechecks_writer_and_pending_journal() {
+        let manager = manager();
+        let mut cache = DreamHistoryCache::default();
+        let writer = manager.acquire_dream_lock().unwrap().unwrap();
+        let run_id = manager.record_generation_start(&[]).unwrap();
+        assert_eq!(
+            manager.dream_history_list_cached(&mut cache).unwrap()[0].status,
+            DreamRunStatus::Generating
+        );
+        drop(writer);
+        assert_eq!(
+            manager.dream_history_list_cached(&mut cache).unwrap()[0].status,
+            DreamRunStatus::Interrupted
+        );
+        assert_eq!(cache.parses, 1);
+        let mut history = manager.read_history_detail(&run_id).unwrap();
+        let mut pending_plan = plan(vec![]);
+        pending_plan.run_id = run_id.clone();
+        history.plan = Some(pending_plan);
+        history.status = DreamRunStatus::Applied;
+        let journal = Journal {
+            schema_version: DREAM_SCHEMA_VERSION,
+            project_path: manager.project_path.clone(),
+            global: manager.load(MemoryScope::Global).unwrap(),
+            project: manager.load(MemoryScope::Project).unwrap(),
+            history,
+            consume_queue: true,
+            original_history: None,
+        };
+        std::fs::write(
+            manager.journal_path(),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manager.dream_history_list_cached(&mut cache).unwrap()[0].status,
+            DreamRunStatus::Incomplete
+        );
+        std::fs::remove_file(manager.history_path(&run_id).unwrap()).unwrap();
+        let records = manager.dream_history_list_cached(&mut cache).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].run_id, run_id);
+        assert_eq!(records[0].status, DreamRunStatus::Incomplete);
+    }
+
+    #[test]
+    fn active_growth_baseline_advances_only_after_successful_apply() {
+        let manager = manager();
+        manager
+            .remember(
+                MemoryScope::Global,
+                MemoryKind::Convention,
+                "Use explicit error handling".into(),
+                vec![],
+            )
+            .unwrap();
+        let _lock = manager.acquire_dream_lock().unwrap().unwrap();
+        let memories = manager.list_unlocked(None).unwrap();
+        assert!(manager.active_memory_growth_due(&memories, 1).unwrap());
+        assert!(!manager.active_memory_growth_due(&memories, 2).unwrap());
+        let plan = plan(vec![]);
+        manager.record_preview(&plan, &[]).unwrap();
+        assert!(manager.active_memory_growth_due(&memories, 1).unwrap());
+        manager.apply_plan(&plan, None).unwrap();
+        assert!(!manager.active_memory_growth_due(&memories, 1).unwrap());
+        assert!(!manager.active_memory_growth_due(&[], 0).unwrap());
+    }
 
     #[test]
     fn abandoned_generation_is_interrupted_only_after_writer_lock_is_released() {

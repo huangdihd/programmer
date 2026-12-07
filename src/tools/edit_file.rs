@@ -166,6 +166,7 @@ pub(crate) async fn run_with_security_scope(
     match tokio::fs::write(&path, &updated).await {
         Ok(()) => {
             security.record_read_scoped(scope, &path, updated.as_bytes());
+            super::record_file_diff(&path, Some(&contents), &updated);
             Ok(format!(
                 "edited {display_path} ({replacements} replacement(s))"
             ))

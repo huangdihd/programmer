@@ -232,6 +232,8 @@ impl From<SerializableMessageItem> for MessageItem {
 // Session manager
 // ---------------------------------------------------------------------------
 
+mod metadata;
+
 /// Lightweight summary of a saved session (for listing / the picker).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SessionMeta {
@@ -380,6 +382,7 @@ impl std::fmt::Display for SessionLoadError {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct SessionManager {
     sessions_dir: PathBuf,
 }
@@ -420,11 +423,8 @@ impl SessionManager {
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
             }
-            // Quick-read: only parse the metadata fields, not the items.
-            if let Ok(bytes) = std::fs::read(&path)
-                && let Ok(s) = serde_json::from_slice::<SessionMeta>(&bytes)
-            {
-                sessions.push(s);
+            if let Ok(Some(metadata)) = self.read_metadata(&path) {
+                sessions.push(metadata.into_session());
             }
         }
         sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
@@ -433,10 +433,14 @@ impl SessionManager {
 
     /// Create a brand-new session with a random UUID.
     pub(crate) fn create(&self) -> SessionSnapshot {
+        let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.create_in(&workspace)
+    }
+
+    pub(crate) fn create_in(&self, workspace: &std::path::Path) -> SessionSnapshot {
         let uuid = uuid_v4();
         let now = now_secs();
-        let working_dir =
-            std::env::current_dir().map_or_else(|_| ".".to_string(), |p| p.display().to_string());
+        let working_dir = workspace.display().to_string();
         SessionSnapshot {
             uuid,
             title: String::new(),
@@ -495,14 +499,29 @@ impl SessionManager {
         std::fs::write(&tmp, &json).map_err(|e| format!("write: {e}"))?;
         std::fs::rename(&tmp, &path).map_err(|e| format!("rename: {e}"))?;
         session.updated_at = snapshot.updated_at;
+        self.cache_saved_metadata(&snapshot);
         Ok(())
     }
 
-    /// Delete a session file.
+    pub(crate) fn images_directory(&self, uuid: &str) -> PathBuf {
+        self.sessions_dir
+            .with_file_name("session-images")
+            .join(uuid)
+    }
+
+    /// Delete a session file and its owned images. Forks retain source paths.
     pub(crate) fn delete(&self, uuid: &str) -> Result<(), String> {
+        let images = self.images_directory(uuid);
+        if images.exists() {
+            std::fs::remove_dir_all(&images).map_err(|error| format!("delete images: {error}"))?;
+        }
         let path = self.session_path(uuid);
         if path.exists() {
             std::fs::remove_file(&path).map_err(|e| format!("delete: {e}"))?;
+        }
+        let metadata = path.with_extension("meta");
+        if metadata.exists() {
+            std::fs::remove_file(metadata).map_err(|e| format!("delete: {e}"))?;
         }
         Ok(())
     }
@@ -713,63 +732,53 @@ struct PickerAreas {
     cancel_delete: ratatui::layout::Rect,
 }
 
-fn picker_areas(area: ratatui::layout::Rect) -> PickerAreas {
-    use ratatui::layout::{Constraint, Direction, Layout};
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(3),
-            Constraint::Length(2),
+fn picker_modal(confirmation: bool) -> crate::ui::components::modal::Modal {
+    use crate::ui::components::modal::Modal;
+    let modal = Modal::new("Saved sessions").close_hint("Esc quit");
+    if confirmation {
+        modal.hints([("y", "yes"), ("n", "cancel")])
+    } else {
+        modal.hints([
+            ("↑↓/wheel", "navigate"),
+            ("Enter", "resume"),
+            ("n", "new"),
+            ("d", "delete"),
+            ("f", "current dir"),
+            ("q/Esc", "quit"),
         ])
-        .split(area);
-    let title = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(24), Constraint::Length(24)])
-        .split(chunks[0]);
-    let footer = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(13),
-            Constraint::Length(13),
-            Constraint::Length(6),
-            Constraint::Length(9),
-            Constraint::Length(14),
-            Constraint::Length(11),
-            Constraint::Min(0),
-        ])
-        .split(chunks[2]);
-    let confirmation = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(30),
-            Constraint::Length(6),
-            Constraint::Length(9),
-            Constraint::Min(0),
-        ])
-        .split(chunks[2]);
+    }
+}
 
-    let first_line = |area: ratatui::layout::Rect| {
-        ratatui::layout::Rect::new(area.x, area.y, area.width, area.height.min(1))
-    };
-    let title_filter = ratatui::layout::Rect::new(
-        title[1].right().saturating_sub(18),
-        title[1].y,
-        title[1].width.min(18),
-        title[1].height.min(1),
-    );
-
+fn picker_areas(
+    area: ratatui::layout::Rect,
+    modal: &crate::ui::components::modal::Modal,
+    confirmation: bool,
+) -> PickerAreas {
+    use ratatui::layout::Rect;
+    let layout = modal.layout(area);
+    let hints = modal.hint_areas(area);
+    let empty = Rect::default();
+    let hint = |index| hints.get(index).copied().unwrap_or(empty);
     PickerAreas {
-        list: chunks[1],
-        filter: title_filter,
-        filter_footer: first_line(footer[4]),
-        resume: first_line(footer[1]),
-        new_session: first_line(footer[2]),
-        delete: first_line(footer[3]),
-        quit: first_line(footer[5]),
-        confirm_delete: first_line(confirmation[1]),
-        cancel_delete: first_line(confirmation[2]),
+        list: Rect::new(
+            layout.body.x,
+            layout.body.y.saturating_add(1),
+            layout.body.width,
+            layout.body.height.saturating_sub(1),
+        ),
+        filter: Rect::new(
+            layout.body.x,
+            layout.body.y,
+            layout.body.width,
+            layout.body.height.min(1),
+        ),
+        filter_footer: if confirmation { empty } else { hint(4) },
+        resume: if confirmation { empty } else { hint(1) },
+        new_session: if confirmation { empty } else { hint(2) },
+        delete: if confirmation { empty } else { hint(3) },
+        quit: if confirmation { empty } else { hint(5) },
+        confirm_delete: if confirmation { hint(0) } else { empty },
+        cancel_delete: if confirmation { hint(1) } else { empty },
     }
 }
 
@@ -784,9 +793,7 @@ fn picker_session_at(
     column: u16,
     row: u16,
 ) -> Option<usize> {
-    let inner = ratatui::widgets::Block::default()
-        .borders(ratatui::widgets::Borders::ALL)
-        .inner(area);
+    let inner = area;
     if !picker_rect_contains(inner, column, row) {
         return None;
     }
@@ -865,6 +872,58 @@ fn picker_interaction_style(
     }
 }
 
+fn loading_exit_requested(event: crossterm::event::Event) -> bool {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press
+        && (key.code == KeyCode::Esc
+            || key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)))
+}
+
+/// Display the loading state before legacy archives are scanned on a worker.
+pub(crate) fn load_picker_sessions(manager: &SessionManager) -> Result<Vec<SessionMeta>, String> {
+    use crossterm::{event, execute, terminal};
+    use ratatui::{Terminal, backend::CrosstermBackend, widgets::Paragraph};
+    let manager = manager.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(manager.list_all());
+    });
+    struct TerminalGuard;
+    impl Drop for TerminalGuard {
+        fn drop(&mut self) {
+            let _ = execute!(std::io::stdout(), terminal::LeaveAlternateScreen);
+            let _ = terminal::disable_raw_mode();
+        }
+    }
+    terminal::enable_raw_mode().map_err(|error| error.to_string())?;
+    let _guard = TerminalGuard;
+    execute!(std::io::stdout(), terminal::EnterAlternateScreen)
+        .map_err(|error| error.to_string())?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))
+        .map_err(|error| error.to_string())?;
+    loop {
+        terminal
+            .draw(|frame| frame.render_widget(Paragraph::new("Loading sessions…"), frame.area()))
+            .map_err(|error| error.to_string())?;
+        match receiver.try_recv() {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err("Session loader disconnected".into());
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        if event::poll(std::time::Duration::from_millis(16)).map_err(|error| error.to_string())?
+            && loading_exit_requested(event::read().map_err(|error| error.to_string())?)
+        {
+            // process::exit skips destructors: restore the terminal explicitly,
+            // and do not join a worker that may still be scanning a large archive.
+            drop(terminal);
+            drop(_guard);
+            std::process::exit(0);
+        }
+    }
+}
+
 /// Show a ratatui TUI list of sessions and let the user pick one with arrow keys or the mouse.
 /// Runs its own terminal setup/teardown; the main app will re-init the terminal.
 /// Returns the chosen UUID, or `None` if the user chose "new session".
@@ -882,10 +941,9 @@ pub(crate) fn pick_session(sessions: &[SessionMeta], mgr: &SessionManager) -> Op
         EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
     };
     use ratatui::backend::CrosstermBackend;
-    use ratatui::layout::{Constraint, Direction, Layout};
     use ratatui::style::{Modifier, Style};
     use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+    use ratatui::widgets::{List, ListItem, ListState, Paragraph};
     use ratatui::{Frame, Terminal};
     use std::io;
 
@@ -935,35 +993,24 @@ pub(crate) fn pick_session(sessions: &[SessionMeta], mgr: &SessionManager) -> Op
             let _ = terminal.draw(|f: &mut Frame| {
                 let area = f.area();
                 rendered_area = area;
-                let areas = picker_areas(area);
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(2),
-                        Constraint::Min(3),
-                        Constraint::Length(2),
-                    ])
-                    .split(area);
-                let title_chunks = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Min(24), Constraint::Length(24)])
-                    .split(chunks[0]);
-
-                let title = Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        "📂  Saved sessions",
-                        Style::default().fg(palette::CYAN).bold(),
-                    ),
-                    Span::styled(
-                        format!(
-                            "  ({} of {}, newest first)",
-                            sessions.len(),
-                            all_sessions.len()
-                        ),
-                        Style::default().fg(palette::MUTED).italic(),
-                    ),
-                ]));
-                f.render_widget(title, title_chunks[0]);
+                let mut modal = picker_modal(confirm_uuid.is_some()).subtitle(format!(
+                    "{} of {}, newest first",
+                    sessions.len(),
+                    all_sessions.len()
+                ));
+                if quit_requested_at.is_some() {
+                    modal = modal.notice(Line::styled(
+                        "! Press Ctrl+C again within 2 seconds to exit.",
+                        Style::default().fg(palette::YELLOW),
+                    ));
+                } else if let Some(uuid) = &confirm_uuid {
+                    modal = modal.notice(Line::styled(
+                        format!("! Delete session {}?", &uuid[..uuid.floor_char_boundary(8)]),
+                        Style::default().fg(palette::YELLOW),
+                    ));
+                }
+                modal.render(area, f.buffer_mut());
+                let areas = picker_areas(area, &modal, confirm_uuid.is_some());
                 let filter_label = if filter_working_dir {
                     "f current dir: ON"
                 } else {
@@ -984,7 +1031,7 @@ pub(crate) fn pick_session(sessions: &[SessionMeta], mgr: &SessionManager) -> Op
                         )),
                 ))
                 .alignment(ratatui::layout::Alignment::Right);
-                f.render_widget(filter, title_chunks[1]);
+                f.render_widget(filter, areas.filter);
 
                 let selected_target = list_state.selected().map(PickerPointerTarget::Session);
                 let highlight_background = if pointer.pressed.as_ref() == selected_target.as_ref() {
@@ -994,8 +1041,7 @@ pub(crate) fn pick_session(sessions: &[SessionMeta], mgr: &SessionManager) -> Op
                 } else {
                     role::SELECTION_BG
                 };
-                let highlight_style = Style::default()
-                    .fg(role::SELECTION_TEXT)
+                let highlight_style = crate::ui::components::modal::selected_style()
                     .bg(highlight_background)
                     .add_modifier(Modifier::BOLD);
 
@@ -1039,133 +1085,9 @@ pub(crate) fn pick_session(sessions: &[SessionMeta], mgr: &SessionManager) -> Op
                     .collect();
 
                 let list = List::new(items)
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(role::BORDER)),
-                    )
                     .highlight_style(highlight_style)
-                    .highlight_symbol("❯ ");
-                f.render_stateful_widget(list, chunks[1], &mut list_state);
-
-                if quit_requested_at.is_some() {
-                    let warning = Span::styled(
-                        " Press Ctrl+C again within 2 seconds to exit.",
-                        Style::default().fg(palette::YELLOW).bold(),
-                    );
-                    f.render_widget(Paragraph::new(warning), chunks[2]);
-                } else if let Some(ref uuid) = confirm_uuid {
-                    let short = &uuid[..uuid.floor_char_boundary(8)];
-                    let confirmation = Layout::default()
-                        .direction(Direction::Horizontal)
-                        .constraints([
-                            Constraint::Length(30),
-                            Constraint::Length(6),
-                            Constraint::Length(9),
-                            Constraint::Min(0),
-                        ])
-                        .split(chunks[2]);
-                    f.render_widget(
-                        Paragraph::new(Span::styled(
-                            format!(" Delete session {}?", short),
-                            Style::default().fg(palette::YELLOW).bold(),
-                        )),
-                        confirmation[0],
-                    );
-                    f.render_widget(
-                        Paragraph::new(Span::styled(
-                            " y yes",
-                            Style::default().fg(palette::RED).bold().patch(
-                                picker_interaction_style(
-                                    &pointer,
-                                    &PickerPointerTarget::ConfirmDelete,
-                                ),
-                            ),
-                        )),
-                        areas.confirm_delete,
-                    );
-                    f.render_widget(
-                        Paragraph::new(Span::styled(
-                            " n cancel",
-                            Style::default().fg(palette::GREEN).bold().patch(
-                                picker_interaction_style(
-                                    &pointer,
-                                    &PickerPointerTarget::CancelDelete,
-                                ),
-                            ),
-                        )),
-                        areas.cancel_delete,
-                    );
-                } else {
-                    let footer = Layout::default()
-                        .direction(Direction::Horizontal)
-                        .constraints([
-                            Constraint::Length(13),
-                            Constraint::Length(13),
-                            Constraint::Length(6),
-                            Constraint::Length(9),
-                            Constraint::Length(14),
-                            Constraint::Length(11),
-                            Constraint::Min(0),
-                        ])
-                        .split(chunks[2]);
-                    f.render_widget(
-                        Paragraph::new(Span::styled(
-                            " ↑↓/wheel",
-                            Style::default().fg(palette::MUTED),
-                        )),
-                        footer[0],
-                    );
-                    for (area, label, target, color) in [
-                        (
-                            areas.resume,
-                            " Enter resume",
-                            PickerPointerTarget::Resume,
-                            palette::CYAN,
-                        ),
-                        (
-                            areas.new_session,
-                            " n new",
-                            PickerPointerTarget::NewSession,
-                            palette::CYAN,
-                        ),
-                        (
-                            areas.delete,
-                            " d delete",
-                            PickerPointerTarget::Delete,
-                            palette::RED,
-                        ),
-                        (
-                            areas.quit,
-                            " q/Esc quit",
-                            PickerPointerTarget::Quit,
-                            palette::CYAN,
-                        ),
-                    ] {
-                        if label.is_empty() {
-                            continue;
-                        }
-                        f.render_widget(
-                            Paragraph::new(Span::styled(
-                                label,
-                                Style::default()
-                                    .fg(color)
-                                    .bold()
-                                    .patch(picker_interaction_style(&pointer, &target)),
-                            )),
-                            area,
-                        );
-                    }
-                    f.render_widget(
-                        Paragraph::new(Span::styled(
-                            " f current dir",
-                            Style::default().fg(palette::CYAN).bold().patch(
-                                picker_interaction_style(&pointer, &PickerPointerTarget::Filter),
-                            ),
-                        )),
-                        areas.filter_footer,
-                    );
-                }
+                    .highlight_symbol(crate::ui::components::modal::LIST_MARKER);
+                f.render_stateful_widget(list, areas.list, &mut list_state);
 
                 crate::ui::theme::apply(
                     crate::ui::theme::Theme::Auto.effective(),
@@ -1193,7 +1115,11 @@ pub(crate) fn pick_session(sessions: &[SessionMeta], mgr: &SessionManager) -> Op
                     Some((key.code, key.modifiers))
                 }
                 CEvent::Mouse(mouse) => {
-                    let areas = picker_areas(rendered_area);
+                    let mut modal = picker_modal(confirm_uuid.is_some());
+                    if confirm_uuid.is_some() || quit_requested_at.is_some() {
+                        modal = modal.notice(Line::default());
+                    }
+                    let areas = picker_areas(rendered_area, &modal, confirm_uuid.is_some());
                     let target = picker_pointer_target(
                         areas,
                         list_state.offset(),
@@ -1421,6 +1347,59 @@ pub(crate) fn truncate_first_line(s: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_accepts_only_escape_and_control_c_presses() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        for (code, modifiers, expected) in [
+            (KeyCode::Esc, KeyModifiers::NONE, true),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL, true),
+            (KeyCode::Char('c'), KeyModifiers::NONE, false),
+            (KeyCode::Char('q'), KeyModifiers::NONE, false),
+            (KeyCode::Enter, KeyModifiers::NONE, false),
+        ] {
+            assert_eq!(
+                loading_exit_requested(Event::Key(KeyEvent::new(code, modifiers))),
+                expected
+            );
+            assert!(!loading_exit_requested(Event::Key(
+                KeyEvent::new_with_kind(code, modifiers, KeyEventKind::Release)
+            )));
+        }
+        assert!(!loading_exit_requested(Event::Resize(80, 24)));
+    }
+
+    #[test]
+    fn listing_preserves_metadata_and_skips_invalid_archives() {
+        let directory = PathBuf::from("target").join(format!("step3-list-{}", uuid_v4()));
+        let manager = SessionManager::for_test(directory.join("sessions"));
+        let mut session = manager.create();
+        session.title = "title".into();
+        session.first_message = "first".into();
+        session.working_dir = "/workspace".into();
+        session.message_count = 42;
+        session.headless_pending = Some(serde_json::json!({"message": "pending"}));
+        manager.save(&mut session).unwrap();
+        std::fs::write(manager.session_path("invalid"), b"{broken").unwrap();
+        let listed = manager.list_all().unwrap();
+        assert_eq!(listed.len(), 1);
+        let expected: SessionMeta =
+            serde_json::from_value(serde_json::to_value(&session).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&listed[0]).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(
+            manager
+                .load(&session.uuid)
+                .unwrap()
+                .unwrap()
+                .headless_pending,
+            session.headless_pending
+        );
+        manager.delete(&session.uuid).unwrap();
+        assert!(manager.list_all().unwrap().is_empty());
+    }
 
     #[test]
     fn persistence_load_distinguishes_missing_read_and_parse_without_mutation() {
@@ -1653,11 +1632,55 @@ mod tests {
     }
 
     #[test]
+    fn picker_renders_modal_title_selection_and_all_hints() {
+        use crate::ui::components::modal::{LIST_MARKER, selected_style};
+        use ratatui::{
+            buffer::Buffer,
+            layout::Rect,
+            widgets::{List, ListState, StatefulWidget},
+        };
+        let area = Rect::new(0, 0, 140, 30);
+        let modal = picker_modal(false);
+        let mut buffer = Buffer::empty(area);
+        let layout = modal.render(area, &mut buffer);
+        let areas = picker_areas(area, &modal, false);
+        List::new(["Saved conversation"])
+            .highlight_symbol(LIST_MARKER)
+            .highlight_style(selected_style())
+            .render(
+                areas.list,
+                &mut buffer,
+                &mut ListState::default().with_selected(Some(0)),
+            );
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        for expected in [
+            "Saved sessions",
+            LIST_MARKER,
+            "↑↓/wheel",
+            "Enter resume",
+            "n new",
+            "d delete",
+            "f current dir",
+            "q/Esc quit",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+        assert_eq!(buffer[(layout.header.x, layout.header.y)].symbol(), "S");
+        let confirmation = picker_modal(true);
+        confirmation.render(area, &mut buffer);
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("y yes"));
+        assert!(text.contains("n cancel"));
+    }
+
+    #[test]
     fn picker_hit_tests_both_lines_of_visible_session_rows() {
-        let areas = picker_areas(ratatui::layout::Rect::new(0, 0, 100, 20));
-        let inner = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .inner(areas.list);
+        let areas = picker_areas(
+            ratatui::layout::Rect::new(0, 0, 100, 20),
+            &picker_modal(false),
+            false,
+        );
+        let inner = areas.list;
 
         assert_eq!(
             picker_pointer_target(areas, 2, 8, false, false, inner.x + 1, inner.y),
@@ -1704,7 +1727,11 @@ mod tests {
 
     #[test]
     fn picker_confirmation_exposes_only_safe_confirmation_controls() {
-        let areas = picker_areas(ratatui::layout::Rect::new(0, 0, 100, 20));
+        let areas = picker_areas(
+            ratatui::layout::Rect::new(0, 0, 100, 20),
+            &picker_modal(true),
+            true,
+        );
         assert_eq!(
             picker_pointer_target(
                 areas,

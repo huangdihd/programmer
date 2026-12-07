@@ -191,6 +191,10 @@ pub(crate) struct CancelState {
     pub(crate) response_started: bool,
     /// Emit interruption metadata only after the runner has paired its outputs.
     pub(crate) interruption_note_pending: bool,
+    /// Set when the user cancels; the operation's terminal event shows
+    /// `Cancelled` once it has actually stopped (the status bar says
+    /// `Cancelling` meanwhile).
+    pub(crate) cancel_notice_pending: bool,
     /// Original editable draft for a user request, retained until completion
     /// so an early cancellation can put it back in the input.
     pub(crate) active_user_request: Option<ActiveUserRequest>,
@@ -361,14 +365,29 @@ impl TaskNotificationState {
 /// Interactive surface currently under or held by the pointer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PointerTarget {
-    Sidebar { row: u16 },
+    /// `segment` tells apart the side-by-side buttons of a navigation row
+    /// (Status/Details, providers/skills/MCP); it is 0 on every other row.
+    Sidebar {
+        row: u16,
+        segment: u8,
+    },
     SidebarResize,
     Footer(crate::ui::components::footer::footer::FooterTarget),
-    Completion { index: usize },
-    Todo { index: usize },
-    Question { index: usize },
-    Approval { index: usize },
-    Plan { index: usize },
+    Completion {
+        index: usize,
+    },
+    Todo {
+        index: usize,
+    },
+    Question {
+        index: usize,
+    },
+    Approval {
+        index: usize,
+    },
+    Plan {
+        index: usize,
+    },
 }
 
 /// Presentation state grouped without changing component or conversation ownership.
@@ -385,6 +404,7 @@ pub struct UiState<'a> {
     pub footer: Footer,
     /// Full-screen provider management panel, when open.
     pub provider_panel: Option<ProviderPanel>,
+    pub(crate) model_panel: Option<crate::ui::components::model_panel::ModelPanel>,
     /// Full-screen skills management panel, when open.
     pub skills_panel: Option<SkillsPanel>,
     /// Full-screen MCP server management panel, when open.
@@ -485,6 +505,10 @@ impl UiState<'_> {
     pub(crate) fn interaction_animation_active(&self) -> bool {
         self.pointer_animation.active()
             || self.conversation_panel.interaction_animation_active()
+            || self
+                .model_panel
+                .as_ref()
+                .is_some_and(|panel| panel.interaction_animation_active())
             || self
                 .question_panel
                 .as_ref()
@@ -744,6 +768,7 @@ impl App<'_> {
                 image_viewer: None,
                 footer: Footer::new(),
                 provider_panel: open_provider_panel.then(ProviderPanel::new),
+                model_panel: None,
                 skills_panel: None,
                 mcp_panel: None,
                 diagnostics_panel: None,
@@ -813,6 +838,7 @@ impl App<'_> {
                     stream_retrying: Arc::new(AtomicBool::new(false)),
                     response_started: false,
                     interruption_note_pending: false,
+                    cancel_notice_pending: false,
                     active_user_request: None,
                 },
                 session: SessionState {
@@ -1032,8 +1058,7 @@ impl App<'_> {
             skill_registry: self.agent_loop.skill_registry.clone(),
             skill_prompt: self.agent_loop.skill_registry.catalog_prompt(),
             approval_label: format!(
-                "{} approved by {} mode (sub-agent)",
-                self.agent_loop.session.work_mode.icon(),
+                "approved by {} mode (sub-agent)",
                 self.agent_loop.session.work_mode.label()
             ),
             checkpoint: self.checkpoint_recorder(),
@@ -1561,6 +1586,7 @@ mod tests {
         app.agent_loop.session.mgr = Some(manager);
         assert!(app.agent_loop.session.dirty);
         super::session::flush_if_dirty(&mut app);
+        super::session::collect_save(&mut app, true);
         assert!(!app.agent_loop.session.dirty);
         let saved = app
             .agent_loop

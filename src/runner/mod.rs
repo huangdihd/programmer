@@ -26,6 +26,7 @@ pub(crate) mod assembly;
 pub(crate) mod classify;
 pub(crate) mod hooks;
 pub(crate) mod request;
+pub(crate) mod runtime_assembly;
 pub(crate) mod stream;
 pub(crate) mod surface;
 mod suspension;
@@ -280,10 +281,13 @@ fn spawn_memory_association(
     context: String,
     query: String,
     excluded: std::collections::HashSet<String>,
+    workspace: std::path::PathBuf,
 ) -> MemoryAssociationTask {
     MemoryAssociationTask {
         handle: Some(tokio::spawn(async move {
-            model.associate(&context, &query, &excluded).await
+            model
+                .associate_in(&context, &query, &excluded, &workspace)
+                .await
         })),
     }
 }
@@ -422,11 +426,19 @@ impl TurnRunner {
         unmatched
     }
 
+    #[cfg(test)]
     pub(crate) fn available_tools(&self) -> Vec<async_openai::types::responses::Tool> {
+        self.available_tools_from(&self.tools)
+    }
+
+    fn available_tools_from(
+        &self,
+        tools: &crate::tools::provider::ToolRegistry,
+    ) -> Vec<async_openai::types::responses::Tool> {
         if self.team_inbox.as_ref().is_none_or(|(manager, id)| {
             id.is_none_or(|id| manager.current_tool_filter(id).is_none())
         }) {
-            return self.tool_filter.select(self.tools.tools());
+            return self.tool_filter.select(tools.tools());
         }
         let filter = self
             .step_tool_filter
@@ -434,7 +446,7 @@ impl TurnRunner {
             .unwrap()
             .clone()
             .unwrap_or_else(|| self.tool_filter.clone());
-        self.tools
+        tools
             .tools()
             .into_iter()
             .filter(|tool| match tool {
@@ -470,7 +482,19 @@ impl TurnRunner {
         cancel: &CancellationToken,
         surface: &dyn AgentSurface,
     ) -> Result<TurnResult, RunnerError> {
-        self.run_turn_inner(conversation, cancel, surface, None)
+        self.run_turn_inner(conversation, cancel, surface, None, None)
+            .await
+    }
+
+    /// Snapshot frontend updates before each model request, never mid-tool batch.
+    pub(crate) async fn run_turn_with_boundary(
+        &self,
+        conversation: &Mutex<Conversation>,
+        cancel: &CancellationToken,
+        surface: &dyn AgentSurface,
+        boundary: &mut (dyn FnMut() -> Arc<crate::tools::provider::ToolRegistry> + Send),
+    ) -> Result<TurnResult, RunnerError> {
+        self.run_turn_inner(conversation, cancel, surface, None, Some(boundary))
             .await
     }
 
@@ -483,8 +507,14 @@ impl TurnRunner {
         checkpoint: RunnerCheckpoint,
         answer: String,
     ) -> Result<TurnResult, RunnerError> {
-        self.run_turn_inner(conversation, cancel, surface, Some((checkpoint, answer)))
-            .await
+        self.run_turn_inner(
+            conversation,
+            cancel,
+            surface,
+            Some((checkpoint, answer)),
+            None,
+        )
+        .await
     }
 
     async fn run_turn_inner(
@@ -493,6 +523,9 @@ impl TurnRunner {
         cancel: &CancellationToken,
         surface: &dyn AgentSurface,
         resume: Option<(RunnerCheckpoint, String)>,
+        mut boundary: Option<
+            &mut (dyn FnMut() -> Arc<crate::tools::provider::ToolRegistry> + Send),
+        >,
     ) -> Result<TurnResult, RunnerError> {
         if resume.is_none() {
             conversation.lock().unwrap().recalled_memories = Some(0);
@@ -514,11 +547,13 @@ impl TurnRunner {
             .filter(|_| resume.is_none())
             .and_then(|memory_model| {
                 association_context(conversation).map(|(context, query)| {
+                    let conversation = conversation.lock().unwrap();
                     spawn_memory_association(
                         memory_model.clone(),
                         context,
                         query,
-                        conversation.lock().unwrap().context_memory_ids(),
+                        conversation.context_memory_ids(),
+                        conversation.workspace().to_path_buf(),
                     )
                 })
             });
@@ -605,6 +640,9 @@ impl TurnRunner {
                     );
                 }
             }
+            let tools = boundary
+                .as_mut()
+                .map_or_else(|| self.tools.clone(), |boundary| boundary());
             let skill_prompt = surface.skill_prompt();
             let req = {
                 let ctx = request::SystemContext {
@@ -616,8 +654,13 @@ impl TurnRunner {
                     vision_enabled: self.vision_enabled,
                     thinking_level: self.thinking_level,
                 };
-                let conv = conversation.lock().unwrap();
-                request::build_request(&conv, &ctx, self.model_name.clone(), self.available_tools())
+                let snapshot = Conversation::request_snapshot(conversation);
+                request::build_request(
+                    &snapshot,
+                    &ctx,
+                    self.model_name.clone(),
+                    self.available_tools_from(&tools),
+                )
             };
             surface.on_event(RunnerEvent::Phase(RunnerPhase::Streaming));
             let mut partial = PartialResponse::new(cancel.child());
@@ -809,8 +852,15 @@ impl TurnRunner {
                     post_edit_reminder_added,
                     programmer_md_edited,
                 );
-                self.run_suspendable_batch(conversation, cancel, surface, &mut checkpoint, None)
-                    .await?;
+                self.run_suspendable_batch_with_tools(
+                    conversation,
+                    cancel,
+                    surface,
+                    &mut checkpoint,
+                    None,
+                    &tools,
+                )
+                .await?;
                 post_edit_reminder_added = checkpoint.post_edit_reminder_added;
                 programmer_md_edited = checkpoint.programmer_md_edited;
                 continue;
@@ -848,7 +898,9 @@ impl TurnRunner {
                 .await?;
             }
 
-            let outputs = self.run_calls(conversation, calls, cancel, surface).await;
+            let outputs = self
+                .run_calls_with_tools(conversation, calls, cancel, surface, &tools)
+                .await;
             match outputs {
                 Some(outputs) => {
                     let edited = outputs
@@ -913,12 +965,25 @@ impl TurnRunner {
     /// `None` if cancelled). Interactive tools are pre-denied before
     /// classification when the surface has no UI, so they cannot block forever
     /// on a dead answer channel.
+    #[cfg(test)]
     async fn run_calls(
         &self,
         conversation: &Mutex<Conversation>,
         calls: Vec<FunctionToolCall>,
         cancel: &CancellationToken,
         surface: &dyn AgentSurface,
+    ) -> Option<Vec<crate::tools::ToolOutput>> {
+        self.run_calls_with_tools(conversation, calls, cancel, surface, &self.tools)
+            .await
+    }
+
+    async fn run_calls_with_tools(
+        &self,
+        conversation: &Mutex<Conversation>,
+        calls: Vec<FunctionToolCall>,
+        cancel: &CancellationToken,
+        surface: &dyn AgentSurface,
+        tools: &Arc<crate::tools::provider::ToolRegistry>,
     ) -> Option<Vec<crate::tools::ToolOutput>> {
         // Interactive tools need a front-end to answer them. A surface that
         // provides a question endpoint (the TUI) can; without one (headless),
@@ -933,14 +998,15 @@ impl TurnRunner {
             .clone()
             .unwrap_or_else(|| self.tool_filter.clone());
         for call in calls {
+            surface.tool_pending(&call);
             // Only an explicit per-run filter changes dispatch; unfiltered runs
             // keep the registry's own validation and wording.
             if !self.permits_step_tool(&filter, &call.name) {
                 let reason = format!("tool not available in this run: {}", call.name);
                 denied.push(classify::invalid_tool_call_output(&call, &reason));
-            } else if let Err(reason) = self.tools.validate(&call) {
+            } else if let Err(reason) = tools.validate(&call) {
                 denied.push(classify::invalid_tool_call_output(&call, &reason));
-            } else if self.tools.requires_interaction(&call.name) && questions.is_none() {
+            } else if tools.requires_interaction(&call.name) && questions.is_none() {
                 denied.push(classify::approval_unavailable_output(
                     &call,
                     surface.approval_unavailable_context(),
@@ -957,7 +1023,7 @@ impl TurnRunner {
         let mut auto_allowed: Vec<FunctionToolCall> = Vec::new();
         let mut to_classify: Vec<FunctionToolCall> = Vec::new();
         for call in classifiable {
-            match self.tools.approval(&call.name, &call.arguments) {
+            match tools.approval(&call.name, &call.arguments) {
                 crate::tools::provider::ToolApproval::AutoApprove => auto_allowed.push(call),
                 crate::tools::provider::ToolApproval::Classify => to_classify.push(call),
             }
@@ -975,11 +1041,11 @@ impl TurnRunner {
             }
             RunnerPolicy::Llm(p) => {
                 let (light, full) = {
-                    let conv = conversation.lock().unwrap();
-                    let items: Vec<&MessageItem> = conv.items().collect();
+                    let snapshot = Conversation::request_snapshot(conversation);
+                    let items: Vec<&MessageItem> = snapshot.items().collect();
                     classify::with_security_context(
-                        classify::build_classifier_context(&items, conv.delegated_task_index),
-                        &self.tools.security_context(),
+                        classify::build_classifier_context(&items, snapshot.delegated_task_index),
+                        &tools.security_context(),
                     )
                 };
                 let ctx = crate::classifier::ClassifyContext {
@@ -1034,14 +1100,15 @@ impl TurnRunner {
             .collect::<Vec<_>>()
             .join(", ");
         surface.on_event(RunnerEvent::Activity(&format!("tool batch: {tool_names}")));
-        let outputs = tools::run_tool_batch(
+        let outputs = tools::run_tool_batch_observed(
             allowed,
             denied,
             cancel.clone(),
             surface.approval_label(),
             questions.unwrap_or_default(),
-            self.tools.clone(),
+            tools.clone(),
             op_id,
+            surface,
         )
         .await;
         if waiting_subagents {
@@ -1128,19 +1195,69 @@ impl TurnRunner {
 /// that call's result and is sent back with it), otherwise added as its own
 /// system note.
 fn inject_post_edit_feedback(conversation: &Mutex<Conversation>, text: &str) {
-    let mut conv = conversation.lock().unwrap();
-    let call_id = last_edit_output_call_id(&conv);
-    if let Some(call_id) = call_id {
-        let block = format!("\n\n--- Post-edit check ---\n{text}");
-        if conv.append_to_tool_output(&call_id, &block) {
-            return;
+    loop {
+        let (version, length, output_index) = edit_feedback_target(conversation);
+        let mut conversation = conversation.lock().unwrap();
+        if conversation.mutation_version != version || conversation.items.len() != length {
+            continue;
         }
+        if let Some(index) = output_index {
+            let block = format!("\n\n--- Post-edit check ---\n{text}");
+            if conversation.append_to_tool_output_at(index, &block) {
+                return;
+            }
+        }
+        conversation.add_meta("\u{25B8} System", text);
+        return;
     }
-    conv.add_meta("\u{25B8} System", text);
+}
+
+fn edit_feedback_target(shared: &Mutex<Conversation>) -> (u64, usize, Option<usize>) {
+    loop {
+        let (version, length) = {
+            let conversation = shared.lock().unwrap();
+            (conversation.mutation_version, conversation.items.len())
+        };
+        let mut names = std::collections::HashMap::new();
+        let mut outputs = Vec::new();
+        let mut first_outputs = std::collections::HashMap::new();
+        let mut valid = true;
+        for index in 0..length {
+            let conversation = shared.lock().unwrap();
+            if conversation.mutation_version != version {
+                valid = false;
+                break;
+            }
+            // Copy only association metadata, never tool payloads or prompts.
+            match &conversation.items[index] {
+                MessageItem::Output(OutputItem::FunctionCall(call)) => {
+                    names.insert(call.call_id.clone(), is_file_edit_tool(&call.name));
+                }
+                MessageItem::ToolOutput { output, failed, .. } => {
+                    first_outputs.entry(output.call_id.clone()).or_insert(index);
+                    if !failed {
+                        outputs.push(output.call_id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !valid || shared.lock().unwrap().mutation_version != version {
+            continue;
+        }
+        let target = outputs
+            .iter()
+            .rev()
+            .find(|id| names.get(*id) == Some(&true))
+            .and_then(|id| first_outputs.get(id))
+            .copied();
+        return (version, length, target);
+    }
 }
 
 /// The call id of the most recent successful file-editing tool output, so
 /// post-edit feedback can be appended inside that call's result.
+#[cfg(test)]
 fn last_edit_output_call_id(conversation: &Conversation) -> Option<String> {
     let names: std::collections::HashMap<&str, &str> = conversation
         .items()
@@ -1195,10 +1312,13 @@ fn edit_targets_programmer_md(arguments: &str) -> bool {
 /// is noisy and the associated-memory block we inject ourselves is a developer
 /// message, so neither can feed back into the next association pass.
 fn association_context(conversation: &Mutex<Conversation>) -> Option<(String, String)> {
+    association_context_from_snapshot(&Conversation::request_snapshot(conversation))
+}
+
+fn association_context_from_snapshot(snapshot: &Conversation) -> Option<(String, String)> {
     const MAX_CONTEXT_CHARS: usize = 4000;
     const MAX_TURNS: usize = 12;
-    let conv = conversation.lock().unwrap();
-    let items: Vec<_> = conv.items().collect();
+    let items = snapshot.items();
     let mut query = None;
     let mut lines: Vec<String> = Vec::new();
     for item in items {
@@ -2119,6 +2239,81 @@ mod tests {
             role: InputRole::User,
             status: Some(OutputStatus::Completed),
         })
+    }
+
+    #[test]
+    fn classifier_context_snapshot_preserves_bytes() {
+        let mut conversation = Conversation::new();
+        conversation.add_input_message(user("original task"));
+        conversation.delegated_task_index = Some(0);
+        conversation.add_output(message_item("assistant progress"));
+        conversation.add_input_message(user("follow-up"));
+        let shared = Mutex::new(conversation);
+        let expected = {
+            let conversation = shared.lock().unwrap();
+            classify::build_classifier_context(
+                &conversation.items().collect::<Vec<_>>(),
+                conversation.delegated_task_index,
+            )
+        };
+        let snapshot = Conversation::request_snapshot(&shared);
+        let _guard = shared
+            .try_lock()
+            .expect("classification does not need shared lock");
+        assert_eq!(
+            expected,
+            classify::build_classifier_context(
+                &snapshot.items().collect::<Vec<_>>(),
+                snapshot.delegated_task_index
+            )
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_context_snapshot_locks() {
+        let mut conversation = Conversation::new();
+        for _ in 0..2000 {
+            conversation.add_input_message(user(&"x".repeat(10 * 1024)));
+        }
+        let shared = Mutex::new(conversation);
+        let start = std::time::Instant::now();
+        let expected = {
+            let conversation = shared.lock().unwrap();
+            classify::build_classifier_context(&conversation.items().collect::<Vec<_>>(), None)
+        };
+        eprintln!(
+            "20MB classifier old single lock + conversion: {:?}",
+            start.elapsed()
+        );
+        let start = std::time::Instant::now();
+        let snapshot = Conversation::request_snapshot(&shared);
+        let copied = start.elapsed();
+        let actual =
+            classify::build_classifier_context(&snapshot.items().collect::<Vec<_>>(), None);
+        eprintln!(
+            "20MB classifier new snapshot: {copied:?}; total including unlocked conversion: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(expected, actual);
+        let start = std::time::Instant::now();
+        let result = association_context(&shared);
+        eprintln!("20MB association new total: {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        let expected = association_context_from_snapshot(&shared.lock().unwrap());
+        eprintln!("20MB association old single lock: {:?}", start.elapsed());
+        assert_eq!(result, expected);
+        assert!(result.is_some());
+        let mut maximum = std::time::Duration::ZERO;
+        for index in 0..2000 {
+            let conversation = shared.lock().unwrap();
+            let start = std::time::Instant::now();
+            let item = conversation.items[index].clone();
+            drop(conversation);
+            maximum = maximum.max(start.elapsed());
+            std::hint::black_box(item);
+        }
+        eprintln!("20MB measured maximum one-item clone lock scope (10KB items): {maximum:?}");
     }
 
     #[test]
@@ -3139,6 +3334,26 @@ mod tests {
             "carries surface reason: {denial}"
         );
         assert!(!tmp.exists(), "the denied write never ran");
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_edit_feedback_locks() {
+        let mut conversation = Conversation::new();
+        for _ in 0..2000 {
+            conversation.add_meta("history", "x".repeat(10 * 1024));
+        }
+        let shared = Mutex::new(conversation);
+        let start = std::time::Instant::now();
+        let expected = last_edit_output_call_id(&shared.lock().unwrap());
+        eprintln!("20MB feedback old locked discovery {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        let (_, _, target) = edit_feedback_target(&shared);
+        assert_eq!(target, expected.map(|_| unreachable!()));
+        eprintln!(
+            "20MB feedback metadata snapshot + unlocked discovery {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

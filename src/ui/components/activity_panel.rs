@@ -4,7 +4,9 @@
 //! Presentation-only activity browser. The caller owns loading and rollback;
 //! a rollback request is not an authorization until a supplied preview is confirmed.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
@@ -15,6 +17,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap},
 };
 
+use super::modal::Modal;
 use super::panel_search::{PanelSearch, SearchKey};
 use crate::ui::{interaction::InteractionAnimation, theme::role};
 
@@ -46,6 +49,9 @@ pub(super) enum ActivityMouseTarget {
     DreamMetadata,
     DreamConfirm,
     DreamCancel,
+    DreamRawError,
+    DreamDiff,
+    DreamHint(usize),
 }
 
 /// Authoritative event classification supplied by the caller, never inferred from display text.
@@ -89,6 +95,13 @@ pub struct ActivityPanel {
     graph: GraphState,
     dream: DreamState,
     notice: Option<String>,
+    notice_expires: Option<Instant>,
+    dream_subtitle: String,
+    dream_loading: bool,
+    dream_summary: Option<String>,
+    dream_search_cache: RefCell<Option<(String, Vec<usize>)>>,
+    #[cfg(test)]
+    dream_search_builds: std::cell::Cell<usize>,
     selected: usize,
     search: PanelSearch,
     details_focused: bool,
@@ -119,6 +132,13 @@ impl ActivityPanel {
             graph: GraphState::default(),
             dream: DreamState::default(),
             notice: None,
+            notice_expires: None,
+            dream_subtitle: String::new(),
+            dream_loading: false,
+            dream_summary: None,
+            dream_search_cache: RefCell::new(None),
+            #[cfg(test)]
+            dream_search_builds: std::cell::Cell::new(0),
             selected: 0,
             search: PanelSearch::default(),
             details_focused: false,
@@ -199,6 +219,39 @@ impl ActivityPanel {
     }
 
     fn visible_entries(&self) -> Vec<&ActivityEntry> {
+        if self.mode == ActivityMode::Dream {
+            let mut cache = self.dream_search_cache.borrow_mut();
+            if cache
+                .as_ref()
+                .is_none_or(|(query, _)| query != self.search.query())
+            {
+                let indices = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| {
+                        let matches = match self.dream_search_text(&entry.id) {
+                            Some(text) => self.search.matches(&[text]),
+                            None => self
+                                .search
+                                .matches(&[&entry.id, &entry.title, &entry.summary]),
+                        };
+                        matches.then_some(index)
+                    })
+                    .collect();
+                *cache = Some((self.search.query().to_owned(), indices));
+                #[cfg(test)]
+                self.dream_search_builds
+                    .set(self.dream_search_builds.get() + 1);
+            }
+            return cache
+                .as_ref()
+                .expect("search cache initialized")
+                .1
+                .iter()
+                .map(|index| &self.entries[*index])
+                .collect();
+        }
         let peer = (self.mode == ActivityMode::SessionGraph)
             .then(|| self.current_graph_peer())
             .flatten();
@@ -253,6 +306,9 @@ impl ActivityPanel {
             self.remember_graph_event();
             self.graph.peer = self.current_graph_peer();
         }
+        if self.entries != entries {
+            *self.dream_search_cache.get_mut() = None;
+        }
         self.entries = entries;
         let visible = self.visible_entries();
         let retained_selection =
@@ -262,11 +318,14 @@ impl ActivityPanel {
         // A confirmation has its own scroll position, not the selected entry's.
         if retained_selection.is_none() || self.confirmation.is_some() {
             self.reset_details();
+            if self.mode == ActivityMode::Dream {
+                self.reset_dream_error();
+            }
         }
         self.pending_rollback = None;
         self.confirmation = None;
-        self.notice = None;
         if self.mode == ActivityMode::SessionGraph {
+            self.notice = None;
             self.graph.peer = self.current_graph_peer();
             self.remember_graph_event();
         }
@@ -280,8 +339,30 @@ impl ActivityPanel {
 
     /// Display a loading/action error without discarding the current data or scroll.
     pub fn show_notice(&mut self, message: String) {
+        if self.mode == ActivityMode::Dream {
+            self.notice_expires = Some(Instant::now() + Duration::from_millis(2500));
+        }
         self.notice = Some(message);
         self.pending_rollback = None;
+    }
+
+    pub(crate) fn set_dream_loading(&mut self, loading: bool) {
+        self.dream_loading = loading;
+    }
+
+    pub fn set_dream_context(&mut self, subtitle: String, summary: Option<String>) {
+        self.dream_subtitle = subtitle;
+        self.dream_summary = summary;
+    }
+
+    fn active_dream_notice(&self) -> Option<&str> {
+        if self
+            .notice_expires
+            .is_some_and(|expires| Instant::now() < expires)
+        {
+            return self.notice.as_deref();
+        }
+        self.dream_summary.as_deref()
     }
 
     /// Replace authoritative kinds after loading entries. Unclassified events appear
@@ -366,13 +447,21 @@ impl ActivityPanel {
                     self.confirmation = None;
                     self.reset_details();
                 }
-                _ => self.scroll_details(key.code),
+                KeyCode::Char('d') => self.toggle_dream_section(key.code),
+                KeyCode::Char('q') => return ActivityAction::Close,
+                _ => self.scroll_details(match key.code {
+                    KeyCode::Char('g') => KeyCode::Home,
+                    KeyCode::Char('G') => KeyCode::End,
+                    code => code,
+                }),
             }
             return ActivityAction::None;
         }
         // Applied searches must not intercept Escape when ascending from details.
         if self.details_focused && key.code == KeyCode::Esc {
             self.details_focused = false;
+            self.reset_details();
+            self.reset_dream_error();
             return ActivityAction::None;
         }
         if let SearchKey::Consumed { changed } = self.search.handle_key(key) {
@@ -380,6 +469,7 @@ impl ActivityPanel {
             if changed {
                 self.selected = 0;
                 self.reset_details();
+                self.reset_dream_error();
                 self.pending_rollback = None;
             }
             return ActivityAction::None;
@@ -394,10 +484,13 @@ impl ActivityPanel {
                 self.search
                     .handle_key(KeyEvent::new(KeyCode::Enter, key.modifiers));
                 self.details_focused = !self.details_focused;
+                if !self.details_focused {
+                    self.reset_details();
+                    self.reset_dream_error();
+                }
             }
             KeyCode::Enter if self.selected_entry().is_some() => self.details_focused = true,
-            KeyCode::Char('m') => self.dream.metadata_expanded = !self.dream.metadata_expanded,
-            KeyCode::Char('s') => self.dream.sources_expanded = !self.dream.sources_expanded,
+            KeyCode::Char('e' | 'm' | 's') => self.toggle_dream_section(key.code),
             KeyCode::Char('r')
                 if self.mode == ActivityMode::Dream && key.kind == KeyEventKind::Press =>
             {
@@ -406,8 +499,13 @@ impl ActivityPanel {
                     self.pending_rollback = Some(id.clone());
                     return ActivityAction::RequestRollback(id);
                 }
+                self.show_notice(self.dream_undo_unavailable());
             }
-            code if self.details_focused => self.scroll_details(code),
+            code if self.details_focused => self.scroll_details(match code {
+                KeyCode::Char('g') => KeyCode::Home,
+                KeyCode::Char('G') => KeyCode::End,
+                code => code,
+            }),
             code => {
                 let count = self.visible_entries().len();
                 let selected = match code {
@@ -415,8 +513,8 @@ impl ActivityPanel {
                     KeyCode::Down | KeyCode::Char('j') => self.selected.saturating_add(1),
                     KeyCode::PageUp => self.selected.saturating_sub(10),
                     KeyCode::PageDown => self.selected.saturating_add(10),
-                    KeyCode::Home => 0,
-                    KeyCode::End => count.saturating_sub(1),
+                    KeyCode::Home | KeyCode::Char('g') => 0,
+                    KeyCode::End | KeyCode::Char('G') => count.saturating_sub(1),
                     _ => self.selected,
                 }
                 .min(count.saturating_sub(1));
@@ -424,6 +522,7 @@ impl ActivityPanel {
                     self.selected = selected;
                     self.pending_rollback = None;
                     self.reset_details();
+                    self.reset_dream_error();
                 }
             }
         }
@@ -475,6 +574,141 @@ mod tests {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn graph_search_still_matches_full_details_and_renders_results() {
+        let mut panel = panel(ActivityMode::SessionGraph);
+        panel.entries[0].details = "unique-full-detail-token".into();
+        press(&mut panel, KeyCode::Enter);
+        press(&mut panel, KeyCode::Char('/'));
+        for character in "unique-full-detail-token".chars() {
+            press(&mut panel, KeyCode::Char(character));
+        }
+        press(&mut panel, KeyCode::Enter);
+        assert_eq!(panel.visible_entries().len(), 1);
+        assert_eq!(panel.selected_entry().unwrap().id, "alpha");
+        assert!(render(&mut panel, 140, 30).contains("alpha"));
+    }
+
+    #[test]
+    fn dream_search_reuses_matches_for_315_runs() {
+        let mut panel = panel(ActivityMode::Dream);
+        panel.replace_entries(
+            (0..315)
+                .map(|index| entry(&format!("run-{index}")))
+                .collect(),
+        );
+        press(&mut panel, KeyCode::Char('/'));
+        for character in "run-3".chars() {
+            press(&mut panel, KeyCode::Char(character));
+            let before = panel.dream_search_builds.get();
+            render(&mut panel, 120, 24);
+            assert_eq!(panel.dream_search_builds.get(), before + 1);
+            for _ in 0..3 {
+                render(&mut panel, 120, 24);
+                panel.selected_entry();
+            }
+            assert_eq!(panel.dream_search_builds.get(), before + 1);
+        }
+        let before = panel.dream_search_builds.get();
+        panel.replace_entries(panel.entries.clone());
+        render(&mut panel, 120, 24);
+        assert_eq!(panel.dream_search_builds.get(), before);
+        panel.replace_entries(vec![entry("run-3-new")]);
+        assert_eq!(panel.selected_entry().unwrap().id, "run-3-new");
+        assert_eq!(panel.dream_search_builds.get(), before + 1);
+    }
+
+    #[test]
+    fn dream_search_excludes_payloads_and_tracks_presentation_updates() {
+        let mut panel = panel(ActivityMode::Dream);
+        panel.entries[0].details = "secret-plan-token".repeat(1000);
+        panel.set_dream_presentations(BTreeMap::from([(
+            "alpha".into(),
+            DreamPresentation {
+                searchable_text: "alpha Failed Rate limited memory title".into(),
+                metadata: "secret-plan-token".into(),
+                sources: "secret-excerpt-token".into(),
+                ..DreamPresentation::default()
+            },
+        )]));
+        press(&mut panel, KeyCode::Char('/'));
+        for character in "secret".chars() {
+            press(&mut panel, KeyCode::Char(character));
+        }
+        assert!(panel.visible_entries().is_empty());
+        press(&mut panel, KeyCode::Esc);
+        press(&mut panel, KeyCode::Char('/'));
+        for character in "rate limited".chars() {
+            press(&mut panel, KeyCode::Char(character));
+        }
+        assert_eq!(panel.selected_entry().unwrap().id, "alpha");
+        panel.set_dream_presentations(BTreeMap::from([(
+            "alpha".into(),
+            DreamPresentation {
+                searchable_text: "alpha Applied".into(),
+                ..DreamPresentation::default()
+            },
+        )]));
+        assert!(panel.visible_entries().is_empty());
+    }
+
+    #[test]
+    fn dream_ineligible_undo_explains_without_authorizing() {
+        let mut panel = panel(ActivityMode::Dream);
+        panel.entries[0].rollback_allowed = false;
+        for reason in [
+            "Already undone.",
+            "Nothing to undo: this preview was never applied.",
+        ] {
+            panel.set_dream_presentations(BTreeMap::from([(
+                "alpha".into(),
+                DreamPresentation {
+                    undo_unavailable: Some(reason.into()),
+                    ..DreamPresentation::default()
+                },
+            )]));
+            assert_eq!(press(&mut panel, KeyCode::Char('r')), ActivityAction::None);
+            assert_eq!(panel.active_dream_notice(), Some(reason));
+            assert!(!panel.is_confirming());
+        }
+    }
+
+    #[test]
+    fn dream_notice_survives_refresh_then_restores_summary() {
+        let mut panel = panel(ActivityMode::Dream);
+        panel.set_dream_context("~".into(), Some("failure summary".into()));
+        panel.show_notice("Already undone.".into());
+        panel.replace_entries(panel.entries.clone());
+        assert_eq!(panel.active_dream_notice(), Some("Already undone."));
+        panel.notice_expires = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(panel.active_dream_notice(), Some("failure summary"));
+    }
+
+    #[test]
+    fn dream_back_to_list_resets_detail_scroll() {
+        let mut panel = panel(ActivityMode::Dream);
+        press(&mut panel, KeyCode::Enter);
+        render(&mut panel, 70, 20);
+        press(&mut panel, KeyCode::End);
+        assert!(panel.details_scroll > 0);
+        press(&mut panel, KeyCode::Esc);
+        assert_eq!(panel.details_scroll, 0);
+    }
+
+    #[test]
+    fn dream_escape_preserves_filter_until_back_in_list() {
+        let mut panel = panel(ActivityMode::Dream);
+        press(&mut panel, KeyCode::Char('/'));
+        press(&mut panel, KeyCode::Char('a'));
+        press(&mut panel, KeyCode::Enter);
+        press(&mut panel, KeyCode::Enter);
+        assert!(panel.details_focused);
+        assert_eq!(press(&mut panel, KeyCode::Esc), ActivityAction::None);
+        assert!(!panel.details_focused);
+        assert_eq!(press(&mut panel, KeyCode::Esc), ActivityAction::None);
+        assert_eq!(press(&mut panel, KeyCode::Esc), ActivityAction::Close);
     }
 
     #[test]
@@ -532,7 +766,7 @@ mod tests {
         panel.show_notice("preview failed".into());
         assert!(!panel.is_confirming());
         assert_eq!(panel.selected_entry().unwrap().id, "alpha");
-        assert!(render(&mut panel, 80, 20).contains("Notice: preview failed"));
+        assert!(render(&mut panel, 80, 20).contains("preview failed"));
     }
 
     #[test]
@@ -663,7 +897,7 @@ mod tests {
         assert!(panel.selected_entry().is_none());
         press(&mut panel, KeyCode::Backspace);
         assert_eq!(panel.selected_entry().unwrap().id, "beta");
-        assert!(render(&mut panel, 80, 20).contains("/BE"));
+        assert!(render(&mut panel, 80, 20).contains("/ BE"));
         press(&mut panel, KeyCode::Enter);
         assert_eq!(press(&mut panel, KeyCode::Esc), ActivityAction::None);
         assert_eq!(press(&mut panel, KeyCode::Esc), ActivityAction::Close);
@@ -746,10 +980,11 @@ mod tests {
             if mode == ActivityMode::SessionGraph {
                 press(&mut panel, KeyCode::Tab);
             }
-            render(&mut panel, 40, 12);
+            render(&mut panel, 40, 24);
             press(&mut panel, KeyCode::End);
             assert!(panel.details_scroll > 0);
-            assert!(render(&mut panel, 40, 12).contains("line 79"));
+            let screen = render(&mut panel, 40, 24);
+            assert!(screen.contains("line 79"), "{mode:?}\n{screen}");
             press(&mut panel, KeyCode::Home);
             assert_eq!(panel.details_scroll, 0);
         }

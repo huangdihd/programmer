@@ -186,18 +186,17 @@ impl TodoPanel {
         if !matches!(self.add_mode, AddMode::Hidden) {
             return None;
         }
-        let inner = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .inner(area);
+        let inner = self.modal().layout(area).body;
         if mouse.column < inner.x
             || mouse.column >= inner.right()
             || mouse.row < inner.y
-            || mouse.row >= inner.bottom().saturating_sub(1)
+            || mouse.row >= inner.bottom()
         {
             return None;
         }
-        let index = self.scroll_offset + usize::from(mouse.row - inner.y);
-        (index < self.list.todos.len()).then_some(index)
+        let row = usize::from(mouse.row - inner.y) / 2;
+        let index = self.visible_offset(inner.height) + row;
+        (row < Self::VISIBLE_ITEMS && index < self.list.todos.len()).then_some(index)
     }
 
     pub(crate) fn mouse_key(
@@ -216,6 +215,13 @@ impl TodoPanel {
         Some(KeyCode::Enter)
     }
 
+    fn visible_offset(&self, height: u16) -> usize {
+        let capacity = usize::from(height / 2).clamp(1, Self::VISIBLE_ITEMS);
+        self.scroll_offset
+            .min(self.selected)
+            .max(self.selected.saturating_add(1).saturating_sub(capacity))
+    }
+
     pub(crate) fn scroll_offset(&self) -> usize {
         self.scroll_offset
     }
@@ -228,12 +234,12 @@ impl TodoPanel {
             AddMode::Hidden => {
                 let item_count = self.list.todos.len().min(Self::VISIBLE_ITEMS);
                 if item_count == 0 {
-                    4 // border + empty-state row + hint + border
+                    8 // modal chrome plus empty-state row
                 } else {
-                    3 + item_count as u16 // border + items + hint + border
+                    7 + 2 * item_count as u16 // modal chrome plus two-line items
                 }
             }
-            _ => 5,
+            _ => 9,
         }
     }
 }
@@ -248,8 +254,61 @@ mod tests {
     }
 
     #[test]
+    fn renders_modal_title_selection_and_original_hints() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let mut list = TodoList::default();
+        list.add("example".into(), None);
+        let mut panel = TodoPanel::new(list);
+        let area = Rect::new(0, 0, 140, 30);
+        let mut buffer = Buffer::empty(area);
+        panel.render(area, &mut buffer);
+        let text = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for expected in [
+            "Todos",
+            "items",
+            "›",
+            "↑↓ navigate",
+            "Enter toggle",
+            "a add",
+            "d delete",
+            "Esc close",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        panel.add_mode = AddMode::Title {
+            input: String::new(),
+        };
+        panel.render(area, &mut buffer);
+        let text = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for expected in ["New todo", "Enter next (description)", "Esc cancel"] {
+            assert!(text.contains(expected));
+        }
+        panel.add_mode = AddMode::Description {
+            title: "example".into(),
+            input: String::new(),
+        };
+        panel.render(area, &mut buffer);
+        let text = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for expected in ["Description", "Enter save", "Esc skip description"] {
+            assert!(text.contains(expected));
+        }
+    }
+
+    #[test]
     fn empty_panel_keeps_its_hint_row_visible() {
-        assert_eq!(TodoPanel::new(TodoList::default()).needed_height(), 4);
+        assert_eq!(TodoPanel::new(TodoList::default()).needed_height(), 8);
     }
 
     #[test]
@@ -260,12 +319,13 @@ mod tests {
         let second = list.todos[1].id.clone();
         let mut panel = TodoPanel::new(list);
         let area = ratatui::layout::Rect::new(0, 0, 60, panel.needed_height());
+        let body = panel.modal().layout(area).body;
         let code = panel.mouse_key(
             area,
             MouseEvent {
                 kind: MouseEventKind::Up(MouseButton::Left),
-                column: 4,
-                row: 2,
+                column: body.x,
+                row: body.y + 2,
                 modifiers: KeyModifiers::NONE,
             },
         );

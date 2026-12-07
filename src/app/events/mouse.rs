@@ -43,11 +43,18 @@ fn sidebar_pointer_target(app: &App<'_>, mouse: MouseEvent) -> Option<PointerTar
         return Some(PointerTarget::SidebarResize);
     }
     let row = mouse.row - area.y;
+    let segment = match sidebar.target_at(mouse.column, mouse.row) {
+        Some(ClickTarget::Page(crate::ui::components::sidebar::SidebarPage::Turns))
+        | Some(ClickTarget::Skills)
+        | Some(ClickTarget::Latest) => 1,
+        Some(ClickTarget::Mcp) | Some(ClickTarget::TurnNext) => 2,
+        _ => 0,
+    };
     sidebar
         .click_map
         .get(usize::from(row))
         .is_some_and(|target| !matches!(target, ClickTarget::None))
-        .then_some(PointerTarget::Sidebar { row })
+        .then_some(PointerTarget::Sidebar { row, segment })
 }
 
 fn footer_pointer_target(app: &App<'_>, mouse: MouseEvent) -> Option<PointerTarget> {
@@ -151,6 +158,12 @@ pub(crate) async fn handle_full_screen_panel_mouse(
     app: &mut App<'_>,
     mouse: MouseEvent,
 ) -> color_eyre::Result<()> {
+    if let Some(panel) = app.ui.model_panel.as_mut() {
+        let action = panel.handle_mouse(mouse);
+        super::keys::apply_model_action(app, action).await;
+        return Ok(());
+    }
+
     let area = app.ui.frame_area;
 
     if app.ui.provider_panel.is_some() {
@@ -660,9 +673,7 @@ pub(crate) async fn handle_mouse(app: &mut App<'_>, mouse: MouseEvent) -> color_
                 }
                 let row = mouse.row - area.y;
                 sidebar
-                    .click_map
-                    .get(usize::from(row))
-                    .cloned()
+                    .target_at(mouse.column, mouse.row)
                     .map(|target| (target, row))
             });
             if app.ui.sidebar_click_target.is_some() {
@@ -754,7 +765,13 @@ pub(crate) async fn handle_mouse(app: &mut App<'_>, mouse: MouseEvent) -> color_
                     .as_ref()
                     .and_then(|sidebar| sidebar.area())
                     .is_some_and(|area| contains(area, mouse) && mouse.row - area.y == pressed_row);
-                if same_row {
+                let same_target = app
+                    .ui
+                    .sidebar
+                    .as_ref()
+                    .and_then(|sidebar| sidebar.target_at(mouse.column, mouse.row))
+                    .is_some_and(|released| released == target);
+                if same_row && same_target {
                     handle_sidebar_click(app, &target);
                 }
                 return Ok(());
@@ -833,6 +850,38 @@ pub(crate) async fn handle_mouse(app: &mut App<'_>, mouse: MouseEvent) -> color_
 
 fn handle_sidebar_click(app: &mut App<'_>, target: &ClickTarget) {
     match target {
+        ClickTarget::Page(page) => {
+            if let Some(sidebar) = app.ui.sidebar.as_mut() {
+                sidebar.select_page(*page);
+            }
+        }
+        ClickTarget::Latest => {
+            if let Some(sidebar) = app.ui.sidebar.as_mut() {
+                sidebar.select_turn(None);
+            }
+        }
+        ClickTarget::TurnPrev => {
+            if let Some(sidebar) = app.ui.sidebar.as_mut() {
+                sidebar.previous_turn();
+            }
+        }
+        ClickTarget::TurnNext => {
+            if let Some(sidebar) = app.ui.sidebar.as_mut() {
+                sidebar.next_turn();
+            }
+        }
+        ClickTarget::Model => activate_footer(app, FooterTarget::Model),
+        ClickTarget::Providers => {
+            app.ui.provider_panel =
+                Some(crate::ui::components::provider_panel::ProviderPanel::new())
+        }
+        ClickTarget::Skills => {
+            app.ui.skills_panel = Some(crate::ui::components::skills_panel::SkillsPanel::new())
+        }
+        ClickTarget::Mcp | ClickTarget::McpServer(_) => {
+            app.ui.mcp_panel = Some(crate::ui::components::mcp_panel::McpPanel::new())
+        }
+        ClickTarget::Tabs | ClickTarget::TurnNav | ClickTarget::ManagementLinks => {}
         ClickTarget::Section(key) => {
             if let Some(ref mut s) = app.ui.sidebar {
                 s.toggle_section(*key);
@@ -929,6 +978,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sidebar_tabs_and_management_actions_preserve_existing_routes() {
+        use crate::ui::components::sidebar::SidebarPage;
+        let mut app = crate::app::commands::tests::command_test_app().await;
+        let area = ratatui::layout::Rect::new(0, 0, 120, 30);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(&mut app, area, &mut buffer);
+        let sidebar_area = app.ui.sidebar.as_ref().unwrap().area().unwrap();
+        let column = sidebar_area.right() - 2;
+        let row = sidebar_area.y;
+        handle_mouse(
+            &mut app,
+            mouse_with_kind(column, row, MouseEventKind::Down(MouseButton::Left)),
+        )
+        .await
+        .unwrap();
+        handle_mouse(&mut app, mouse(column, row)).await.unwrap();
+        assert_eq!(app.ui.sidebar.as_ref().unwrap().page, SidebarPage::Turns);
+        handle_sidebar_click(&mut app, &ClickTarget::Model);
+        assert_eq!(app.ui.input_panel.get_content(), "/model ");
+        handle_sidebar_click(&mut app, &ClickTarget::Providers);
+        assert!(app.ui.provider_panel.is_some());
+        handle_sidebar_click(&mut app, &ClickTarget::Skills);
+        assert!(app.ui.skills_panel.is_some());
+        handle_sidebar_click(&mut app, &ClickTarget::Mcp);
+        assert!(app.ui.mcp_panel.is_some());
+    }
+
+    #[tokio::test]
     async fn sidebar_divider_turns_focus_blue_on_hover() {
         let mut app = crate::app::commands::tests::command_test_app().await;
         let area = ratatui::layout::Rect::new(0, 0, 120, 30);
@@ -977,7 +1054,8 @@ mod tests {
         let mut buffer = ratatui::buffer::Buffer::empty(area);
         ratatui::widgets::Widget::render(&mut app, area, &mut buffer);
         assert_eq!(app.ui.sidebar.as_ref().unwrap().area().unwrap().x, 70);
-        assert_eq!(buffer[(70, 1)].symbol(), "┬");
+        // No title bar: the resize preview runs from the very first row.
+        assert_eq!(buffer[(70, 0)].symbol(), "│");
         assert_eq!(buffer[(70, 2)].symbol(), "│");
 
         handle_mouse(&mut app, mouse(70, 5)).await.unwrap();
@@ -1016,6 +1094,260 @@ mod tests {
 
         handle_mouse(&mut app, mouse(79, 24)).await.unwrap();
         assert!(!app.ui.conversation_panel.scrollbar_dragging());
+    }
+
+    fn render_lines(
+        app: &mut crate::app::App<'static>,
+        area: ratatui::layout::Rect,
+    ) -> Vec<String> {
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(app, area, &mut buffer);
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .filter_map(|x| buffer.cell((x, y)))
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// Renders until a thinking header shows `marker` (`▸` collapsed or `▾`
+    /// expanded) followed by `needle`, and reports the screen cell of its
+    /// label. The header reads "Thinking" while the item streams and
+    /// "Thought" once committed. Headers are laid out from an asynchronous
+    /// Markdown snapshot, so they lag a click by a few frames.
+    fn wait_for_thinking_header(
+        app: &mut crate::app::App<'static>,
+        area: ratatui::layout::Rect,
+        marker: &str,
+        needle: &str,
+    ) -> (u16, u16) {
+        let mut rendered = Vec::new();
+        for _ in 0..200 {
+            rendered = render_lines(app, area);
+            let header = rendered.iter().position(|line| {
+                line.contains(marker) && line.contains(needle) && !line.contains("Thinking (")
+            });
+            if let Some(row) = header {
+                // `✻` spans three bytes but one cell, so count characters.
+                let column = rendered[row]
+                    .chars()
+                    .position(|character| character == '✻')
+                    .unwrap() as u16
+                    + 2;
+                return (column, row as u16);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!(
+            "thinking header with {marker:?} and {needle:?} never rendered:\n{}",
+            rendered.join("\n")
+        );
+    }
+
+    /// Begins a live response whose first item is a reasoning block with
+    /// `item_id`, feeding one summary delta so its header has text. Mirrors
+    /// what `RunnerPhase::Streaming` plus the first stream events do.
+    fn start_reasoning_stream(
+        app: &mut crate::app::App<'static>,
+        item_id: &str,
+        first_delta: &str,
+    ) {
+        use crate::cancel::CancellationToken;
+        use crate::response::partial_response::PartialResponse;
+        use async_openai::types::responses::{
+            OutputItem, ReasoningItem, ResponseOutputItemAddedEvent,
+            ResponseReasoningSummaryPartAddedEvent, ResponseReasoningSummaryTextDeltaEvent,
+            ResponseStreamEvent, SummaryPart, SummaryTextContent,
+        };
+        let panel = &mut app.ui.conversation_panel;
+        panel.begin_live_response();
+        panel.receiving_response = Some(PartialResponse::new(CancellationToken::new()));
+        panel.handle_response_stream_event(ResponseStreamEvent::ResponseOutputItemAdded(
+            ResponseOutputItemAddedEvent {
+                sequence_number: 0,
+                output_index: 0,
+                item: OutputItem::Reasoning(ReasoningItem {
+                    id: Some(item_id.into()),
+                    summary: vec![],
+                    content: None,
+                    encrypted_content: None,
+                    status: None,
+                }),
+            },
+        ));
+        panel.handle_response_stream_event(ResponseStreamEvent::ResponseReasoningSummaryPartAdded(
+            ResponseReasoningSummaryPartAddedEvent {
+                sequence_number: 1,
+                item_id: item_id.into(),
+                output_index: 0,
+                summary_index: 0,
+                part: SummaryPart::SummaryText(SummaryTextContent {
+                    text: String::new(),
+                }),
+            },
+        ));
+        panel.handle_response_stream_event(ResponseStreamEvent::ResponseReasoningSummaryTextDelta(
+            ResponseReasoningSummaryTextDeltaEvent {
+                sequence_number: 2,
+                item_id: item_id.into(),
+                output_index: 0,
+                summary_index: 0,
+                delta: first_delta.into(),
+            },
+        ));
+    }
+
+    fn add_user_message(app: &mut crate::app::App<'static>, text: &str) {
+        use async_openai::types::responses::{
+            InputContent, InputMessage, InputRole, InputTextContent, MessageItem, OutputStatus,
+        };
+        app.agent_loop
+            .session
+            .conversation
+            .lock()
+            .unwrap()
+            .add_input_message(MessageItem::Input(InputMessage {
+                content: vec![InputContent::InputText(InputTextContent {
+                    text: text.into(),
+                })],
+                role: InputRole::User,
+                status: Some(OutputStatus::Completed),
+            }));
+    }
+
+    /// A reasoning item as the runner archives it into the conversation:
+    /// the streamed summary text is already folded into the item.
+    fn committed_reasoning(
+        item_id: &str,
+        summary: &str,
+    ) -> async_openai::types::responses::OutputItem {
+        use async_openai::types::responses::{
+            OutputItem, ReasoningItem, SummaryPart, SummaryTextContent,
+        };
+        OutputItem::Reasoning(ReasoningItem {
+            id: Some(item_id.into()),
+            summary: vec![SummaryPart::SummaryText(SummaryTextContent {
+                text: summary.into(),
+            })],
+            content: None,
+            encrypted_content: None,
+            status: None,
+        })
+    }
+
+    /// Conversation ending in a live reasoning item whose summary is still
+    /// streaming, on a wide short terminal without a sidebar, like a click
+    /// issued while the status bar reads "Thinking".
+    async fn app_with_streaming_thinking(
+        area: ratatui::layout::Rect,
+    ) -> (crate::app::App<'static>, u16, u16) {
+        let mut app = crate::app::commands::tests::command_test_app().await;
+        app.ui.sidebar = None;
+        add_user_message(&mut app, "嗯？");
+        start_reasoning_stream(
+            &mut app,
+            "r1",
+            "The user said \"嗯？\" — a prompt: \"huh?\" / \"what?\"",
+        );
+        let (column, row) = wait_for_thinking_header(&mut app, area, "▸", "Thinking");
+        (app, column, row)
+    }
+
+    async fn left_click(app: &mut crate::app::App<'static>, column: u16, row: u16) {
+        handle_mouse(
+            app,
+            mouse_with_kind(column, row, MouseEventKind::Down(MouseButton::Left)),
+        )
+        .await
+        .unwrap();
+        handle_mouse(app, mouse(column, row)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clicking_a_streaming_thinking_header_toggles_expansion() {
+        use async_openai::types::responses::{
+            ResponseReasoningSummaryTextDeltaEvent, ResponseStreamEvent,
+        };
+        let area = ratatui::layout::Rect::new(0, 0, 200, 22);
+        let (mut app, column, row) = app_with_streaming_thinking(area).await;
+
+        left_click(&mut app, column, row).await;
+        assert_eq!(app.ui.conversation_panel.live_expanded_items, [0].into());
+        wait_for_thinking_header(&mut app, area, "▾", "Thinking");
+
+        // Summary keeps streaming while expanded, as in the screenshot.
+        app.ui.conversation_panel.handle_response_stream_event(
+            ResponseStreamEvent::ResponseReasoningSummaryTextDelta(
+                ResponseReasoningSummaryTextDeltaEvent {
+                    sequence_number: 3,
+                    item_id: "r1".into(),
+                    output_index: 0,
+                    summary_index: 0,
+                    delta: " — they are waiting for me to continue".into(),
+                },
+            ),
+        );
+        let (column, row) = wait_for_thinking_header(&mut app, area, "▾", "Thinking");
+
+        left_click(&mut app, column, row).await;
+        assert!(app.ui.conversation_panel.live_expanded_items.is_empty());
+        wait_for_thinking_header(&mut app, area, "▸", "Thinking");
+    }
+
+    #[tokio::test]
+    async fn drag_reported_on_the_pressed_cell_keeps_the_click() {
+        let area = ratatui::layout::Rect::new(0, 0, 200, 22);
+        let (mut app, column, row) = app_with_streaming_thinking(area).await;
+
+        // Touchpad jitter and button-event tracking re-report the held cell.
+        // The pointer never left it, so this is still a click, not a selection.
+        handle_mouse(
+            &mut app,
+            mouse_with_kind(column, row, MouseEventKind::Down(MouseButton::Left)),
+        )
+        .await
+        .unwrap();
+        handle_mouse(
+            &mut app,
+            mouse_with_kind(column, row, MouseEventKind::Drag(MouseButton::Left)),
+        )
+        .await
+        .unwrap();
+        handle_mouse(&mut app, mouse(column, row)).await.unwrap();
+
+        assert_eq!(app.ui.conversation_panel.live_expanded_items, [0].into());
+        wait_for_thinking_header(&mut app, area, "▾", "Thinking");
+    }
+
+    #[tokio::test]
+    async fn collapsing_a_committed_thinking_block_while_the_next_response_streams() {
+        let area = ratatui::layout::Rect::new(0, 0, 200, 22);
+        let mut app = crate::app::commands::tests::command_test_app().await;
+        app.ui.sidebar = None;
+        add_user_message(&mut app, "first question");
+
+        // Turn 1: the user expanded this block before the runner committed it.
+        start_reasoning_stream(&mut app, "r1", "First turn reasoning summary. ");
+        app.ui.conversation_panel.live_expanded_items.insert(0);
+        app.agent_loop
+            .session
+            .conversation
+            .lock()
+            .unwrap()
+            .add_output(committed_reasoning("r1", "First turn reasoning summary. "));
+        app.ui.conversation_panel.commit_live();
+        wait_for_thinking_header(&mut app, area, "▾", "First turn");
+
+        // Turn 2 streams a new reasoning block underneath it.
+        add_user_message(&mut app, "嗯？");
+        start_reasoning_stream(&mut app, "r2", "Second turn reasoning. ");
+        let (column, row) = wait_for_thinking_header(&mut app, area, "▾", "First turn");
+
+        left_click(&mut app, column, row).await;
+        assert!(app.ui.conversation_panel.expanded_items.is_empty());
+        wait_for_thinking_header(&mut app, area, "▸", "First turn");
     }
 
     #[tokio::test]

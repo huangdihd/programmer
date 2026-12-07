@@ -15,29 +15,41 @@
 
 use super::{AddMode, TodoPanel};
 use crate::todos::TodoStatus;
+use crate::ui::components::modal::{LIST_MARKER, Modal, form_row, selected_style};
 use crate::ui::markdown_theme::palette;
 use crate::ui::text::truncate_to_width;
-use crate::ui::theme::role;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Paragraph, Widget, Wrap};
 
 impl TodoPanel {
+    pub(super) fn modal(&self) -> Modal {
+        let hints = match self.add_mode {
+            AddMode::Hidden => vec![
+                ("↑↓", "navigate"),
+                ("Enter", "toggle"),
+                ("a", "add"),
+                ("d", "delete"),
+                ("Esc", "close"),
+            ],
+            AddMode::Title { .. } => vec![("Enter", "next (description)"), ("Esc", "cancel")],
+            AddMode::Description { .. } => vec![("Enter", "save"), ("Esc", "skip description")],
+        };
+        Modal::new("Todos")
+            .subtitle(format!("{} items", self.list.todos.len()))
+            .close_hint(match self.add_mode {
+                AddMode::Hidden => "Esc close",
+                AddMode::Title { .. } => "Esc cancel",
+                AddMode::Description { .. } => "Esc skip description",
+            })
+            .hints(hints)
+    }
+
     /// Render the todo panel into the given area.
     pub fn render(&self, area: Rect, buf: &mut Buffer) {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(palette::BLUE))
-            .title(Span::styled(
-                " Todos ",
-                Style::default()
-                    .fg(palette::BLUE)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        let inner = block.inner(area);
-        block.render(area, buf);
+        let inner = self.modal().render(area, buf).body;
 
         match &self.add_mode {
             AddMode::Hidden => self.render_list(inner, buf),
@@ -53,38 +65,17 @@ impl TodoPanel {
                 .wrap(Wrap { trim: true });
             msg.render(area, buf);
 
-            // Still show the hint bar.
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(1)])
-                .split(area);
-            self.render_hint(chunks[1], buf);
             return;
         }
 
-        // Layout: list area + hint bar.
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(1)])
-            .split(area);
-
-        let visible_count = Self::VISIBLE_ITEMS.min(self.list.todos.len());
-        let list_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints(
-                (0..visible_count)
-                    .map(|_| Constraint::Length(1))
-                    .collect::<Vec<_>>(),
-            )
-            .split(chunks[0]);
-
-        let highlight_style = Style::default()
-            .fg(role::SELECTION_TEXT)
-            .bg(role::SELECTION_BG)
-            .add_modifier(Modifier::BOLD);
+        let visible_count = Self::VISIBLE_ITEMS
+            .min(self.list.todos.len())
+            .min(usize::from(area.height / 2));
+        let offset = self.visible_offset(area.height);
+        let highlight_style = selected_style();
 
         for i in 0..visible_count {
-            let idx = self.scroll_offset + i;
+            let idx = offset + i;
             if idx >= self.list.todos.len() {
                 break;
             }
@@ -98,7 +89,7 @@ impl TodoPanel {
                 TodoStatus::Cancelled => (TodoStatus::Cancelled.icon(), palette::RED),
             };
 
-            let marker = if is_selected { "❯" } else { " " };
+            let marker = if is_selected { LIST_MARKER } else { "  " };
             let title = truncate_to_width(&todo.title, 50);
 
             let line_style = if is_selected {
@@ -107,53 +98,19 @@ impl TodoPanel {
                 Style::default()
             };
 
-            let line = if is_selected {
-                Line::from(vec![Span::styled(
-                    format!("{marker} [{icon}] {title}"),
-                    line_style,
-                )])
-            } else {
-                Line::from(vec![
-                    Span::raw(format!("{marker} [")),
-                    Span::styled(icon, Style::default().fg(status_color).bold()),
-                    Span::raw(format!("] {title}")),
-                ])
-            };
-
-            Paragraph::new(line).render(list_chunks[i], buf);
-        }
-
-        // Scroll indicator.
-        if self.list.todos.len() > Self::VISIBLE_ITEMS {
-            let pct = self.scroll_offset as f64
-                / (self.list.todos.len() - Self::VISIBLE_ITEMS).max(1) as f64
-                * 100.0;
-            let scroll = Line::from(vec![Span::styled(
-                format!(
-                    "  {}/{} ({:.0}%)",
-                    self.scroll_offset + 1,
-                    self.list.todos.len(),
-                    pct
-                ),
+            let line = Line::from(vec![
+                Span::raw(marker),
+                Span::styled(icon, Style::default().fg(status_color)),
+                Span::raw(format!(" {title}")),
+            ]);
+            let description = Line::styled(
+                format!("  {}", todo.description.as_deref().unwrap_or("")),
                 Style::default().fg(palette::MUTED),
-            )]);
-            // Overlay scroll info in the bottom-right corner of the list area.
-            let indicator_x = chunks[0]
-                .width
-                .saturating_sub(20)
-                .min(chunks[0].width.saturating_sub(1));
-            if indicator_x < chunks[0].width && chunks[0].height > 0 {
-                let indicator_area = Rect {
-                    x: chunks[0].x + indicator_x,
-                    y: chunks[0].y + chunks[0].height.saturating_sub(1),
-                    width: (chunks[0].width - indicator_x).min(20),
-                    height: 1,
-                };
-                Paragraph::new(scroll).render(indicator_area, buf);
-            }
+            );
+            Paragraph::new(vec![line, description])
+                .style(line_style)
+                .render(Rect::new(area.x, area.y + 2 * i as u16, area.width, 2), buf);
         }
-
-        self.render_hint(chunks[1], buf);
     }
 
     fn render_add_title(&self, area: Rect, buf: &mut Buffer, input: &str) {
@@ -172,20 +129,8 @@ impl TodoPanel {
         )]))
         .render(chunks[0], buf);
 
-        let input_line = Line::from(vec![
-            Span::styled("  ❯ ", Style::default().fg(palette::BLUE)),
-            Span::styled(input, Style::default().fg(palette::TEXT)),
-            Span::styled("▏", Style::default().fg(palette::BLUE)),
-        ]);
+        let input_line = form_row("Title", input, true, 12);
         Paragraph::new(input_line).render(chunks[1], buf);
-
-        let hint = Line::from(vec![
-            Span::styled("Enter", Style::default().fg(palette::GREEN).bold()),
-            Span::styled(" next (description)  ", Style::default().fg(palette::MUTED)),
-            Span::styled("Esc", Style::default().fg(palette::BLUE).bold()),
-            Span::styled(" cancel", Style::default().fg(palette::MUTED)),
-        ]);
-        Paragraph::new(hint).render(chunks[2], buf);
     }
 
     fn render_add_description(&self, area: Rect, buf: &mut Buffer, input: &str) {
@@ -204,35 +149,7 @@ impl TodoPanel {
         )]))
         .render(chunks[0], buf);
 
-        let input_line = Line::from(vec![
-            Span::styled("  ❯ ", Style::default().fg(palette::BLUE)),
-            Span::styled(input, Style::default().fg(palette::TEXT)),
-            Span::styled("▏", Style::default().fg(palette::BLUE)),
-        ]);
+        let input_line = form_row("Description", input, true, 12);
         Paragraph::new(input_line).render(chunks[1], buf);
-
-        let hint = Line::from(vec![
-            Span::styled("Enter", Style::default().fg(palette::GREEN).bold()),
-            Span::styled(" save  ", Style::default().fg(palette::MUTED)),
-            Span::styled("Esc", Style::default().fg(palette::BLUE).bold()),
-            Span::styled(" skip description", Style::default().fg(palette::MUTED)),
-        ]);
-        Paragraph::new(hint).render(chunks[2], buf);
-    }
-
-    fn render_hint(&self, area: Rect, buf: &mut Buffer) {
-        let hints = vec![
-            Span::styled("↑↓", Style::default().fg(palette::BLUE).bold()),
-            Span::styled(" navigate  ", Style::default().fg(palette::MUTED)),
-            Span::styled("Enter", Style::default().fg(palette::GREEN).bold()),
-            Span::styled(" toggle  ", Style::default().fg(palette::MUTED)),
-            Span::styled("a", Style::default().fg(palette::GREEN).bold()),
-            Span::styled(" add  ", Style::default().fg(palette::MUTED)),
-            Span::styled("d", Style::default().fg(palette::RED).bold()),
-            Span::styled(" delete  ", Style::default().fg(palette::MUTED)),
-            Span::styled("Esc", Style::default().fg(palette::BLUE).bold()),
-            Span::styled(" close", Style::default().fg(palette::MUTED)),
-        ];
-        Paragraph::new(Line::from(hints)).render(area, buf);
     }
 }

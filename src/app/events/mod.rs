@@ -111,6 +111,9 @@ async fn handle_crossterm(
             if let Some(page) = app.ui.activity_page.as_mut() {
                 page.panel.cancel_pointer_gesture();
             }
+            if let Some(panel) = app.ui.model_panel.as_mut() {
+                panel.cancel_pointer_gesture();
+            }
             if let Some(panel) = app.ui.provider_panel.as_mut() {
                 panel.cancel_pointer_gesture();
             }
@@ -138,7 +141,8 @@ async fn handle_crossterm(
         }
         crossterm::event::Event::Paste(data) => keys::handle_paste(app, data),
         crossterm::event::Event::Mouse(mouse)
-            if app.ui.provider_panel.is_some()
+            if app.ui.model_panel.is_some()
+                || app.ui.provider_panel.is_some()
                 || app.ui.skills_panel.is_some()
                 || app.ui.mcp_panel.is_some()
                 || app.ui.diagnostics_panel.is_some()
@@ -340,8 +344,12 @@ async fn handle_app_event(app: &mut App<'_>, app_event: AppEvent) {
             app.agent_loop.phase = ActivePhase::None;
         }
         AppEvent::TurnFinished(op_id, result) => {
+            let cancelled = std::mem::take(&mut app.agent_loop.cancel.cancel_notice_pending);
             if !app.agent_loop.cancel.finish(op_id) {
                 return;
+            }
+            if cancelled {
+                announce_cancelled(app);
             }
             if std::mem::take(&mut app.agent_loop.cancel.interruption_note_pending) {
                 let ending = if app.agent_loop.pending_request.is_some() {
@@ -350,7 +358,7 @@ async fn handle_app_event(app: &mut App<'_>, app_event: AppEvent) {
                     "Wait for the user's next instruction."
                 };
                 let note = format!(
-                    "[Runtime note, not written by the user] The user interrupted (Esc) your previous turn before it finished. Your last message may be truncated, and tool calls that were in progress were interrupted or not executed. Background tasks and sub-agents started earlier keep running. {ending}"
+                    "[Runtime note, not written by the user] The user interrupted your previous turn before it finished. Your last message may be truncated, and tool calls that were in progress were interrupted or not executed. Background tasks and sub-agents started earlier keep running. {ending}"
                 );
                 app.agent_loop
                     .session
@@ -400,8 +408,8 @@ async fn handle_app_event(app: &mut App<'_>, app_event: AppEvent) {
                     app.ui.conversation_panel.scroll_to_bottom();
                 }
                 Err(crate::runner::RunnerError::Cancelled) => {
-                    // The Cancelling phase already showed the message; stay
-                    // silent here to avoid a duplicate.
+                    // `Cancelled` was already announced above; stay silent
+                    // here to avoid a duplicate.
                 }
                 Err(
                     e @ (crate::runner::RunnerError::EmptyResponse
@@ -506,8 +514,12 @@ async fn handle_app_event(app: &mut App<'_>, app_event: AppEvent) {
             session::mark_dirty(app);
         }
         AppEvent::CompactFinished(op_id, cutoff, result, cancel_token) => {
+            let cancelled = std::mem::take(&mut app.agent_loop.cancel.cancel_notice_pending);
             if !app.agent_loop.cancel.finish(op_id) {
                 return;
+            }
+            if cancelled {
+                announce_cancelled(app);
             }
             handle_compact_finished(app, cutoff, result, cancel_token);
         }
@@ -1073,6 +1085,7 @@ pub(crate) fn has_blocking_surface(app: &App<'_>) -> bool {
     app.agent_loop.pending_review.is_some()
         || app.ui.question_panel.is_some()
         || app.ui.provider_panel.is_some()
+        || app.ui.model_panel.is_some()
         || app.ui.skills_panel.is_some()
         || app.ui.mcp_panel.is_some()
         || app.ui.diagnostics_panel.is_some()
@@ -1125,6 +1138,17 @@ fn discard_reviews_for_agent(app: &mut App<'_>, generation: u64, agent_id: u64) 
 // ---------------------------------------------------------------------------
 // Per-variant AppEvent handlers
 // ---------------------------------------------------------------------------
+
+/// Shown once a cancelled operation has actually stopped.
+fn announce_cancelled(app: &mut App<'_>) {
+    app.agent_loop
+        .session
+        .conversation
+        .lock()
+        .unwrap()
+        .add_info_string("Cancelled".to_string());
+    app.ui.conversation_panel.scroll_to_bottom();
+}
 
 /// Cancel: stop the in-flight runner turn. Transitions the UI to Cancelling
 /// and does NOT go idle or start a queued request — the matching
@@ -1210,15 +1234,7 @@ async fn handle_cancel(app: &mut App<'_>) {
         .lock()
         .unwrap()
         .flush_usage();
-    app.agent_loop
-        .session
-        .conversation
-        .lock()
-        .unwrap()
-        .add_info_string(
-            "Cancellation requested; waiting for the active operation to finish.".to_string(),
-        );
-    app.ui.conversation_panel.scroll_to_bottom();
+    app.agent_loop.cancel.cancel_notice_pending = true;
     // Release any blocking UI prompts so the runner's review() / ask_user
     // futures unblock and can reach the next cancel check-point.
     if let Some(operation_id) = app.agent_loop.cancel.active_id {
@@ -1295,8 +1311,7 @@ fn handle_start_init(app: &mut App<'_>, prompt: String) {
         skill_prompt: app.agent_loop.skill_registry.catalog_prompt(),
         plan_prompt: None,
         approval_label: format!(
-            "{} approved by {} mode",
-            app.agent_loop.session.work_mode.icon(),
+            "approved by {} mode",
             app.agent_loop.session.work_mode.label()
         ),
         operation_id,
@@ -1742,7 +1757,7 @@ fn poll_finished_terminals(app: &mut App<'_>) {
                     .lock()
                     .unwrap()
                     .add_info_string(format!(
-                        "\u{1F5A5} terminal [{}] {} — {status}",
+                        "terminal [{}] {} — {status}",
                         pane.task_id, pane.name
                     ));
                 app.ui.conversation_panel.scroll_to_bottom();
@@ -2103,12 +2118,15 @@ mod tests {
         ));
         app.agent_loop.cancel.active_id = Some(crate::cancel::OperationId(42));
         let original_input = app.ui.input_panel.get_content();
+        // The graph is drawn inside the centered modal; scroll over its first
+        // list row rather than a fixed screen corner.
+        let frame = crate::ui::components::modal::Modal::frame(area);
         super::handle_crossterm(
             &mut app,
             TerminalEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::ScrollDown,
-                column: 2,
-                row: 2,
+                column: frame.x + 3,
+                row: frame.y + 4,
                 modifiers: KeyModifiers::NONE,
             }),
         )
@@ -3085,6 +3103,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ctrl_z_interrupts_the_turn_only_when_a_message_is_queued() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let ctrl_z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        let cancel_sent = |app: &mut crate::app::App<'_>| {
+            std::iter::from_fn(|| app.events.try_next())
+                .any(|event| matches!(event, Event::App(AppEvent::Cancel)))
+        };
+
+        let mut app = cancellation_test_app().await;
+        while app.events.try_next().is_some() {}
+        super::keys::handle_key_events(&mut app, ctrl_z)
+            .await
+            .unwrap();
+        assert!(
+            !cancel_sent(&mut app),
+            "nothing queued: Ctrl+Z must not cancel"
+        );
+
+        app.agent_loop.pending_request = Some(crate::app::scheduling::UserRequest {
+            text: "send this now".into(),
+            images: Vec::new(),
+            queued_messages: Vec::new(),
+        });
+        super::keys::handle_key_events(&mut app, ctrl_z)
+            .await
+            .unwrap();
+        assert!(cancel_sent(&mut app), "queued message: Ctrl+Z must cancel");
+        handle_cancel(&mut app).await;
+        cancelled_terminal(&mut app, 7).await;
+        assert!(
+            app.agent_loop.pending_request.is_none(),
+            "the queued message must be dispatched once the turn ends"
+        );
+    }
+
+    #[tokio::test]
     async fn interruption_note_follows_outputs_once_without_starting_request() {
         use async_openai::types::responses::{FunctionToolCall, OutputItem};
         let mut app = cancellation_test_app().await;
@@ -3104,6 +3158,21 @@ mod tests {
             }));
         handle_cancel(&mut app).await;
         handle_cancel(&mut app).await;
+        let infos = |app: &crate::App<'_>| {
+            app.ui
+                .conversation_panel
+                .items_snapshot()
+                .iter()
+                .filter_map(|item| match item {
+                    MessageItem::Info(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            infos(&app).is_empty(),
+            "the status bar shows Cancelling; nothing is written until the turn stops"
+        );
         crate::runner::ensure_tool_output_pairing(
             &app.agent_loop.session.conversation,
             &crate::tool_outcome::CallInterruption::NotStartedCancelled,
@@ -3116,11 +3185,20 @@ mod tests {
             app.agent_loop.cancel.next_id, 7,
             "metadata must not start a request"
         );
+        assert_eq!(
+            infos(&app),
+            ["Cancelled"],
+            "announced once, after it stopped"
+        );
         let items = app.ui.conversation_panel.items_snapshot();
+        let cancelled = items
+            .iter()
+            .position(|item| matches!(item, MessageItem::Info(text) if text == "Cancelled"))
+            .unwrap();
         let notes: Vec<_> = items.iter().enumerate().filter(|(_, item)| matches!(item, MessageItem::Meta { text, .. } if text.starts_with("[Runtime note, not written by the user]"))).collect();
         assert_eq!(notes.len(), 1);
         let output = items.iter().position(|item| matches!(item, MessageItem::ToolOutput { output, .. } if output.call_id == "interrupted-call")).unwrap();
-        assert!(output < notes[0].0);
+        assert!(output < cancelled && cancelled < notes[0].0);
         assert!(
             matches!(notes[0].1, MessageItem::Meta { text, .. } if text.ends_with("Wait for the user's next instruction."))
         );

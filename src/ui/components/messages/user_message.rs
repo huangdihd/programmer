@@ -88,7 +88,15 @@ fn display_lines(
     let mut lines = Vec::new();
     let mut prompt_rendered = false;
 
-    for content in &message.content {
+    for (index, content) in message.content.iter().enumerate() {
+        if matches!(content, InputContent::InputText(text) if crate::session_images::is_annotation(&text.text))
+            && matches!(
+                message.content.get(index + 1),
+                Some(InputContent::InputImage(_))
+            )
+        {
+            continue;
+        }
         match content {
             InputContent::InputText(text) => {
                 let text = strip_pasted_image_placeholders(&text.text);
@@ -104,7 +112,7 @@ fn display_lines(
                 }
             }
             InputContent::InputFile(_) => {
-                lines.extend(text_lines("📎 File attachment", accent, !prompt_rendered));
+                lines.extend(text_lines("+ File attachment", accent, !prompt_rendered));
                 prompt_rendered = true;
             }
         }
@@ -131,11 +139,16 @@ fn display_text(input_item: &InputItem) -> String {
         InputItem::Item(Message(Input(input_message))) => input_message
             .content
             .iter()
-            .filter_map(|input_content| match input_content {
+            .enumerate()
+            .filter(|(index, content)| {
+                !(matches!(content, InputContent::InputText(text) if crate::session_images::is_annotation(&text.text))
+                    && matches!(input_message.content.get(index + 1), Some(InputContent::InputImage(_))))
+            })
+            .filter_map(|(_, input_content)| match input_content {
                 InputContent::InputText(c) => Some(strip_pasted_image_placeholders(&c.text)),
                 // The image itself is rendered as a preview below.
                 InputContent::InputImage(_) => None,
-                InputContent::InputFile(_) => Some("📎 File attachment".to_string()),
+                InputContent::InputFile(_) => Some("+ File attachment".to_string()),
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -204,6 +217,25 @@ mod tests {
             role: async_openai::types::responses::InputRole::User,
             status: Some(OutputStatus::Completed),
         })))
+    }
+
+    #[test]
+    fn restored_image_paths_are_in_history_but_not_displayed() {
+        let mut input = pasted_image_message(png_data_url());
+        let InputItem::Item(Message(Input(message))) = &mut input else {
+            panic!("input message")
+        };
+        message.content.insert(
+            0,
+            crate::session_images::annotation(2, std::path::Path::new("/tmp/example.png")),
+        );
+        let serialized = serde_json::to_string(&input).unwrap();
+        assert!(serialized.contains("[Image #2: /tmp/example.png]"));
+        let restored: InputItem = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(display_text(&restored), "Can you see this?");
+        let previews = crate::ui::image_preview::ImagePreviewStore::default();
+        let lines = display_lines(&restored, 40, palette::BLUE, Some(&previews));
+        assert!(!format!("{lines:?}").contains("/tmp/example.png"));
     }
 
     #[test]

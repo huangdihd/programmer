@@ -39,13 +39,26 @@ impl MemoryModel {
     /// user line, so an elliptical follow-up ("do it the same way") can still
     /// match. Recalled entries are reinforced so fresh, often-used memories
     /// outrank stale ones next time.
+    #[allow(dead_code)] // Compatibility entry point for callers without an explicit workspace.
     pub(crate) async fn associate(
         &self,
         context: &str,
         query: &str,
         excluded: &std::collections::HashSet<String>,
     ) -> Result<Vec<MemoryEntry>, String> {
-        let manager = MemoryManager::for_current_dir()?;
+        let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
+        self.associate_in(context, query, excluded, &workspace)
+            .await
+    }
+
+    pub(crate) async fn associate_in(
+        &self,
+        context: &str,
+        query: &str,
+        excluded: &std::collections::HashSet<String>,
+        workspace: &std::path::Path,
+    ) -> Result<Vec<MemoryEntry>, String> {
+        let manager = MemoryManager::for_workspace(workspace)?;
         let config = crate::config::programmer_config::MemoryConfig::default();
         let mut entries = manager.retrieve_excluding(query, &config, excluded)?;
         let ids = self.select(context, query, &entries).await?;
@@ -348,9 +361,34 @@ pub(crate) async fn run_excluding(
     model: Option<&MemoryModel>,
     excluded: &std::collections::HashSet<String>,
 ) -> Result<String, String> {
+    run_excluding_context(arguments, model, excluded, None).await
+}
+
+pub(crate) async fn run_excluding_in(
+    arguments: &str,
+    model: Option<&MemoryModel>,
+    excluded: &std::collections::HashSet<String>,
+    workspace: &std::path::Path,
+) -> Result<String, String> {
+    run_excluding_context(arguments, model, excluded, Some(workspace)).await
+}
+
+async fn run_excluding_context(
+    arguments: &str,
+    model: Option<&MemoryModel>,
+    excluded: &std::collections::HashSet<String>,
+    workspace: Option<&std::path::Path>,
+) -> Result<String, String> {
     let args: Args = serde_json::from_str(arguments)
         .map_err(|error| format!("error: invalid arguments: {error}"))?;
-    let manager = MemoryManager::for_current_dir().map_err(|error| format!("error: {error}"))?;
+    if args.action == "dream" {
+        return Err("error: Dream is only available through the `/memory dream` command".into());
+    }
+    let manager = match workspace {
+        Some(workspace) => MemoryManager::for_workspace(workspace),
+        None => MemoryManager::for_current_dir(),
+    }
+    .map_err(|error| format!("error: {error}"))?;
 
     match args.action.as_str() {
         "remember" => {
@@ -413,13 +451,6 @@ pub(crate) async fn run_excluding(
                 .forget(&id)
                 .map_err(|error| format!("error: {error}"))?;
             Ok(format!("Forgot memory {id}"))
-        }
-        "dream" => {
-            // Dream stays a user-facing control: consolidating long-term memory
-            // is not something an agent may trigger on its own, so this action
-            // is deliberately absent from the advertised tool schema and is only
-            // reachable through `/memory dream`.
-            Err("error: Dream is only available through the `/memory dream` command".to_string())
         }
         other => Err(format!(
             "error: unknown action '{other}' — use remember, recall, list, update, or forget"

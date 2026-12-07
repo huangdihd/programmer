@@ -29,7 +29,7 @@ pub mod types;
 use client::McpClient;
 use http_client::McpHttpClient;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use types::{CallToolResult, McpServerConfig, McpTool};
 
@@ -222,8 +222,9 @@ impl McpServer {
 }
 
 /// Manages all configured MCP server connections.
+#[derive(Clone, Default)]
 pub struct McpManager {
-    servers: HashMap<String, McpServer>,
+    servers: HashMap<String, Arc<McpServer>>,
     pub(crate) startup_errors: Vec<String>,
 }
 
@@ -256,12 +257,39 @@ impl McpServerStatus {
 }
 
 impl McpManager {
+    /// Combine independently connected servers without duplicating connections.
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.servers.extend(other.servers);
+        self.startup_errors.extend(other.startup_errors);
+    }
+
     /// Initialise all configured MCP servers concurrently and report each
     /// connection as it completes, so one slow or hung server delays startup
     /// by its own handshake timeout rather than adding to every other server's.
     pub(crate) async fn from_config_with_updates<F>(
         configs: &[McpServerConfig],
         workspace_root: &str,
+        on_update: F,
+    ) -> Self
+    where
+        F: FnMut(String, McpConnectionState),
+    {
+        Self::connect_config(configs, workspace_root, None, on_update).await
+    }
+
+    /// Connect session-owned servers without consulting process-global security.
+    pub(crate) async fn from_config_with_security(
+        configs: &[McpServerConfig],
+        workspace_root: &str,
+        security: &crate::security::SecurityManager,
+    ) -> Self {
+        Self::connect_config(configs, workspace_root, Some(security), |_, _| {}).await
+    }
+
+    async fn connect_config<F>(
+        configs: &[McpServerConfig],
+        workspace_root: &str,
+        security: Option<&crate::security::SecurityManager>,
         mut on_update: F,
     ) -> Self
     where
@@ -272,9 +300,12 @@ impl McpManager {
         let mut pending: FuturesUnordered<_> = configs
             .iter()
             .enumerate()
-            .map(
-                |(index, cfg)| async move { (index, Self::connect_one(cfg, workspace_root).await) },
-            )
+            .map(|(index, cfg)| async move {
+                (
+                    index,
+                    Self::connect_one(cfg, workspace_root, security).await,
+                )
+            })
             .collect();
         let mut results: Vec<Option<Result<McpServer, String>>> =
             configs.iter().map(|_| None).collect();
@@ -291,12 +322,12 @@ impl McpManager {
 
         // Assemble in configuration order so errors are reported
         // deterministically and a duplicated name resolves as before.
-        let mut servers: HashMap<String, McpServer> = HashMap::new();
+        let mut servers: HashMap<String, Arc<McpServer>> = HashMap::new();
         let mut startup_errors: Vec<String> = Vec::new();
         for (cfg, result) in configs.iter().zip(results) {
             match result {
                 Some(Ok(server)) => {
-                    servers.insert(cfg.name.clone(), server);
+                    servers.insert(cfg.name.clone(), Arc::new(server));
                 }
                 Some(Err(e)) => startup_errors.push(format!("MCP server '{}': {e}", cfg.name)),
                 None => {}
@@ -309,19 +340,27 @@ impl McpManager {
         }
     }
 
-    async fn connect_one(cfg: &McpServerConfig, workspace_root: &str) -> Result<McpServer, String> {
+    async fn connect_one(
+        cfg: &McpServerConfig,
+        workspace_root: &str,
+        security: Option<&crate::security::SecurityManager>,
+    ) -> Result<McpServer, String> {
         let client = match &cfg.url {
             // Remote server: Streamable HTTP; `env` doubles as extra headers.
             Some(url) => McpConn::Http(McpHttpClient::new(url, &cfg.env)?),
             None if cfg.command.trim().is_empty() => {
                 return Err("no command or url configured".to_string());
             }
-            None => McpConn::Stdio(McpClient::spawn(
-                &cfg.command,
-                &cfg.args,
-                &cfg.env,
-                workspace_root,
-            )?),
+            None => McpConn::Stdio(match security {
+                Some(security) => McpClient::spawn_with_security(
+                    &cfg.command,
+                    &cfg.args,
+                    &cfg.env,
+                    workspace_root,
+                    security,
+                )?,
+                None => McpClient::spawn(&cfg.command, &cfg.args, &cfg.env, workspace_root)?,
+            }),
         };
 
         // Step 1: initialize — declare roots capability.

@@ -16,7 +16,6 @@
 use crate::app::{App, PointerTarget};
 use crate::ui::components::completion_popup::CompletionPopup;
 use crate::ui::components::conversation_panel::conversation_panel::ActivePhase;
-use crate::ui::components::logo::Logo;
 use crate::ui::components::status_bar::status_bar::StatusState;
 use crate::ui::markdown_theme::palette;
 use crate::ui::theme::role;
@@ -318,7 +317,7 @@ impl App<'_> {
 
             let mut lines: Vec<Line> = vec![
                 Line::from(vec![
-                    Span::styled("🛡  ", Style::default().fg(palette::YELLOW)),
+                    Span::styled("? ", Style::default().fg(palette::YELLOW)),
                     Span::styled(
                         format!("Approve tool call?  ({current}/{total})"),
                         Style::default()
@@ -414,7 +413,7 @@ impl App<'_> {
 
             let mut lines: Vec<Line> = vec![
                 Line::from(vec![Span::styled(
-                    "\u{1f4cb}  Plan received. Choose how to execute:",
+                    "\u{25c6} Plan received. Choose how to execute:",
                     Style::default()
                         .fg(palette::TEXT)
                         .add_modifier(Modifier::BOLD),
@@ -583,7 +582,15 @@ impl Widget for &mut App<'_> {
             .map(|request| request.text.clone());
         let theme = self.config.theme;
         let terminal_pane = self.ui.terminal_pane.is_some();
+        crate::ui::image_preview::begin_kitty_frame();
         self.render_content(area, buf);
+        if let Some(viewer) = self.ui.image_viewer.as_mut() {
+            viewer.progress_hidden_kitty_upload(buf);
+        }
+        if let Some(panel) = self.ui.agent_panel.as_mut() {
+            panel.progress_hidden_kitty_upload(buf);
+        }
+        crate::ui::image_preview::finish_kitty_frame(buf);
         // A child terminal owns its ANSI colors, not the application's theme.
         if !terminal_pane {
             crate::ui::theme::apply(theme, area, buf);
@@ -602,7 +609,8 @@ impl App<'_> {
             self.ui.clear_pointer_feedback();
             self.ui.conversation_panel.clear_pointer_feedback();
         }
-        let full_screen_surface = self.ui.provider_panel.is_some()
+        let full_screen_surface = self.ui.model_panel.is_some()
+            || self.ui.provider_panel.is_some()
             || self.ui.rewind_panel.is_some()
             || self.ui.skills_panel.is_some()
             || self.ui.mcp_panel.is_some()
@@ -614,6 +622,11 @@ impl App<'_> {
         if full_screen_surface {
             self.ui.clear_pointer_feedback();
             self.ui.conversation_panel.clear_pointer_feedback();
+        }
+        if let Some(panel) = &mut self.ui.model_panel {
+            panel.refresh(&self.provider_manager);
+            panel.render(area, buf);
+            return;
         }
         if let Some(panel) = &self.ui.provider_panel {
             panel.render(&self.config, &self.provider_manager, area, buf);
@@ -633,6 +646,7 @@ impl App<'_> {
             panel.render(
                 &self.config,
                 self.mcp_runtime.connections().map(AsRef::as_ref),
+                self.mcp_runtime.statuses(),
                 area,
                 buf,
             );
@@ -750,46 +764,15 @@ impl App<'_> {
             self.ui.input_panel.needed_height()
         };
 
-        // ---- logo at top (full width, even with sidebar open) ----
-        let vert = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2), // logo
-                Constraint::Min(1),    // content area
-            ])
-            .split(area);
-        let title = if self.agent_loop.session.title.is_empty() {
-            "Programmer"
-        } else {
-            &self.agent_loop.session.title
-        };
-        let content_area = vert[1];
-        let sidebar_divider_x = self.ui.sidebar.as_ref().map(|_| {
-            content_area
-                .right()
-                .saturating_sub(sidebar_width(self.ui.sidebar_width, content_area.width))
-        });
+        // No title bar: the session title lives in the sidebar and the Dream
+        // indicator in the footer, so the transcript starts on the first row.
+        let content_area = area;
+        self.ui.footer.expand_all = self.ui.conversation_panel.expand_all;
         let sidebar_resize_preview_x = self.ui.sidebar_resize_preview.map(|width| {
             content_area
                 .right()
                 .saturating_sub(sidebar_width(width, content_area.width))
         });
-        let mut logo = Logo::new(title)
-            .with_dream(self.dream_active.load(std::sync::atomic::Ordering::Relaxed));
-        if let Some(x) = sidebar_divider_x {
-            logo = logo.with_divider_at(x);
-        }
-        logo.render(vert[0], buf);
-        if let Some(x) = sidebar_resize_preview_x.filter(|x| Some(*x) != sidebar_divider_x)
-            && let Some(cell) = buf.cell_mut((x, vert[0].y + 1))
-        {
-            cell.set_symbol("┬").set_style(
-                Style::default()
-                    .fg(role::FOCUS)
-                    .bg(palette::CODE_BG)
-                    .add_modifier(Modifier::BOLD),
-            );
-        }
 
         // ---- sidebar: conditionally split the content area horizontally ----
         if self.ui.sidebar.is_some() {
@@ -802,7 +785,12 @@ impl App<'_> {
                 ])
                 .split(content_area);
 
-            let main_area = horiz[0];
+            // One blank column before the sidebar border, so bordered widgets in
+            // the main area (input box, prompts) never butt against it as `││`.
+            let main_area = Rect {
+                width: horiz[0].width.saturating_sub(1),
+                ..horiz[0]
+            };
             if self.ui.sidebar_resizing {
                 let cache_valid =
                     self.ui
@@ -842,11 +830,11 @@ impl App<'_> {
                 .snapshot_for_sidebar(&expanded_task_ids);
             let sidebar_agents = self.agent_loop.session.agents.snapshot_all();
             let hover_row = match self.ui.pointer_hover {
-                Some(PointerTarget::Sidebar { row }) => Some(row),
+                Some(PointerTarget::Sidebar { row, segment }) => Some((row, segment)),
                 _ => None,
             };
             let pressed_row = match self.ui.pointer_pressed {
-                Some(PointerTarget::Sidebar { row }) => Some(row),
+                Some(PointerTarget::Sidebar { row, segment }) => Some((row, segment)),
                 _ => None,
             };
             let hover_background = self.ui.pointer_hover_background();
@@ -863,6 +851,18 @@ impl App<'_> {
                 .map_or(self.config.default_provider.as_str(), |(provider, _)| {
                     provider
                 });
+            let sidebar = self.ui.sidebar.as_mut().unwrap();
+            sidebar
+                .session_title
+                .clone_from(&self.agent_loop.session.title);
+            sidebar
+                .model
+                .clone_from(&self.agent_loop.session.current_model);
+            if sidebar.page == crate::ui::components::sidebar::SidebarPage::Turns {
+                sidebar
+                    .turn_loader
+                    .update(&self.agent_loop.session.conversation, &mut sidebar.turns);
+            }
             let diagnostics_state = self.agent_loop.session.diagnostics_state.lock().unwrap();
             self.ui.sidebar.as_mut().unwrap().render(
                 horiz[1],
@@ -876,6 +876,7 @@ impl App<'_> {
                 &self.ui.todo_list,
                 &sidebar_tasks,
                 &sidebar_agents,
+                self.dream_active.load(std::sync::atomic::Ordering::Relaxed),
             );
             if matches!(self.ui.pointer_hover, Some(PointerTarget::SidebarResize)) {
                 let x = sidebar_resize_preview_x.unwrap_or(horiz[1].x);

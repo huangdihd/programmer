@@ -14,6 +14,24 @@ pub(super) fn search(
     offset: usize,
     limit: usize,
 ) -> Result<String, String> {
+    search_with_presence(
+        manager,
+        query,
+        workspace,
+        offset,
+        limit,
+        super::online::is_online,
+    )
+}
+
+pub(super) fn search_with_presence(
+    manager: &SessionManager,
+    query: &str,
+    workspace: Option<&str>,
+    offset: usize,
+    limit: usize,
+    presence: impl Fn(&str) -> Result<bool, String>,
+) -> Result<String, String> {
     let query = query.trim();
     if query.is_empty() || query.len() > 1024 {
         return Err("Search query must contain 1–1024 bytes of non-whitespace text".into());
@@ -58,9 +76,11 @@ pub(super) fn search(
             .take(3)
             .collect();
         if !hits.is_empty() {
-            results.push(json!({"session_id": meta.uuid,
+            let mut result = json!({"session_id": meta.uuid,
                 "title": meta.title.chars().take(160).collect::<String>(),
-                "workspace": meta.working_dir, "updated_at": meta.updated_at, "matches": hits}));
+                "workspace": meta.working_dir, "updated_at": meta.updated_at, "matches": hits});
+            super::add_online_status(&mut result, presence(&meta.uuid));
+            results.push(result);
             if results.len() == limit {
                 break;
             }

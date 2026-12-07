@@ -29,6 +29,6 @@ impl InfoMessage {
     }
 
     pub fn into_paragraph(self) -> Paragraph<'static> {
-        notice("ℹ", palette::CYAN, palette::MUTED, self.message)
+        notice("\u{b7}", palette::FAINT, palette::MUTED, self.message)
     }
 }

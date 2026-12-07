@@ -28,7 +28,8 @@ pub fn tool() -> Tool {
         NAME,
         "Read a local image and return it as visual input. Use this instead of \
          read_file when you need to inspect what an image contains. The path may \
-         be absolute, relative to the working directory, or start with ~/.",
+         be absolute, relative to the working directory, or start with ~/. \
+         Pasted user images include [Image #N: path] in the message; use that path to read them.",
         json!({
             "path": {
                 "type": "string",

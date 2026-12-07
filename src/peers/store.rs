@@ -37,6 +37,8 @@ pub(crate) struct PeerEnvelope {
     pub(crate) answer: Option<String>,
     pub(crate) created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_online: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) related_delegation_id: Option<String>,
 }
 
@@ -56,6 +58,7 @@ impl PeerEnvelope {
             body,
             answer,
             related_delegation_id: None,
+            target_online: None,
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|error| error.to_string())?
@@ -93,6 +96,10 @@ pub(crate) fn validate_uuid(value: &str) -> Result<()> {
 }
 
 pub(crate) fn root() -> Result<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(root) = std::env::var_os("PROGRAMMER_TEST_CONFIG_DIR") {
+        return Ok(PathBuf::from(root).join("peer-inboxes"));
+    }
     dirs::config_dir()
         .map(|path| path.join("programmer").join("peer-inboxes"))
         .ok_or_else(|| "Cannot determine configuration directory for peer inboxes".into())
@@ -286,6 +293,47 @@ impl Store {
         match fs::remove_file(path) {
             Ok(()) => Ok(delegation),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(unavailable.into()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Serialize answer ownership with source-side withdrawal. The durable
+    /// Question remains recoverable if a process dies while holding this lock.
+    pub(crate) fn question_guard(&self, id: &str) -> Result<Option<fs::File>> {
+        use fs2::FileExt;
+        validate_uuid(id)?;
+        let root = self.root.join(".question-locks");
+        check_directories(&root, true)?;
+        let file = super::online::open(&root, id)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(file)),
+            // Windows reports a held lock as ERROR_LOCK_VIOLATION (33), which
+            // Rust does not map to WouldBlock.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || cfg!(windows) && error.raw_os_error() == Some(33) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Caller holds question_guard; unlike remove, absence is not success.
+    pub(crate) fn withdraw_question(&self, question: &PeerEnvelope) -> Result<bool> {
+        let pending = self.pending(&question.to)?;
+        if !pending.iter().any(|message| message == question) {
+            return Ok(false);
+        }
+        if question.kind != PeerKind::Question {
+            return Err("Only questions may be withdrawn".into());
+        }
+        let path = self
+            .inbox(&question.to, false)?
+            .join(format!("{}.json", question.id));
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.to_string()),
         }
     }

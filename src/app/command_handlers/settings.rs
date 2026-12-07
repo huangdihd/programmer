@@ -546,13 +546,10 @@ fn permission_usage() -> String {
 fn model(app: &mut App<'_>, model: String) -> CommandOutcome {
     let model = model.trim().to_string();
     if model.is_empty() {
-        app.agent_loop
-            .session
-            .conversation
-            .lock()
-            .unwrap()
-            .add_info_string("usage: /model <provider/model> — e.g. /model openai/gpt-4o");
-        app.ui.conversation_panel.scroll_to_bottom();
+        app.ui.model_panel = Some(crate::ui::components::model_panel::ModelPanel::new(
+            &app.provider_manager,
+            &app.agent_loop.session.current_model,
+        ));
         return CommandOutcome::without_history(true);
     }
 

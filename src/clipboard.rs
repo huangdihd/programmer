@@ -21,6 +21,7 @@ use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 pub struct ClipboardImage {
     /// Encoded image bytes: the original file for copied files, PNG otherwise.
     pub bytes: Vec<u8>,
+    pub source_path: Option<std::path::PathBuf>,
     pub width: usize,
     pub height: usize,
 }
@@ -52,6 +53,7 @@ pub fn read_images() -> Result<Vec<ClipboardImage>, String> {
 
     Ok(vec![ClipboardImage {
         bytes: png,
+        source_path: None,
         width: image.width,
         height: image.height,
     }])
@@ -87,6 +89,10 @@ fn read_image_files(paths: &[std::path::PathBuf]) -> Result<Vec<ClipboardImage>,
         let bytes = std::fs::read(path)
             .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
         images.push(ClipboardImage {
+            source_path: Some(
+                std::fs::canonicalize(path)
+                    .map_err(|error| format!("failed to resolve {}: {error}", path.display()))?,
+            ),
             bytes,
             width: width as usize,
             height: height as usize,

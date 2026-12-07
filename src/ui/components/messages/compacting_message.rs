@@ -26,7 +26,7 @@ impl CompactingMessage {
     pub fn into_paragraph() -> Paragraph<'static> {
         notice(
             "⧉",
-            palette::CYAN,
+            palette::BLUE,
             palette::MUTED,
             "Compacting context…".to_string(),
         )

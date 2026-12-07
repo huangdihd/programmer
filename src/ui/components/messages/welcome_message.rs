@@ -98,9 +98,13 @@ impl WelcomeMessage {
     }
 
     fn split_columns(area: Rect) -> (Rect, Rect) {
+        // Wide enough for the project URL plus a one-column margin on each
+        // side, so the link never touches the card border or the divider.
+        let url_width = PROJECT_URL.len() as u16 + 2;
+        let left = (area.width * 38 / 100).max(url_width).min(area.width / 2);
         let columns = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+            .constraints([Constraint::Length(left), Constraint::Min(1)])
             .split(area);
         (columns[0], columns[1])
     }
@@ -163,6 +167,7 @@ impl WelcomeMessage {
             Line::from(vec![key("Alt+Enter"), action("new line")]),
             Line::from(vec![key("Ctrl+T"), action("work mode")]),
             Line::from(vec![key("Ctrl+B"), action("sidebar")]),
+            Line::from(vec![key("Ctrl+O"), action("expand all details")]),
             Line::from(vec![key("Mouse"), action("select / open / scroll")]),
             Line::from(""),
             heading("Quote"),
@@ -192,6 +197,7 @@ impl WelcomeMessage {
             Line::from(vec![key("Alt+Enter"), action("new line")]),
             Line::from(vec![key("Ctrl+T"), action("work mode")]),
             Line::from(vec![key("Ctrl+B"), action("sidebar")]),
+            Line::from(vec![key("Ctrl+O"), action("expand all details")]),
             Line::from(vec![key("Mouse"), action("select / open / scroll")]),
             Line::from(""),
             Line::from(vec![
@@ -226,7 +232,19 @@ impl WelcomeMessage {
         ])
     }
 
+    /// The left column minus a one-column margin on each side, when there is
+    /// room for it beside the URL.
+    fn left_area(area: Rect) -> Rect {
+        let margin = u16::from(area.width > PROJECT_URL.len() as u16);
+        Rect {
+            x: area.x.saturating_add(margin),
+            width: area.width.saturating_sub(margin * 2),
+            ..area
+        }
+    }
+
     fn render_left(&self, area: Rect, buffer: &mut Buffer) {
+        let area = Self::left_area(area);
         Paragraph::new(self.left_content())
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: true })
@@ -265,11 +283,9 @@ impl WelcomeMessage {
         let content_height = if Self::uses_columns(total_width) {
             let (left, right) = Self::split_columns(inner);
             let (_, right_content) = Self::split_right(right);
-            paragraph_height(self.left_content(), left.width, true).max(paragraph_height(
-                self.right_content(),
-                right_content.width,
-                true,
-            ))
+            paragraph_height(self.left_content(), Self::left_area(left).width, true).max(
+                paragraph_height(self.right_content(), right_content.width, true),
+            )
         } else {
             paragraph_height(
                 self.compact_content(),

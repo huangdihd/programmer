@@ -133,10 +133,7 @@ impl TurnHook for DiagnosticsHook {
         let security = self.security.as_ref().map(|security| security.snapshot());
         let cwd = match &security {
             Some(security) => security.workspace_path().to_path_buf(),
-            None => match std::env::current_dir() {
-                Ok(cwd) => cwd,
-                Err(error) => return Some(format!("Diagnostics not run: {error}")),
-            },
+            None => ctx.conversation.lock().unwrap().workspace().to_path_buf(),
         };
         ctx.surface
             .on_event(RunnerEvent::Phase(RunnerPhase::Checking));

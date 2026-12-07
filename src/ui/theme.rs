@@ -152,13 +152,14 @@ fn role_color(color: Color, light: bool) -> Option<Color> {
         role::STATUS_TOOL_RUNNING => (palette::YELLOW, YELLOW),
         role::FOCUS => (palette::BLUE, BLUE),
         role::HEADING => (palette::BLUE, BLUE),
-        role::SECTION_PROVIDERS => (palette::GREEN, GREEN),
-        role::SECTION_SKILLS => (palette::PURPLE, PURPLE),
-        role::SECTION_MCP => (palette::PURPLE, PURPLE),
-        role::SECTION_TODOS => (palette::YELLOW, YELLOW),
-        role::SECTION_TASKS => (palette::CYAN, CYAN),
-        role::SECTION_AGENTS => (palette::BLUE, BLUE),
-        role::SECTION_DIAGNOSTICS => (palette::RED, RED),
+        // Section headings share one muted tone; color is reserved for state.
+        role::SECTION_PROVIDERS
+        | role::SECTION_SKILLS
+        | role::SECTION_MCP
+        | role::SECTION_TODOS
+        | role::SECTION_TASKS
+        | role::SECTION_AGENTS
+        | role::SECTION_DIAGNOSTICS => (palette::MUTED, MUTED),
         role::TOOL_SUCCESS => (palette::GREEN, GREEN),
         role::TOOL_PENDING => (palette::YELLOW, YELLOW),
         role::TITLE => (palette::TEXT, TEXT),
@@ -302,12 +303,12 @@ mod tests {
             Color::Rgb(231, 235, 243)
         );
         for (source, token) in [
-            (palette::BLUE, role::SECTION_AGENTS),
-            (palette::GREEN, role::SECTION_PROVIDERS),
+            (palette::MUTED, role::SECTION_AGENTS),
+            (palette::MUTED, role::SECTION_PROVIDERS),
             (palette::TEXT, role::TITLE),
-            (palette::PURPLE, role::SECTION_SKILLS),
-            (palette::YELLOW, role::SECTION_TODOS),
-            (palette::RED, role::SECTION_DIAGNOSTICS),
+            (palette::MUTED, role::SECTION_SKILLS),
+            (palette::MUTED, role::SECTION_TODOS),
+            (palette::MUTED, role::SECTION_DIAGNOSTICS),
         ] {
             assert_eq!(Some(light_color(source, false)), role_color(token, true));
         }
@@ -337,9 +338,9 @@ mod tests {
         }
         for (token, expected) in [
             (role::HEADING, BLUE),
-            (role::SECTION_PROVIDERS, GREEN),
-            (role::SECTION_SKILLS, PURPLE),
-            (role::SECTION_TODOS, YELLOW),
+            (role::SECTION_PROVIDERS, MUTED),
+            (role::SECTION_SKILLS, MUTED),
+            (role::SECTION_TODOS, MUTED),
             (role::TITLE, TEXT),
             (role::TOOL_SUCCESS, GREEN),
         ] {
@@ -368,10 +369,11 @@ mod tests {
 
     #[test]
     fn semantic_roles_separate_decoration_from_status_and_preserve_dark() {
-        assert_eq!(role_color(role::SECTION_SKILLS, true), Some(PURPLE));
+        // Section headings are decoration: one muted tone, never a status color.
+        assert_eq!(role_color(role::SECTION_SKILLS, true), Some(MUTED));
         assert_eq!(
             role_color(role::SECTION_SKILLS, false),
-            Some(palette::PURPLE)
+            Some(palette::MUTED)
         );
         assert_eq!(role_color(role::BORDER, false), Some(palette::BORDER));
         assert_eq!(
