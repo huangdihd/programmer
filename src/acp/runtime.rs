@@ -1058,7 +1058,11 @@ mod tests {
             .unwrap()
             .to_input_param("model", None, None, None);
         let serialized = serde_json::to_string(&input).unwrap();
-        assert!(serialized.contains(&format!("- Working directory: {}", workspace.0.display())));
+        // Compare JSON-escaped: Windows paths' backslashes are doubled.
+        let expected =
+            serde_json::to_string(&format!("- Working directory: {}", workspace.0.display()))
+                .unwrap();
+        assert!(serialized.contains(expected.trim_matches('"')));
         runtime.set_mode(WorkMode::Plan).unwrap();
         assert!(matches!(
             runtime.assembly.runner.policy,

@@ -911,7 +911,8 @@ mod tests {
             let content = update.fields.content.unwrap();
             let value = serde_json::to_value(&content[0]).unwrap();
             assert_eq!(value["type"], "diff");
-            assert_eq!(value["path"], "/project/file.rs");
+            let expected = std::path::Path::new("/project").join("file.rs");
+            assert_eq!(value["path"], expected.display().to_string());
             assert_eq!(value["oldText"], old_text);
             assert_eq!(value["newText"], new_text);
         }

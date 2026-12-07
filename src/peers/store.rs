@@ -307,7 +307,14 @@ impl Store {
         let file = super::online::open(&root, id)?;
         match file.try_lock_exclusive() {
             Ok(()) => Ok(Some(file)),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            // Windows reports a held lock as ERROR_LOCK_VIOLATION (33), which
+            // Rust does not map to WouldBlock.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || cfg!(windows) && error.raw_os_error() == Some(33) =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(error.to_string()),
         }
     }
