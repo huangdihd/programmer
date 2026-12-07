@@ -94,11 +94,14 @@ impl Sidebar {
         // One column of left margin keeps text off the border.
         let (all_lines, click_targets) = self.build_lines(inner.width.saturating_sub(1), data);
 
-        // Clamp scroll.
-        let navigation_height = if self.page == SidebarPage::Status {
-            3
-        } else {
+        // Fixed rows: the page tabs and the management links, plus the
+        // counts row on Now or the turn switcher on Turns. Content scrolls
+        // between them, starting `top` rows down.
+        let navigation_height = 3;
+        let top: u16 = if self.page == SidebarPage::Turns {
             2
+        } else {
+            1
         };
         let visible_height = inner.height.saturating_sub(navigation_height) as usize;
         let total_lines = all_lines.len();
@@ -111,6 +114,13 @@ impl Sidebar {
         // Build the click map for visible lines (skipping scroll offset).
         self.click_map.clear();
         self.click_map.push(ClickTarget::Tabs);
+        if top == 2 {
+            self.click_map.push(if self.turns.is_empty() {
+                ClickTarget::None
+            } else {
+                ClickTarget::TurnNav
+            });
+        }
         for target in click_targets
             .iter()
             .skip(offset as usize)
@@ -128,7 +138,7 @@ impl Sidebar {
                 return None;
             }
             let mut first = row;
-            while first > 1 && self.click_map.get(first - 1) == Some(target) {
+            while first > usize::from(top) && self.click_map.get(first - 1) == Some(target) {
                 first -= 1;
             }
             let mut last = row;
@@ -147,7 +157,7 @@ impl Sidebar {
             .take(visible_height)
             .enumerate()
         {
-            let y = inner.y + 1 + i as u16;
+            let y = inner.y + top + i as u16;
             if y < inner.y + inner.height {
                 let row_area = Rect {
                     x: inner.x,
@@ -163,10 +173,10 @@ impl Sidebar {
                     },
                     buf,
                 );
-                let row = i as u16 + 1;
+                let row = i as u16 + top;
                 let interactive = self
                     .click_map
-                    .get(i + 1)
+                    .get(usize::from(row))
                     .is_some_and(|target| !matches!(target, ClickTarget::None));
                 if interactive
                     && hovered_item
@@ -210,7 +220,7 @@ impl Sidebar {
             Paragraph::new(indicator_line).render(
                 Rect {
                     x,
-                    y: inner.y + visible_height as u16,
+                    y: inner.y + top - 1 + visible_height as u16,
                     width: indicator_len,
                     height: 1,
                 },
@@ -218,12 +228,15 @@ impl Sidebar {
             );
         }
         self.render_navigation_row(inner, buf, 0, true);
+        if top == 2 && inner.height > 1 {
+            self.render_turn_row(inner, buf, 1);
+        }
         if inner.height > 1 {
             self.click_map
                 .resize(inner.height as usize, ClickTarget::None);
             self.click_map[inner.height as usize - 1] = ClickTarget::ManagementLinks;
             self.render_navigation_row(inner, buf, inner.height - 1, false);
-            if self.page == SidebarPage::Status && inner.height > 2 {
+            if self.page == SidebarPage::Now && inner.height > 2 {
                 let counts = format!(
                     "Providers {} · Skills {} · MCP {}",
                     provider_models.len(),
@@ -242,7 +255,7 @@ impl Sidebar {
         // Labels sit centered in equal segments; `Sidebar::target_at` maps
         // clicks with the same segment boundaries.
         let labels: &[&str] = if tabs {
-            &["Status", "Details"]
+            &["Now", "Turns"]
         } else {
             &["providers", "skills", "MCP"]
         };
@@ -252,7 +265,7 @@ impl Sidebar {
             let selected = tabs
                 && matches!(
                     (self.page, index),
-                    (SidebarPage::Status, 0) | (SidebarPage::Details, 1)
+                    (SidebarPage::Now, 0) | (SidebarPage::Turns, 1)
                 );
             let mut style = Style::default().fg(if selected {
                 palette::TEXT
@@ -293,13 +306,87 @@ impl Sidebar {
         }
     }
 
+    /// The Turns page's fixed `‹  Turn n / m  ›` row. The arrows are
+    /// buttons; the label returns to the latest turn when one is pinned.
+    fn render_turn_row(&self, inner: Rect, buffer: &mut Buffer, row: u16) {
+        let Some(shown) = self.shown_turn() else {
+            return;
+        };
+        let total = self.turns.len();
+        let shown = shown.min(total.saturating_sub(1));
+        let arrow = u16::try_from(super::TURN_ARROW_WIDTH).unwrap_or(4);
+        let can_go_back = shown > 0;
+        let can_go_forward = self.selected_turn.is_some();
+        let pinned = self.selected_turn.is_some();
+        let label = if pinned {
+            format!("Turn {} / {total}", shown + 1)
+        } else {
+            format!("Turn {} / {total} \u{b7} latest", shown + 1)
+        };
+        let segments = [
+            (
+                Rect::new(inner.x, inner.y + row, arrow.min(inner.width), 1),
+                "\u{2039}".to_owned(),
+                can_go_back,
+            ),
+            (
+                Rect::new(
+                    inner.x + arrow.min(inner.width),
+                    inner.y + row,
+                    inner.width.saturating_sub(arrow * 2),
+                    1,
+                ),
+                label,
+                pinned,
+            ),
+            (
+                Rect::new(
+                    inner.right().saturating_sub(arrow),
+                    inner.y + row,
+                    arrow.min(inner.width),
+                    1,
+                ),
+                "\u{203a}".to_owned(),
+                can_go_forward,
+            ),
+        ];
+        for (index, (area, text, enabled)) in segments.into_iter().enumerate() {
+            let color = match (index, enabled) {
+                (1, _) => palette::TEXT,
+                (_, true) => palette::MUTED,
+                (_, false) => palette::FAINT,
+            };
+            let mut style = Style::default().fg(color);
+            if index == 1 {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            let hovered = enabled
+                && self.pointer_hover_row == Some(row)
+                && usize::from(self.pointer_hover_segment) == index;
+            let pressed = hovered && self.pointer_pressed_row == Some(row);
+            let row_style = if hovered {
+                Style::default().bg(if pressed {
+                    role::INTERACTION_PRESSED_BG
+                } else {
+                    self.pointer_hover_background
+                })
+            } else {
+                Style::default()
+            };
+            Paragraph::new(Span::styled(text, style))
+                .style(row_style)
+                .centered()
+                .render(area, buffer);
+        }
+    }
+
     /// Build a flat list of all renderable lines + click targets.
     fn build_lines(
         &self,
         width: u16,
         data: SidebarData<'_>,
     ) -> (Vec<Line<'static>>, Vec<ClickTarget>) {
-        if self.page == SidebarPage::Details {
+        if self.page == SidebarPage::Turns {
             return self.build_details_lines(width);
         }
         let mut lines: Vec<Line> = Vec::new();
@@ -386,10 +473,7 @@ impl Sidebar {
 
     fn build_details_lines(&self, width: u16) -> (Vec<Line<'static>>, Vec<ClickTarget>) {
         let mut out = DetailLines::new(width);
-        let Some(index) = self
-            .selected_turn
-            .or_else(|| self.turns.len().checked_sub(1))
-        else {
+        let Some(index) = self.shown_turn() else {
             out.text(
                 "No turns yet. Each turn's recalled memories, approvals, system events and usage show up here.",
                 palette::MUTED,
@@ -404,34 +488,12 @@ impl Sidebar {
         };
         let first_line = |text: &str| text.lines().next().unwrap_or("").to_owned();
 
-        let state = if turn.usage.is_none() {
-            " \u{b7} in progress"
-        } else {
-            ""
-        };
-        out.push(
-            Line::from(vec![
-                Span::styled(
-                    format!("Turn {}", index + 1),
-                    Style::default()
-                        .fg(palette::TEXT)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(state, Style::default().fg(palette::YELLOW)),
-            ]),
-            ClickTarget::None,
-        );
-        out.text(&first_line(&turn.prompt), palette::MUTED, 0);
+        out.text(&first_line(&turn.prompt), palette::TEXT, 0);
+        if turn.usage.is_none() {
+            out.text("in progress", palette::YELLOW, 0);
+        }
         if self.selected_turn.is_some() {
-            out.link("\u{21a9} follow latest");
-        } else {
-            out.push(
-                Line::from(Span::styled(
-                    "following latest",
-                    Style::default().fg(palette::FAINT),
-                )),
-                ClickTarget::Latest,
-            );
+            out.link("\u{21a9} back to latest");
         }
 
         let entries: Vec<_> = turn
@@ -1350,7 +1412,8 @@ mod tests {
             Some(ClickTarget::ManagementLinks)
         ));
         assert_eq!(sidebar.click_map.len(), 8);
-        assert!(buffer_text(&buffer).contains("Status"));
+        assert!(buffer_text(&buffer).contains("Now"));
+        assert!(buffer_text(&buffer).contains("Turns"));
         assert!(buffer_text(&buffer).contains("providers"));
         assert_eq!(buffer[(1, 0)].bg, sidebar.pointer_hover_background);
     }
@@ -1410,8 +1473,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(lines.len(), targets.len());
-        assert!(text.contains("Turn 2"));
-        assert!(text.contains("following latest"));
+        assert!(!text.contains("back to latest"));
         assert!(text.contains("latest prompt"));
         assert!(!text.contains("historical prompt"));
         sidebar.selected_turn = Some(0);
@@ -1423,8 +1485,7 @@ mod tests {
             .join("\n");
         assert_eq!(lines.len(), targets.len());
         for expected in [
-            "Turn 1",
-            "↩ follow latest",
+            "↩ back to latest",
             "historical prompt",
             "recalled context",
             "original arguments",
@@ -1467,7 +1528,8 @@ mod tests {
         sidebar.turns[0].system_events.clear();
         sidebar.turns[0].memory_writes.clear();
         let (lines, _) = sidebar.build_details_lines(30);
-        assert_eq!(lines[0].to_string(), "Turn 1 · in progress");
+        assert_eq!(lines[0].to_string(), "historical prompt");
+        assert_eq!(lines[1].to_string(), "in progress");
         assert_eq!(
             lines
                 .iter()
@@ -1481,7 +1543,7 @@ mod tests {
     #[test]
     fn details_handles_empty_and_invalid_selection() {
         let mut sidebar = Sidebar::new();
-        sidebar.page = SidebarPage::Details;
+        sidebar.page = SidebarPage::Turns;
         let (lines, targets) = sidebar.build_details_lines(30);
         assert!(lines[0].to_string().starts_with("  No turns yet"));
         assert_eq!(lines.len(), targets.len());

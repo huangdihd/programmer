@@ -69,19 +69,6 @@ pub(crate) struct TurnUsage {
     pub(crate) recall: Option<usize>,
 }
 
-/// Only actual user messages start turns. Preamble entries belong to no turn.
-/// Compaction and usage records remain within the user turn that produced them.
-pub(crate) fn turn_index_for_entry(entries: &[MessageItem], index: usize) -> Option<usize> {
-    if index >= entries.len() {
-        return None;
-    }
-    entries[..=index]
-        .iter()
-        .filter(|entry| user_prompt(entry).is_some())
-        .count()
-        .checked_sub(1)
-}
-
 #[cfg(test)]
 pub(crate) fn summarize_turns(entries: &[MessageItem]) -> Vec<TurnSummary> {
     let mut turns: Vec<TurnSummary> = Vec::new();
@@ -587,22 +574,6 @@ mod tests {
         assert_eq!((turns[1].start_index, turns[1].end_index), (6, 8));
         assert_eq!(turns[1].prompt, "");
         assert_eq!(turns[1].usage, None);
-        for (index, expected) in [
-            None,
-            None,
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(1),
-            Some(1),
-            None,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            assert_eq!(turn_index_for_entry(&entries, index), expected);
-        }
         assert!(summarize_turns(&[]).is_empty());
         assert!(summarize_turns(&entries[..2]).is_empty());
     }

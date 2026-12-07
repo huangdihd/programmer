@@ -44,9 +44,10 @@ fn sidebar_pointer_target(app: &App<'_>, mouse: MouseEvent) -> Option<PointerTar
     }
     let row = mouse.row - area.y;
     let segment = match sidebar.target_at(mouse.column, mouse.row) {
-        Some(ClickTarget::Page(crate::ui::components::sidebar::SidebarPage::Details))
-        | Some(ClickTarget::Skills) => 1,
-        Some(ClickTarget::Mcp) => 2,
+        Some(ClickTarget::Page(crate::ui::components::sidebar::SidebarPage::Turns))
+        | Some(ClickTarget::Skills)
+        | Some(ClickTarget::Latest) => 1,
+        Some(ClickTarget::Mcp) | Some(ClickTarget::TurnNext) => 2,
         _ => 0,
     };
     sidebar
@@ -798,16 +799,6 @@ pub(crate) async fn handle_mouse(app: &mut App<'_>, mouse: MouseEvent) -> color_
                 .pointer_up(mouse.column, mouse.row);
             match selection_end {
                 SelectionEnd::Click { column, row } => {
-                    if let Some(turn) = app
-                        .ui
-                        .conversation_panel
-                        .details_turn_at_buffer(column, row)
-                    {
-                        app.ui
-                            .sidebar
-                            .get_or_insert_with(crate::ui::components::sidebar::Sidebar::new)
-                            .select_turn(Some(turn));
-                    }
                     if let Err(error) = app.ui.conversation_panel.handle_buffer_click(column, row) {
                         app.agent_loop
                             .session
@@ -869,6 +860,16 @@ fn handle_sidebar_click(app: &mut App<'_>, target: &ClickTarget) {
                 sidebar.select_turn(None);
             }
         }
+        ClickTarget::TurnPrev => {
+            if let Some(sidebar) = app.ui.sidebar.as_mut() {
+                sidebar.previous_turn();
+            }
+        }
+        ClickTarget::TurnNext => {
+            if let Some(sidebar) = app.ui.sidebar.as_mut() {
+                sidebar.next_turn();
+            }
+        }
         ClickTarget::Model => activate_footer(app, FooterTarget::Model),
         ClickTarget::Providers => {
             app.ui.provider_panel =
@@ -880,7 +881,7 @@ fn handle_sidebar_click(app: &mut App<'_>, target: &ClickTarget) {
         ClickTarget::Mcp | ClickTarget::McpServer(_) => {
             app.ui.mcp_panel = Some(crate::ui::components::mcp_panel::McpPanel::new())
         }
-        ClickTarget::Tabs | ClickTarget::ManagementLinks => {}
+        ClickTarget::Tabs | ClickTarget::TurnNav | ClickTarget::ManagementLinks => {}
         ClickTarget::Section(key) => {
             if let Some(ref mut s) = app.ui.sidebar {
                 s.toggle_section(*key);
@@ -993,7 +994,7 @@ mod tests {
         .await
         .unwrap();
         handle_mouse(&mut app, mouse(column, row)).await.unwrap();
-        assert_eq!(app.ui.sidebar.as_ref().unwrap().page, SidebarPage::Details);
+        assert_eq!(app.ui.sidebar.as_ref().unwrap().page, SidebarPage::Turns);
         handle_sidebar_click(&mut app, &ClickTarget::Model);
         assert_eq!(app.ui.input_panel.get_content(), "/model ");
         handle_sidebar_click(&mut app, &ClickTarget::Providers);

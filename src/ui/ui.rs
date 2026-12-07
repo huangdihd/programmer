@@ -858,7 +858,7 @@ impl App<'_> {
             sidebar
                 .model
                 .clone_from(&self.agent_loop.session.current_model);
-            if sidebar.page == crate::ui::components::sidebar::SidebarPage::Details {
+            if sidebar.page == crate::ui::components::sidebar::SidebarPage::Turns {
                 sidebar
                     .turn_loader
                     .update(&self.agent_loop.session.conversation, &mut sidebar.turns);

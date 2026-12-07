@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Status and per-turn Details sidebar, toggled with `Ctrl+B`.
+//! `Now` (live status) and `Turns` (per-turn record) sidebar, toggled with `Ctrl+B`.
 //!
 //! Operational sections retain their disclosure and item actions. The sidebar
 //! owns page/turn selection and the visible click map; wheel scrolling applies
@@ -23,11 +23,14 @@ mod turn_loader;
 pub(crate) mod turns;
 pub mod ui;
 
+/// Columns at each end of the turn row that act as the `‹` / `›` buttons.
+pub(crate) const TURN_ARROW_WIDTH: u32 = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarPage {
     #[default]
-    Status,
-    Details,
+    Now,
+    Turns,
 }
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -55,6 +58,11 @@ pub(crate) struct SectionState {
 pub enum ClickTarget {
     Tabs,
     Page(SidebarPage),
+    /// The fixed `‹ Turn n / m ›` row on the Turns page; `target_at`
+    /// resolves it to `TurnPrev`, `Latest` or `TurnNext` by column.
+    TurnNav,
+    TurnPrev,
+    TurnNext,
     Model,
     Providers,
     Skills,
@@ -130,7 +138,7 @@ impl Sidebar {
             },
         ];
         Sidebar {
-            page: SidebarPage::Status,
+            page: SidebarPage::Now,
             selected_turn: None,
             session_title: String::new(),
             model: String::new(),
@@ -160,10 +168,20 @@ impl Sidebar {
         let column = u32::from(column - area.x - 1);
         Some(match target {
             ClickTarget::Tabs => ClickTarget::Page(if ((column + 1) * 2 - 1) / width == 0 {
-                SidebarPage::Status
+                SidebarPage::Now
             } else {
-                SidebarPage::Details
+                SidebarPage::Turns
             }),
+            ClickTarget::TurnNav => {
+                let width = width.max(1);
+                if column < TURN_ARROW_WIDTH {
+                    ClickTarget::TurnPrev
+                } else if column + TURN_ARROW_WIDTH >= width {
+                    ClickTarget::TurnNext
+                } else {
+                    ClickTarget::Latest
+                }
+            }
             ClickTarget::ManagementLinks => match ((column + 1) * 3 - 1) / width {
                 0 => ClickTarget::Providers,
                 1 => ClickTarget::Skills,
@@ -178,9 +196,39 @@ impl Sidebar {
         self.scroll_offset = 0;
     }
 
+    /// Pin a turn on the Turns page; `None` follows the latest turn.
     pub(crate) fn select_turn(&mut self, turn: Option<usize>) {
         self.selected_turn = turn;
-        self.select_page(SidebarPage::Details);
+        self.scroll_offset = 0;
+    }
+
+    /// The turn the Turns page shows: the pinned one, else the latest.
+    pub(crate) fn shown_turn(&self) -> Option<usize> {
+        self.selected_turn
+            .or_else(|| self.turns.len().checked_sub(1))
+    }
+
+    /// Step to the previous turn; stepping back from "latest" pins the turn
+    /// before it.
+    pub(crate) fn previous_turn(&mut self) {
+        if let Some(shown) = self.shown_turn()
+            && shown > 0
+        {
+            self.select_turn(Some(shown.min(self.turns.len()) - 1));
+        }
+    }
+
+    /// Step to the next turn; reaching the last one follows the latest again.
+    pub(crate) fn next_turn(&mut self) {
+        let Some(selected) = self.selected_turn else {
+            return;
+        };
+        let next = selected + 1;
+        if next + 1 >= self.turns.len() {
+            self.select_turn(None);
+        } else {
+            self.select_turn(Some(next));
+        }
     }
 
     pub(crate) fn area(&self) -> Option<Rect> {
@@ -284,6 +332,12 @@ impl Sidebar {
             }
             KeyCode::PageUp => self.scroll_up_by(visible_lines),
             KeyCode::PageDown => self.scroll_by(visible_lines),
+            KeyCode::Left | KeyCode::Char('h') if self.page == SidebarPage::Turns => {
+                self.previous_turn();
+            }
+            KeyCode::Right | KeyCode::Char('l') if self.page == SidebarPage::Turns => {
+                self.next_turn();
+            }
             KeyCode::Home => self.scroll_offset = 0,
             KeyCode::End => self.scroll_offset = u16::MAX,
             _ => {}
@@ -309,14 +363,14 @@ mod tests {
             ClickTarget::None,
             ClickTarget::ManagementLinks,
         ];
-        assert_eq!(sidebar.page, SidebarPage::Status);
+        assert_eq!(sidebar.page, SidebarPage::Now);
         assert_eq!(
             sidebar.target_at(25, 5),
-            Some(ClickTarget::Page(SidebarPage::Status))
+            Some(ClickTarget::Page(SidebarPage::Now))
         );
         assert_eq!(
             sidebar.target_at(26, 5),
-            Some(ClickTarget::Page(SidebarPage::Details))
+            Some(ClickTarget::Page(SidebarPage::Turns))
         );
         assert_eq!(sidebar.target_at(20, 8), Some(ClickTarget::Providers));
         assert_eq!(sidebar.target_at(21, 8), Some(ClickTarget::Skills));
@@ -324,12 +378,64 @@ mod tests {
         assert_eq!(sidebar.target_at(10, 5), None);
         assert_eq!(sidebar.target_at(42, 5), None);
         sidebar.select_turn(Some(0));
-        assert_eq!(sidebar.page, SidebarPage::Details);
+        assert_eq!(
+            sidebar.page,
+            SidebarPage::Now,
+            "pinning a turn never switches pages"
+        );
         assert_eq!(sidebar.selected_turn, Some(0));
         sidebar.scroll_by(10);
         sidebar.select_turn(None);
         assert_eq!(sidebar.selected_turn, None);
         assert_eq!(sidebar.scroll_offset(), 0);
+    }
+
+    #[test]
+    fn turn_switcher_steps_through_turns_and_returns_to_latest() {
+        let mut sidebar = Sidebar::new();
+        sidebar.previous_turn();
+        assert_eq!(sidebar.selected_turn, None, "no turns: nothing to pin");
+        let turn = turns::TurnSummary {
+            start_index: 0,
+            end_index: 0,
+            prompt: String::new(),
+            memories: Vec::new(),
+            approvals: Vec::new(),
+            system_events: Vec::new(),
+            memory_writes: Vec::new(),
+            usage: None,
+        };
+        sidebar.turns = vec![turn; 3];
+        assert_eq!(sidebar.shown_turn(), Some(2));
+        sidebar.next_turn();
+        assert_eq!(sidebar.selected_turn, None, "already on the latest");
+        sidebar.previous_turn();
+        assert_eq!(sidebar.selected_turn, Some(1));
+        sidebar.previous_turn();
+        sidebar.previous_turn();
+        assert_eq!(sidebar.selected_turn, Some(0), "stops at the first turn");
+        sidebar.next_turn();
+        assert_eq!(sidebar.selected_turn, Some(1));
+        sidebar.next_turn();
+        assert_eq!(sidebar.selected_turn, None, "the last turn follows latest");
+
+        sidebar.page = SidebarPage::Turns;
+        sidebar.handle_key(key(KeyCode::Left), 10);
+        assert_eq!(sidebar.selected_turn, Some(1));
+        sidebar.handle_key(key(KeyCode::Right), 10);
+        assert_eq!(sidebar.selected_turn, None);
+        sidebar.page = SidebarPage::Now;
+        sidebar.handle_key(key(KeyCode::Left), 10);
+        assert_eq!(sidebar.selected_turn, None, "arrows only step on Turns");
+
+        sidebar.area = Some(Rect::new(10, 5, 33, 4));
+        sidebar.click_map = vec![ClickTarget::Tabs, ClickTarget::TurnNav];
+        assert_eq!(sidebar.target_at(11, 6), Some(ClickTarget::TurnPrev));
+        assert_eq!(sidebar.target_at(14, 6), Some(ClickTarget::TurnPrev));
+        assert_eq!(sidebar.target_at(15, 6), Some(ClickTarget::Latest));
+        assert_eq!(sidebar.target_at(38, 6), Some(ClickTarget::Latest));
+        assert_eq!(sidebar.target_at(39, 6), Some(ClickTarget::TurnNext));
+        assert_eq!(sidebar.target_at(42, 6), Some(ClickTarget::TurnNext));
     }
 
     #[test]
